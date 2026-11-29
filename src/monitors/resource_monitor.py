@@ -394,6 +394,8 @@ class ResourceMonitor:
             memory_limit=stats.memory_limit,
             memory_percent=stats.memory_percent,
             cpu_percent=stats.cpu_percent,
+            # An episode already announced: this is its reminder, sent silently.
+            reminder=violation.alerted_at is not None,
         )
         if sent:
             violation.alerted_at = now

@@ -8,6 +8,11 @@ sitting on the line cannot flap alert/recovered every poll.
 
 Every state change (open, reminder, close) happens only when the send returns
 True, so an alert lost to a Telegram outage is retried on the next poll.
+
+A scheduled reminder is delivered silently (``Notice.loudness()``): the
+opening alert already rang, and a 6-hour "still going" at 3am is not worth
+waking for. The first alert after a re-arm (a mute ended) keeps the opening's
+loudness, because the user has heard nothing for the length of the mute.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
+from src.alerts.loudness import Loudness
 from src.constants import ALERT_REMINDER_SECONDS, EPISODE_RECOVERY_RATIO
 
 
@@ -27,6 +33,14 @@ class Notice:
     reminder: bool
     # Seconds since the episode opened; 0 for the opening alert.
     open_seconds: float
+    # The episode was re-armed since its last message (a mute ended).
+    rearmed: bool = False
+
+    def loudness(self, opening: Loudness = Loudness.NORMAL) -> Loudness:
+        """SILENT for a scheduled reminder, else the opening alert's loudness."""
+        if self.reminder and not self.rearmed:
+            return Loudness.SILENT
+        return opening
 
 
 @dataclass
@@ -123,6 +137,7 @@ class EpisodeTracker:
         notice = Notice(
             reminder=episode is not None,
             open_seconds=now - episode.started if episode is not None else 0.0,
+            rearmed=episode is not None and episode.last_sent is None,
         )
         if not await alert(notice):
             return False

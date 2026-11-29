@@ -225,7 +225,7 @@ async def test_diagnose_no_api_key_configured():
 
     mock_container = MagicMock()
     mock_container.logs.return_value = b"Error"
-    mock_container.attrs = {"State": {"ExitCode": 1, "StartedAt": ""}, "RestartCount": 0}
+    mock_container.attrs = {"State": {"Status": "exited", "ExitCode": 1, "StartedAt": ""}, "RestartCount": 0}
     mock_container.image.tags = ["app:latest"]
 
     mock_docker = MagicMock()
@@ -245,10 +245,11 @@ async def test_diagnose_no_api_key_configured():
 
     await handler(message)
 
-    # Should still respond but indicate provider not configured
+    # Without a provider the reply is Docker's own facts, not a refusal.
     response = message.answer.call_args_list[-1][0][0]
     assert "Diagnosis" in response
-    assert "AI provider not configured" in response
+    assert "exited with code 1" in response
+    assert "AI provider not configured" not in response
 
 
 @pytest.mark.asyncio

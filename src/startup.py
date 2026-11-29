@@ -13,6 +13,7 @@ from src.monitors.docker_events import DockerEventMonitor
 from src.monitors.log_watcher import LogWatcher
 from src.monitors.memory_monitor import MemoryMonitor
 from src.monitors.resource_monitor import ResourceMonitor
+from src.alerts.loudness import Loudness, QuietHours, bot_timezone, set_quiet_hours
 from src.alerts.manager import ChatIdStore
 from src.alerts.rate_limiter import RateLimiter
 from src.utils.formatting import escape_markdown
@@ -52,6 +53,7 @@ from src.constants import (
     LLM_REQUEST_TIMEOUT_SECONDS,
     OLLAMA_REQUEST_TIMEOUT_SECONDS,
     MODEL_DISCOVERY_TIMEOUT_SECONDS,
+    NOTIFICATION_FIRST_POLL_WAIT_SECONDS,
 )
 from src.utils.version_store import read_announced_version, write_announced_version
 from src.utils.last_alive import LastAlive, OfflineGap, fetch_boot_time
@@ -431,7 +433,12 @@ async def _send_startup_notification(
     logger.info("Startup message: %s", parts[0])
     for cid in chat_id_store.get_all_chat_ids():
         try:
-            await send_with_retry(bot.send_message, chat_id=cid, text=startup_msg, parse_mode="Markdown")
+            # A restart is not news worth a sound; problems on it already
+            # alert on their own.
+            await send_with_retry(
+                bot.send_message, chat_id=cid, text=startup_msg, parse_mode="Markdown",
+                loudness=Loudness.SILENT,
+            )
         except Exception as e:
             logger.warning(f"Failed to send startup notification: {e}")
     if show_whats_new:
@@ -499,6 +506,7 @@ async def _start_background_monitors(
                             chat_id=cid,
                             text="⚠️ Can't reach the Unraid API yet. I'll keep retrying.\n"
                                  "If this keeps up, check UNRAID_API_KEY and the host setting.",
+                            loudness=Loudness.NORMAL,
                         )
                     except Exception as send_err:
                         logger.error(f"Failed to send Unraid warning to {cid}: {send_err}")
@@ -520,6 +528,7 @@ async def _start_background_monitors(
                         chat_id=cid,
                         text=f"⚠️ Failed to connect to Unraid server: {e}\n"
                              f"Server monitoring is disabled. Check UNRAID_API_KEY and host settings.",
+                        loudness=Loudness.NORMAL,
                     )
                 except Exception as send_err:
                     logger.error(f"Failed to send Unraid error to {cid}: {send_err}")
@@ -592,6 +601,12 @@ async def start_monitoring(
     """
     logging.getLogger().setLevel(config.log_level)
     logger.info("Configuration loaded -- starting monitors")
+
+    # Before anything can send: every later message is judged against it.
+    quiet = config.quiet_hours
+    set_quiet_hours(QuietHours(
+        enabled=quiet.enabled, start=quiet.start, end=quiet.end, tz=bot_timezone(),
+    ))
 
     ai_config = config.ai
     bot_config = config.bot
@@ -830,6 +845,18 @@ async def start_monitoring(
     offline_gap = await _open_offline_report(
         last_alive, uc, monitor, state, chat_id_store, bot, config,
     )
+
+    relay = uc.notification_monitor
+    if relay is not None and relay.is_running:
+        # The relay keeps its own poll streak, outside the outage ladder, and
+        # its first fetch is usually still in flight here. Without its answer
+        # the card cannot say whether Unraid's own warnings are getting through.
+        try:
+            await asyncio.wait_for(
+                relay.first_poll_done.wait(), NOTIFICATION_FIRST_POLL_WAIT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.info("Notification relay has not answered yet; startup message sent without it")
 
     await _send_startup_notification(
         bot, chat_id_store, state, log_watching_config, uc,

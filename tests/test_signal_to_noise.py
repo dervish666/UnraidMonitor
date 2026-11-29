@@ -128,7 +128,7 @@ class _ServerMutes:
 def _system_monitor(memory_alerts=True):
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type, kind=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None):
         titles.append(title)
         return True
 
@@ -187,7 +187,7 @@ async def test_lost_alert_is_retried_and_does_not_open_the_episode():
     sent = iter([False, True])
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type, kind=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None):
         titles.append(title)
         return next(sent, True)
 
@@ -231,7 +231,7 @@ class _NutClient:
 async def test_ups_load_alerts_once_then_reminds_then_recovers():
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type, kind=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None):
         titles.append(title)
         return True
 

@@ -28,7 +28,8 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "status": "Container status summary or details",
     "resources": "CPU & memory usage per container",
     "logs": "View recent container logs",
-    "diagnose": "AI-powered log analysis",
+    # True with or without AI: the reply is Docker's facts, or an AI analysis.
+    "diagnose": "Check a failing container (AI analysis if set up)",
     "restart": "Restart a container",
     "stop": "Stop a container",
     "start": "Start a container",

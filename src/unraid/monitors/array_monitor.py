@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Awaitable, TYPE_CHECKING
 
 from src.alerts.episodes import EpisodeTracker, Notice
+from src.alerts.loudness import Loudness
 from src.constants import (
     ALERT_KIND_ARRAY_CAPACITY,
     ALERT_KIND_CACHE_USAGE,
@@ -138,6 +139,20 @@ def cache_pools(caches: list[dict[str, Any]]) -> list[PoolUsage]:
         else:
             pools[(size, used)] = PoolUsage(held.name, used, size, (*held.devices, name))
     return list(pools.values())
+
+
+def _reported_zero(value: Any) -> bool:
+    """True only when an error count was reported and is zero.
+
+    ``errors`` is often null on a live server, and null is "not reported",
+    not "no errors": that completion still rings.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return int(float(value)) == 0
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def disk_status_verdict(status: str, rebuilding: bool) -> str:
@@ -322,6 +337,8 @@ class ArrayMonitor:
                 title=title,
                 message="\n".join(lines),
                 alert_type="array",
+                # Progress, not a problem: a disk fault during it alerts on its own.
+                loudness=Loudness.SILENT,
             ):
                 # Not delivered: stay "inactive" so the next poll retries it.
                 return active and not read_only
@@ -340,10 +357,12 @@ class ArrayMonitor:
                 "CANCELLED": f"⚠️ {noun} Cancelled",
                 "FAILED": f"🔴 {noun} Failed",
             }.get(state, f"✅ {noun} Finished")
+            clean = state == "COMPLETED" and _reported_zero(errors)
             if not await self._on_alert(
                 title=outcome,
                 message=f"Final status: {state or 'unknown'}\n{error_line}",
                 alert_type="array",
+                loudness=Loudness.SILENT if clean else Loudness.NORMAL,
             ):
                 return False
             # Let a genuine fault on the rebuilt disk alert now it is no longer
@@ -381,6 +400,7 @@ class ArrayMonitor:
                 body += f"\n\nStill over after {notice.open_seconds / 3600:.0f}h."
             return await self._send(
                 "💾 Array Capacity Warning", body, kind=ALERT_KIND_ARRAY_CAPACITY,
+                loudness=notice.loudness(),
             )
 
         async def recover() -> bool:
@@ -388,7 +408,7 @@ class ArrayMonitor:
                 "Array Capacity Normal",
                 f"Usage: {usage_percent:.1f}% (threshold: {threshold}%)\n"
                 f"Free: {free_tb:.2f} TB",
-                alert_type="recovery",
+                alert_type="recovery", loudness=Loudness.SILENT,
             )
 
         await self._episodes.observe(
@@ -425,13 +445,14 @@ class ArrayMonitor:
                 body += f"\n\nStill over after {notice.open_seconds / 3600:.0f}h."
             return await self._send(
                 "💾 Cache Pool Capacity Warning", body, kind=ALERT_KIND_CACHE_USAGE,
+                loudness=notice.loudness(),
             )
 
         async def recover() -> bool:
             return await self._send(
                 "Cache Pool Capacity Normal",
                 f"Pool: {name}\nUsage: {pct:.1f}% (threshold: {threshold}%)",
-                alert_type="recovery",
+                alert_type="recovery", loudness=Loudness.SILENT,
             )
 
         await self._episodes.observe(
@@ -441,11 +462,14 @@ class ArrayMonitor:
 
     async def _send(
         self, title: str, message: str, alert_type: str = "array", kind: str | None = None,
+        *, loudness: Loudness,
     ) -> bool:
         if kind is None:
-            return bool(await self._on_alert(title=title, message=message, alert_type=alert_type))
+            return bool(await self._on_alert(
+                title=title, message=message, alert_type=alert_type, loudness=loudness,
+            ))
         return bool(await self._on_alert(
-            title=title, message=message, alert_type=alert_type, kind=kind,
+            title=title, message=message, alert_type=alert_type, kind=kind, loudness=loudness,
         ))
 
     async def _check_disks(
@@ -499,6 +523,8 @@ class ArrayMonitor:
                             f"Expected: DISK_OK"
                         ),
                         alert_type="array",
+                        # A failing disk rings through quiet hours.
+                        loudness=Loudness.URGENT,
                 ):
                     self._alerted_disks.add(status_key)
             else:
@@ -516,13 +542,14 @@ class ArrayMonitor:
                 body += f"\n\nStill hot after {notice.open_seconds / 3600:.0f}h."
             return await self._send(
                 f"💾 {disk_type} High Temperature", body, kind=ALERT_KIND_DISK_TEMP,
+                loudness=notice.loudness(),
             )
 
         async def recover() -> bool:
             return await self._send(
                 f"{disk_type} Temperature Normal",
                 f"Disk: {name} at {temp}°C (threshold: {threshold}°C)",
-                alert_type="recovery",
+                alert_type="recovery", loudness=Loudness.SILENT,
             )
 
         await self._episodes.observe(

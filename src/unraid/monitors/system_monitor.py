@@ -6,6 +6,7 @@ import time
 from typing import Any, Callable, Awaitable, TYPE_CHECKING
 
 from src.alerts.episodes import EpisodeTracker, Notice
+from src.alerts.loudness import Loudness
 from src.constants import (
     ALERT_KIND_CPU_TEMP,
     ALERT_KIND_CPU_USAGE,
@@ -209,12 +210,19 @@ class UnraidSystemMonitor:
                 body += f"\n\nStill going after {notice.open_seconds / 3600:.0f}h."
             return bool(await self._on_alert(
                 title=title, message=body, alert_type="server", kind=kind,
+                # Memory this high with memory management off can take the
+                # server down before morning, so it rings through quiet hours.
+                loudness=notice.loudness(
+                    Loudness.URGENT if kind == ALERT_KIND_MEMORY else Loudness.NORMAL
+                ),
             ))
         return send
 
     def _recovery(self, title: str, message: str) -> Callable[[], Awaitable[bool]]:
         async def send() -> bool:
-            return bool(await self._on_alert(title=title, message=message, alert_type="recovery"))
+            return bool(await self._on_alert(
+                title=title, message=message, alert_type="recovery", loudness=Loudness.SILENT,
+            ))
         return send
 
     def clear_alert_state(self) -> None:

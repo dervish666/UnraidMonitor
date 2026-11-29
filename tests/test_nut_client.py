@@ -280,7 +280,7 @@ class _Recorder:
     def __init__(self):
         self.alerts = []
 
-    async def __call__(self, title, message, alert_type):
+    async def __call__(self, title, message, alert_type, loudness=None):
         self.alerts.append((title, message, alert_type))
 
 

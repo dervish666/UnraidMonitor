@@ -170,6 +170,7 @@ class AlertManagerProxy:
         memory_limit: int,
         memory_percent: float,
         cpu_percent: float,
+        reminder: bool = False,
     ) -> bool:
         return await self._send_alert(
             "send_resource_alert",
@@ -182,6 +183,7 @@ class AlertManagerProxy:
             memory_limit=memory_limit,
             memory_percent=memory_percent,
             cpu_percent=cpu_percent,
+            reminder=reminder,
         )
 
     async def send_resource_recovery(

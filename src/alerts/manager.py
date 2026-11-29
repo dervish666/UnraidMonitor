@@ -5,6 +5,7 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 
+from src.alerts.loudness import Loudness
 from src.constants import IMAGE_UPDATE_MAX_SHOWN
 from src.utils.formatting import (
     escape_markdown, fit_callback, fit_name_and_text, format_bytes, format_uptime, parse_int,
@@ -49,6 +50,7 @@ class AlertSender(Protocol):
         memory_limit: int,
         memory_percent: float,
         cpu_percent: float,
+        reminder: bool = False,
     ) -> bool: ...
 
     async def send_resource_recovery(
@@ -154,12 +156,14 @@ class AlertManager:
         self.cooldown_seconds = cooldown_seconds
 
     async def _deliver(
-        self, text: str, keyboard: InlineKeyboardMarkup | None, sent_msg: str, fail_msg: str
+        self, text: str, keyboard: InlineKeyboardMarkup | None, sent_msg: str, fail_msg: str,
+        *, loudness: Loudness,
     ) -> bool:
         """Send one alert. True only when Telegram accepted it.
 
         Callers commit dedup and cooldown state on True, so a swallowed failure
-        here would lose the alert for good.
+        here would lose the alert for good. ``loudness`` is required so every
+        alert type states whether it rings (see src/alerts/loudness.py).
         """
         try:
             await send_with_retry(
@@ -168,6 +172,7 @@ class AlertManager:
                 text=text,
                 parse_mode="Markdown",
                 reply_markup=keyboard,
+                loudness=loudness,
             )
         except Exception as e:
             logger.error(f"{fail_msg} to {self.chat_id}: {e}")
@@ -230,7 +235,11 @@ Uptime: {uptime_str}"""
             ]
         )
 
-        return await self._deliver(text, keyboard, f"Sent crash alert for {container_name}", "Failed to send crash alert")
+        # A crash and a restart loop both ring through quiet hours.
+        return await self._deliver(
+            text, keyboard, f"Sent crash alert for {container_name}", "Failed to send crash alert",
+            loudness=Loudness.URGENT,
+        )
 
     async def send_log_error_alert(
         self,
@@ -283,7 +292,10 @@ Latest: `{display_error}`
             ]
         )
 
-        return await self._deliver(text, keyboard, f"Sent log error alert for {container_name}", "Failed to send log error alert")
+        return await self._deliver(
+            text, keyboard, f"Sent log error alert for {container_name}", "Failed to send log error alert",
+            loudness=Loudness.NORMAL,
+        )
 
     async def send_resource_alert(
         self,
@@ -296,6 +308,7 @@ Latest: `{display_error}`
         memory_limit: int,
         memory_percent: float,
         cpu_percent: float,
+        reminder: bool = False,
     ) -> bool:
         """Send a resource threshold alert.
 
@@ -309,6 +322,8 @@ Latest: `{display_error}`
             memory_limit: Memory limit in bytes.
             memory_percent: Memory usage percentage.
             cpu_percent: CPU usage percentage.
+            reminder: The episode was already announced; this is its
+                periodic reminder, delivered without a sound.
         """
         duration_str = format_uptime(duration_seconds)
         memory_display = format_bytes(memory_bytes)
@@ -354,7 +369,10 @@ Exceeded for: {duration_str}
             ]
         )
 
-        return await self._deliver(text, keyboard, f"Sent resource alert for {container_name} ({metric})", "Failed to send resource alert")
+        return await self._deliver(
+            text, keyboard, f"Sent resource alert for {container_name} ({metric})", "Failed to send resource alert",
+            loudness=Loudness.SILENT if reminder else Loudness.NORMAL,
+        )
 
     async def send_resource_recovery(
         self, container_name: str, metric: str, current_value: float, threshold: int,
@@ -367,6 +385,7 @@ Exceeded for: {duration_str}
         )
         return await self._deliver(
             text, None, f"Sent {metric} recovery for {container_name}", "Failed to send resource recovery",
+            loudness=Loudness.SILENT,
         )
 
     async def send_health_alert(self, container_name: str, health_status: str) -> bool:
@@ -384,7 +403,10 @@ Exceeded for: {duration_str}
             ]
         )
 
-        return await self._deliver(text, keyboard, f"Sent health alert for {container_name}", "Failed to send health alert")
+        return await self._deliver(
+            text, keyboard, f"Sent health alert for {container_name}", "Failed to send health alert",
+            loudness=Loudness.NORMAL,
+        )
 
     async def send_autoheal_alert(
         self, container_name: str, attempt: int, max_attempts: int, gave_up: bool, failed: bool = False
@@ -404,7 +426,14 @@ Exceeded for: {duration_str}
             InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
             InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", container_name)),
         ]])
-        return await self._deliver(text, keyboard, f"Sent autoheal alert for {container_name} (gave_up={gave_up}, failed={failed})", "Failed to send autoheal alert")
+        # A restart that worked is news, not a problem; giving up needs a person.
+        loudness = Loudness.URGENT if gave_up else Loudness.NORMAL if failed else Loudness.SILENT
+        return await self._deliver(
+            text, keyboard,
+            f"Sent autoheal alert for {container_name} (gave_up={gave_up}, failed={failed})",
+            "Failed to send autoheal alert",
+            loudness=loudness,
+        )
 
     async def send_update_alert(self, updates: list[tuple[str, str]]) -> bool:
         """Send a single batched digest of containers with newer images available."""
@@ -418,9 +447,16 @@ Exceeded for: {duration_str}
         if len(updates) > IMAGE_UPDATE_MAX_SHOWN:
             lines.append(f"...and {len(updates) - IMAGE_UPDATE_MAX_SHOWN} more")
         keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
-        return await self._deliver("\n".join(lines), keyboard, f"Sent image-update digest for {len(updates)} container(s)", "Failed to send update alert")
+        return await self._deliver(
+            "\n".join(lines), keyboard,
+            f"Sent image-update digest for {len(updates)} container(s)", "Failed to send update alert",
+            loudness=Loudness.SILENT,
+        )
 
     async def send_recovery_alert(self, container_name: str) -> bool:
         """Send a brief recovery notification when a crashed container starts."""
         text = f"✅ *{escape_markdown(container_name)}* recovered and is running again."
-        return await self._deliver(text, None, f"Sent recovery alert for {container_name}", "Failed to send recovery alert")
+        return await self._deliver(
+            text, None, f"Sent recovery alert for {container_name}", "Failed to send recovery alert",
+            loudness=Loudness.SILENT,
+        )

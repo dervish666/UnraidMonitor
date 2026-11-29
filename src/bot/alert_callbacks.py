@@ -1,7 +1,6 @@
 """Callback handlers for alert action buttons."""
 
 import asyncio
-import html
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -29,9 +28,8 @@ from src.services.container_control import ContainerController
 from src.bot.control_commands import build_confirmation
 from src.services.diagnostic import DiagnosticService
 from src.utils.formatting import validate_container_name, escape_markdown, extract_alert_container, fit_callback, format_duration_minutes, format_bytes, safe_reply, resolve_cut_name
-from src.bot.diagnose_command import diagnosis_keyboard
+from src.bot.diagnose_command import diagnosis_reply
 from src.utils.sanitize import sanitize_logs_for_display
-from src.utils.telegram_format import markdown_to_telegram_html
 from src.services.docker_client import DockerClientLike
 from src.alerts.base_mute_manager import save_note_of
 
@@ -292,11 +290,17 @@ def diagnose_callback(
     state: ContainerStateManager,
     diagnostic_service: DiagnosticService | None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for diagnose button callback handler."""
+    """Factory for diagnose button callback handler.
+
+    Works with or without an AI provider: without one the reply is Docker's
+    facts and a redacted log tail (``diagnosis_reply``), the same as /diagnose.
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         if not diagnostic_service:
-            await callback.answer("AI diagnostics not configured")
+            # Only reachable from a stale button: the service is built
+            # whenever the Docker handlers are.
+            await callback.answer("Diagnose is unavailable until the bot can reach Docker")
             return
 
         actual_name = await _parse_container_callback(callback, state)
@@ -308,13 +312,15 @@ def diagnose_callback(
         if isinstance(callback.message, Message):
             alert_context = _extract_alert_context(callback.message)
 
-        # Acknowledge button press
-        await callback.answer(f"Analyzing {actual_name}...")
-
-        if isinstance(callback.message, Message):
-            if callback.message.bot:
-                await callback.message.bot.send_chat_action(chat_id=callback.message.chat.id, action=ChatAction.TYPING)
-            await callback.message.answer(f"Analyzing {actual_name}...")
+        ai = diagnostic_service.has_ai()
+        if ai:
+            await callback.answer(f"Analyzing {actual_name}...")
+            if isinstance(callback.message, Message):
+                if callback.message.bot:
+                    await callback.message.bot.send_chat_action(chat_id=callback.message.chat.id, action=ChatAction.TYPING)
+                await callback.message.answer(f"Analyzing {actual_name}...")
+        else:
+            await callback.answer(f"Checking {actual_name}...")
 
         # Gather context with alert info
         context = await diagnostic_service.gather_context(
@@ -325,25 +331,13 @@ def diagnose_callback(
                 await callback.message.answer(f"Could not get container info for '{actual_name}'")
             return
 
-        # Analyze
-        analysis = await diagnostic_service.analyze(context)
-
-        # Store context for follow-up
         user_id = callback.from_user.id if callback.from_user else 0
-        context.brief_summary = analysis
-        diagnostic_service.store_context(user_id, context)
-
-        # analysis is LLM Markdown; render the whole reply as Telegram HTML.
-        response = (
-            f"<b>Diagnosis: {html.escape(actual_name)}</b>\n\n"
-            f"{markdown_to_telegram_html(analysis)}"
+        response, keyboard = await diagnosis_reply(
+            diagnostic_service, context, actual_name, user_id, ai,
         )
 
         if isinstance(callback.message, Message):
-            await safe_reply(
-                callback.message, response, parse_mode="HTML",
-                reply_markup=diagnosis_keyboard(actual_name),
-            )
+            await safe_reply(callback.message, response, parse_mode="HTML", reply_markup=keyboard)
 
     return handler
 

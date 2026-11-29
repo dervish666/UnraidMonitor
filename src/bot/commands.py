@@ -27,7 +27,7 @@ _HELP_SECTIONS: dict[str, tuple[str, str, str]] = {
         "/status [name] — Container status summary or details\n"
         "/resources [name] — CPU & memory usage\n"
         "/logs <name> [n] — View recent container logs\n"
-        "/diagnose <name> — AI-powered log analysis\n"
+        "/diagnose <name> — Container state and recent logs (AI analysis with a key)\n"
         "/restart <name> — Restart a container\n"
         "/stop <name> — Stop a container\n"
         "/start <name> — Start a container\n"
@@ -56,7 +56,7 @@ _HELP_SECTIONS: dict[str, tuple[str, str, str]] = {
         "/mutes — List active mutes\n"
         "/ignore — Ignore error patterns\n"
         "/ignores — List active ignores\n"
-        "\n_Reply /diagnose to crash alerts for AI analysis_\n"
+        "\n_Reply /diagnose to an alert to check that container_\n"
         "_Click \"Ignore Similar\" on alerts for smart patterns_",
     ),
     "setup": (
@@ -67,7 +67,7 @@ _HELP_SECTIONS: dict[str, tuple[str, str, str]] = {
         "/manage — Dashboard with status, resources, ignores & mutes\n"
         "/health — Bot version, uptime & monitor status\n"
         "/model — Switch LLM provider and model at runtime\n"
-        "\n_AI features need at least one LLM key configured_",
+        "\n_Chat and AI analysis need an Anthropic, OpenAI or Ollama key_",
     ),
 }
 

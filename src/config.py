@@ -3,6 +3,7 @@ import math
 import os
 import tempfile
 from dataclasses import dataclass, field
+from datetime import time as datetime_time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -43,6 +44,8 @@ from src.constants import (
     NUT_POLL_SECONDS,
     PATTERN_ANALYZER_CONTEXT_LINES,
     PATTERN_ANALYZER_MAX_TOKENS,
+    QUIET_HOURS_DEFAULT_END,
+    QUIET_HOURS_DEFAULT_START,
     RESOURCE_POLL_INTERVAL_SECONDS,
     RESOURCE_SUSTAINED_THRESHOLD_SECONDS,
     UNRAID_ARRAY_USAGE_THRESHOLD,
@@ -1010,6 +1013,44 @@ def save_watched_containers(config_path: str | None, containers: list[str]) -> N
     update_yaml_config(config_path, _update)
 
 
+@dataclass
+class QuietHoursConfig:
+    """Quiet hours: inside the window only urgent alerts ring.
+
+    Off by default. ``start`` and ``end`` are wall-clock times in the bot's
+    timezone (TZ); an end earlier than the start runs across midnight.
+    """
+
+    enabled: bool = False
+    start: datetime_time = field(default_factory=lambda: datetime_time(23, 0))
+    end: datetime_time = field(default_factory=lambda: datetime_time(7, 0))
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "QuietHoursConfig":
+        return cls._read(_Section(data, "quiet_hours"))
+
+    @classmethod
+    def _read(cls, sec: "_Section") -> "QuietHoursConfig":
+        from src.alerts.loudness import parse_clock  # local: config imports no alert code at load
+
+        def clock(key: str, default: str) -> datetime_time:
+            # Raw, not get_str(): YAML reads an unquoted 23:00 as the integer
+            # 1380, and only the raw value says it was a time.
+            value = sec._raw(key)
+            parsed = parse_clock(default if value is None else value)
+            if parsed is None:
+                raise ConfigError(
+                    f"{sec._where(key)}: expected a time like \"23:00\", got {value!r}"
+                )
+            return parsed
+
+        return cls(
+            enabled=sec.get_bool("enabled", False),
+            start=clock("start", QUIET_HOURS_DEFAULT_START),
+            end=clock("end", QUIET_HOURS_DEFAULT_END),
+        )
+
+
 class AppConfig:
     """Application configuration combining Settings (env) and YAML config."""
 
@@ -1053,6 +1094,7 @@ class AppConfig:
         self._auto_heal.config_path = settings.config_path
         self._nut = NutConfig._read(root.section("nut"))
         self._nut.config_path = settings.config_path
+        self._quiet_hours = QuietHoursConfig._read(root.section("quiet_hours"))
 
         self._ignored = root.str_list("ignored_containers")
         self._protected = root.str_list("protected_containers")
@@ -1137,6 +1179,11 @@ class AppConfig:
     def nut(self) -> NutConfig:
         """Get NUT / UPS configuration."""
         return self._nut
+
+    @property
+    def quiet_hours(self) -> QuietHoursConfig:
+        """Get the quiet-hours window."""
+        return self._quiet_hours
 
     @property
     def memory_management(self) -> MemoryConfig:

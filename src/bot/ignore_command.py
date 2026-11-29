@@ -444,7 +444,8 @@ def ignore_similar_callback(
                 return
             container = resolved
         # A cut preview ends with "…", which appears in no log line: drop it
-        # or neither the lookup nor the fallback matches.
+        # or the lookup cannot match.
+        preview_was_cut = error_preview.endswith("…")
         error_preview = error_preview.removesuffix("…")
 
         # Get full error from recent buffer
@@ -459,6 +460,21 @@ def ignore_similar_callback(
                 break
 
         if not full_error:
+            if preview_was_cut:
+                # The button keeps as little as 24 bytes of the line. Saving
+                # that as the pattern would ignore every error starting the
+                # same way, far more than the one the user picked.
+                await callback.answer()
+                if callback.message:
+                    await safe_reply(
+                        _answerable(callback.message),
+                        f"⏳ This alert for {escape_markdown(container)} is too old to match "
+                        "exactly. Its full error line has aged out of the recent errors, "
+                        "and the button holds only the start of it, which would ignore "
+                        "more than this error.\n\nWhen it shows up again, tap Ignore "
+                        "Similar on the new alert, or reply /ignore to it to pick lines.",
+                    )
+                return
             full_error = error_preview
 
         # Analyze with AI if available

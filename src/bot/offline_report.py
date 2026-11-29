@@ -27,6 +27,7 @@ from src.services.container_control import ContainerController
 from src.state import ContainerStateManager
 from src.utils.formatting import escape_markdown, fit_callback, safe_reply
 from src.utils.last_alive import LastAlive, format_clock
+from src.alerts.loudness import Loudness
 from src.utils.telegram_retry import send_with_retry
 
 logger = logging.getLogger(__name__)
@@ -153,7 +154,7 @@ class OfflineCensus:
             try:
                 await send_with_retry(
                     self._bot.send_message, chat_id=cid, text=text,
-                    parse_mode="Markdown", reply_markup=keyboard,
+                    parse_mode="Markdown", reply_markup=keyboard, loudness=Loudness.NORMAL,
                 )
                 delivered += 1
             except Exception as e:

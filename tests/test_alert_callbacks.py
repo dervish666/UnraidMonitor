@@ -322,7 +322,7 @@ class TestDiagnoseCallback:
 
         await handler(mock_callback)
 
-        mock_callback.answer.assert_called_once_with("AI diagnostics not configured")
+        mock_callback.answer.assert_called_once_with("Diagnose is unavailable until the bot can reach Docker")
 
     @pytest.mark.asyncio
     async def test_diagnose_container_not_found(self, state, mock_callback):

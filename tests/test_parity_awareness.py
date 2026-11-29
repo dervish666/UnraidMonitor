@@ -32,7 +32,7 @@ def _monitor(snapshot):
     mute.is_array_muted.return_value = False
     sent: list[tuple[str, str]] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, loudness=None):
         sent.append((title, message))
         return True
 

@@ -200,7 +200,7 @@ class _Client:
 async def test_nut_outage_that_starts_under_a_mute_is_announced_after_it():
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, loudness=None):
         titles.append(title)
         return True
 
@@ -230,7 +230,7 @@ async def test_nut_on_battery_alert_lost_to_outage_is_retried():
     results = iter([False, True])
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, loudness=None):
         titles.append(title)
         return next(results, True)
 

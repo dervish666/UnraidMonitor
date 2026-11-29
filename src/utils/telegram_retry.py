@@ -13,6 +13,7 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 
+from src.alerts.loudness import Loudness, disable_notification
 from src.utils.telegram_format import strip_html_tags
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ async def send_with_retry(
     coro_func: Callable[..., Awaitable[T]],
     *args: Any,
     max_retries: int = 3,
+    loudness: Loudness | None = None,
     **kwargs: Any,
 ) -> T | None:
     """Execute a Telegram API call, retrying rate limits and transient failures.
@@ -49,11 +51,18 @@ async def send_with_retry(
         coro_func: The async function to call (e.g., bot.send_message).
         *args: Positional arguments for the function.
         max_retries: Maximum number of retry attempts.
+        loudness: For a proactive message: sets ``disable_notification``
+            from the tier and quiet hours. Every send in ``src/`` passes one
+            (a test holds them to it); None leaves the call untouched.
         **kwargs: Keyword arguments for the function.
 
     Returns:
         The result of the function call, or None if all retries failed.
     """
+    if loudness is not None:
+        # Decided once, before any retry: a send that waits out a rate limit
+        # across the start of quiet hours keeps the loudness it was sent with.
+        kwargs["disable_notification"] = disable_notification(loudness)
     for attempt in range(max_retries + 1):
         try:
             return await coro_func(*args, **kwargs)

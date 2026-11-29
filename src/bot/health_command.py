@@ -8,6 +8,7 @@ from typing import Any, Callable, Awaitable, TYPE_CHECKING
 from aiogram.types import Message
 
 from src import __version__ as _FALLBACK_VERSION
+from src.alerts.loudness import quiet_hours
 from src.alerts.regex_worker import regex_ignores_skipped_until
 from src.utils.formatting import escape_markdown, format_mute_expiry, safe_reply
 from src.unraid.monitors.availability import UnraidAvailability
@@ -300,6 +301,18 @@ def _unraid_status(client: Any, system: Any, array: Any, notifications: Any) -> 
             "Unraid", BROKEN, health,
             detail=f"connected, but the {_join(stopped)} monitor{'s' if len(stopped) > 1 else ''} stopped.",
         )
+    # The relay's streak is its own (outside the ladder), so a key without
+    # notification access showed only on /health while this read "running".
+    relay = getattr(notifications, "poll_health", None) if notifications else None
+    if isinstance(relay, PollHealth) and relay.consecutive_failures:
+        error = escape_markdown((relay.last_error or "unknown error")[:80])
+        return StatusItem(
+            "Unraid", BROKEN, health,
+            detail=(
+                f"connected, but the notification relay can't fetch Unraid's notifications "
+                f"({error}). Unraid's own warnings are not being forwarded."
+            ),
+        )
     return StatusItem("Unraid", RUNNING, health)
 
 
@@ -527,6 +540,7 @@ def health_command(
             f"*Version:* {BOT_VERSION}",
             f"*Uptime:* {uptime}",
             heartbeat_ping_line(heartbeat_ping),
+            f"*Quiet hours:* {quiet_hours().describe()}",
             "",
         ]
 

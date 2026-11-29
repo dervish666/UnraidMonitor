@@ -9,6 +9,7 @@ remembered state and was never announced. Only /unmute-array used to re-arm;
 
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from aiogram.types import CallbackQuery, Message
@@ -38,7 +39,9 @@ class Recorder:
     def __init__(self) -> None:
         self.titles: list[str] = []
 
-    async def __call__(self, title: str, message: str, alert_type: str, kind: str | None = None) -> bool:
+    async def __call__(
+        self, title: str, message: str, alert_type: str, kind: str | None = None, loudness: Any = None,
+    ) -> bool:
         self.titles.append(title)
         return True
 
@@ -59,7 +62,9 @@ def _array(mutes: ServerMuteManager, readings: list[dict]) -> tuple[ArrayMonitor
     config = SimpleNamespace(disk_temp_threshold=50, array_usage_threshold=85)
     rec = Recorder()
 
-    async def on_alert(title: str, message: str, alert_type: str, kind: str | None = None) -> bool:
+    async def on_alert(
+        title: str, message: str, alert_type: str, kind: str | None = None, loudness: Any = None,
+    ) -> bool:
         return await rec(title, message, alert_type)
 
     return ArrayMonitor(client, config, on_alert, mutes), rec  # type: ignore[arg-type]

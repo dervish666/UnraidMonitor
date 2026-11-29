@@ -209,6 +209,9 @@ async def _alert_manager_keyboards(world: World) -> list[tuple[str, Keyboard]]:
     error = "2026-11-29T10:00:00Z ERROR: database connection refused at postgres:5432, retrying " * 2
     await am.send_crash_alert(n, 1, "img:latest", uptime_seconds=60)
     await am.send_crash_alert(n, 137, "img:latest", restart_loop_count=4)
+    # The log watcher buffers the line when it alerts; Ignore Similar looks
+    # it up there and refuses a cut preview once it has aged out.
+    world.recent_errors.add(n, error)
     await am.send_log_error_alert(n, error)
     await am.send_resource_alert(n, "cpu", 350.0, 300, 120, 1, 2, 3.0, 350.0)
     await am.send_resource_alert(n, "memory", 95.0, 85, 120, 1, 2, 95.0, 4.0)

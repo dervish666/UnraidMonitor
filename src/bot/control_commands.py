@@ -24,6 +24,15 @@ ACTION_EMOJI = {
 VALID_ACTIONS = {"restart", "stop", "start", "pull"}
 
 
+def pull_progress_text(container_name: str) -> str:
+    """Markdown shown while /pull runs. A pull waits for the new container to
+    prove it stays up, so say what the wait is for. Shared with NL chat."""
+    return (
+        f"{ACTION_EMOJI['pull']} Updating *{escape_markdown(container_name)}*: pulling the image, "
+        f"then checking the new container stays up. This can take a few minutes."
+    )
+
+
 def resolve_container(
     state: ContainerStateManager, query: str
 ) -> tuple[ContainerInfo | None, str | None]:
@@ -210,12 +219,7 @@ def create_ctrl_confirm_callback(
         emoji = ACTION_EMOJI.get(action, "⚠️")
         if isinstance(callback.message, Message):
             if action == "pull":
-                # A pull now waits for the new container to prove it stays up,
-                # so say what the wait is for.
-                progress = (
-                    f"{emoji} Updating *{escape_markdown(container_name)}*: pulling the image, "
-                    f"then checking the new container stays up. This can take a few minutes."
-                )
+                progress = pull_progress_text(container_name)
             else:
                 progress = f"{emoji} Executing {action} on *{escape_markdown(container_name)}*..."
             await safe_edit(callback.message, progress)

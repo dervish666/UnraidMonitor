@@ -19,6 +19,7 @@ from src.constants import (
     MUTE_MAINTENANCE_INTERVAL_SECONDS,
 )
 
+from src.alerts.loudness import Loudness
 from src.alerts.manager import ChatIdStore
 from src.alerts.mute_manager import MuteManager
 from src.alerts.rate_limiter import RateLimiter
@@ -151,14 +152,21 @@ def make_server_alert_handler(
     hit a Telegram outage is retried on the next poll instead of lost.
     ``kind`` (an ALERT_KIND_* constant) says what the alert is about and picks
     its threshold and memory buttons; producers without one leave it out.
+    ``loudness`` is chosen by the producer, which knows whether this is an
+    opening, a reminder or a recovery; every producer passes one.
     """
     async def on_server_alert(
         title: str, message: str, alert_type: str, kind: str | None = None,
+        loudness: Loudness | None = None,
     ) -> bool:
         chat_ids = chat_id_store.get_all_chat_ids()
         if not chat_ids:
             logger.warning("No chat ID yet, cannot send server alert")
             return False
+        if loudness is None:
+            # A producer that forgot to choose rings, rather than going quiet.
+            loudness = Loudness.SILENT if alert_type == "recovery" else Loudness.NORMAL
+            logger.warning(f"Server alert {title!r} sent without a loudness; using {loudness.value}")
 
         safe_title = escape_markdown_fn(title)
         if alert_type == "recovery":
@@ -243,7 +251,8 @@ def make_server_alert_handler(
         for cid in chat_ids:
             try:
                 await send_with_retry(
-                    bot.send_message, chat_id=cid, text=alert_text, parse_mode="Markdown", reply_markup=keyboard
+                    bot.send_message, chat_id=cid, text=alert_text, parse_mode="Markdown",
+                    reply_markup=keyboard, loudness=loudness,
                 )
                 delivered += 1
             except Exception as e:
@@ -271,6 +280,10 @@ def make_memory_alert_handler(
         emoji = "\U0001f534" if "Critical" in title else "⚠️"
         alert_text = f"{emoji} *{escape_markdown_fn(title)}*\n\n{message}"
         keyboard = None
+        # Critical starts a kill countdown the user may want to cancel, so it
+        # rings through quiet hours; a warning and the kill result ring only
+        # outside them.
+        loudness = Loudness.URGENT if alert_type == "critical" else Loudness.NORMAL
 
         # Memory usage per container is supplied by the MemoryMonitor, so this
         # is robust even when the resource monitor is disabled or Docker is
@@ -309,6 +322,7 @@ def make_memory_alert_handler(
                     await send_with_retry(
                         bot.send_message,
                         chat_id=cid, text=alert_text, parse_mode="Markdown", reply_markup=keyboard,
+                        loudness=loudness,
                     )
                 except TelegramBadRequest:
                     # Container names can contain Markdown special characters
@@ -317,6 +331,7 @@ def make_memory_alert_handler(
                     await send_with_retry(
                         bot.send_message,
                         chat_id=cid, text=alert_text.replace("*", ""), reply_markup=keyboard,
+                        loudness=loudness,
                     )
             except Exception as e:
                 logger.error(f"Failed to send memory alert to {cid}: {e}")
@@ -339,8 +354,10 @@ def make_ask_restart_handler(
                 ]
             ])
             try:
+                # Pressure is over; the question can wait until it is read.
                 await send_with_retry(
-                    bot.send_message, chat_id=cid, text=text, parse_mode="Markdown", reply_markup=keyboard
+                    bot.send_message, chat_id=cid, text=text, parse_mode="Markdown",
+                    reply_markup=keyboard, loudness=Loudness.SILENT,
                 )
             except Exception as e:
                 logger.error(f"Failed to send restart prompt to {cid}: {e}")
@@ -417,6 +434,7 @@ def make_mute_maintenance_loop(
                                         text=f"\U0001f514 {escape_markdown_fn(notice)}",
                                         parse_mode="Markdown",
                                         reply_markup=keyboard,
+                                        loudness=Loudness.SILENT,
                                     )
                                 except Exception as e:
                                     logger.error(f"Failed to send mute expiry notification: {e}")

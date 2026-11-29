@@ -23,6 +23,7 @@ from src.constants import (
 )
 from src.utils.formatting import escape_markdown, fit_callback, validate_container_name
 from src.utils.json_store import atomic_write_json, load_json, log_rejected
+from src.alerts.loudness import Loudness
 from src.utils.telegram_retry import send_with_retry
 
 if TYPE_CHECKING:
@@ -242,6 +243,7 @@ class NewContainerPrompter:
                 await send_with_retry(
                     self._bot.send_message,
                     chat_id=chat_id, text=text, parse_mode="Markdown", reply_markup=keyboard,
+                    loudness=Loudness.NORMAL,
                 )
                 delivered = True
             except Exception as e:

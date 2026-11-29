@@ -1,15 +1,34 @@
-"""Natural language message handler for Telegram bot."""
+"""Natural language message handler for Telegram bot, and the reply when chat is off."""
 import html
 import logging
+import time
 from typing import Any, Awaitable, Callable
 
+from aiogram.enums import ChatAction
 from aiogram.filters import BaseFilter
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 
-from src.utils.formatting import safe_reply, truncate_message
+from src.bot.control_commands import pull_progress_text
+from src.constants import NO_CHAT_REPLY_COOLDOWN_SECONDS
+from src.utils.formatting import safe_edit, safe_reply, truncate_message
 from src.utils.telegram_format import markdown_to_telegram_html
 
 logger = logging.getLogger(__name__)
+
+# What plain text gets when there is no chat handler. Without one the bot
+# used to say nothing at all, which reads as the bot being down.
+NO_CHAT_NO_AI = (
+    "💬 Chat needs an AI provider (Anthropic, OpenAI or Ollama), and none was "
+    "available when the bot started. Alerts and commands work without one, "
+    "and /help lists them."
+)
+NO_CHAT_NO_DOCKER = (
+    "💬 Chat needs Docker access, which this bot was started without. "
+    "/help lists the commands that work now."
+)
+# The pruning point for the per-user reply times. Only allowed users reach
+# the handler, so this is never hit in practice; it bounds the dict anyway.
+_NO_CHAT_TRACKED_MAX = 100
 
 
 class NLFilter(BaseFilter):
@@ -138,6 +157,19 @@ def create_nl_confirm_callback(processor: Any, controller: Any) -> Callable[[Any
             await callback.answer()
             return
 
+        # Answer before running: a pull can take minutes, long after Telegram
+        # stops accepting an answer to this callback.
+        await callback.answer()
+
+        if action == "pull" and callback.message:
+            # Same note as the button path: the wait is the new container
+            # proving it stays up, not the bot hanging.
+            await safe_edit(callback.message, pull_progress_text(container))
+            bot = getattr(callback.message, "bot", None)
+            chat_id, _ = _message_ref(callback)
+            if bot is not None and chat_id is not None:
+                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
         # Execute the action
         try:
             if action == "restart":
@@ -157,7 +189,49 @@ def create_nl_confirm_callback(processor: Any, controller: Any) -> Callable[[Any
         # Update the message
         if callback.message:
             await callback.message.edit_text(result)
-        await callback.answer()
+
+    return handler
+
+
+def create_no_chat_handler(
+    chat_configured: bool,
+    show_manage: bool = False,
+    cooldown_seconds: float = NO_CHAT_REPLY_COOLDOWN_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> Callable[[Message], Awaitable[None]]:
+    """Reply to plain text when there is no NL chat handler to take it.
+
+    Args:
+        chat_configured: True when an AI provider exists but chat was not
+            registered (no Docker), so the note names the real reason.
+        show_manage: Offer the /manage dashboard button. Pass True only when
+            the manage:back handler is registered, or the button does nothing.
+        cooldown_seconds: One reply per user per window. A reply Telegram
+            refused does not start the window, so the next message gets one.
+        clock: Monotonic time source, swapped in tests.
+    """
+    text = NO_CHAT_NO_DOCKER if chat_configured else NO_CHAT_NO_AI
+    markup = None
+    if show_manage:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📊 Open /manage", callback_data="manage:back"),
+        ]])
+    last_reply: dict[int, float] = {}
+
+    async def handler(message: Message) -> None:
+        if message.from_user is None:
+            return
+        user_id = message.from_user.id
+        now = clock()
+        last = last_reply.get(user_id)
+        if last is not None and now - last < cooldown_seconds:
+            logger.debug(f"No-chat note to {user_id} skipped, sent {now - last:.0f}s ago")
+            return
+        if len(last_reply) >= _NO_CHAT_TRACKED_MAX:
+            for uid in [u for u, t in last_reply.items() if now - t >= cooldown_seconds]:
+                del last_reply[uid]
+        await safe_reply(message, text, reply_markup=markup)
+        last_reply[user_id] = now
 
     return handler
 

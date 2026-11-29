@@ -334,3 +334,24 @@ NEW_CONTAINER_DISMISSED_MAX = 500
 NEW_CONTAINER_PENDING_MAX = 20
 # Names already asked about (or seen at startup) in this run, never asked again.
 NEW_CONTAINER_SEEN_MAX = 2000
+
+# C2: useful replies for installs without an AI key.
+# /diagnose without a provider shows Docker's facts and the tail of the logs
+# it already fetched: at most this many lines, cut to this many characters so
+# the facts and the tail fit one Telegram message.
+DIAGNOSE_FACTS_LOG_LINES = 15
+DIAGNOSE_FACTS_LOG_CHARS = 1500
+DIAGNOSE_FACTS_ERROR_CHARS = 300
+# Plain text with no chat handler gets one pointer per user in this window,
+# so someone typing several lines is not answered with the same note each time.
+NO_CHAT_REPLY_COOLDOWN_SECONDS = 300
+
+# C1: silent delivery for non-urgent messages, and quiet hours.
+# Default window when quiet_hours is turned on without start/end, in the
+# bot's timezone (TZ, default Europe/London).
+QUIET_HOURS_DEFAULT_START = "23:00"
+QUIET_HOURS_DEFAULT_END = "07:00"
+# The startup message waits up to this long for the notification relay's
+# first poll, so a relay that cannot fetch is listed there and not only on
+# /health. Only while the relay is running.
+NOTIFICATION_FIRST_POLL_WAIT_SECONDS = 5.0

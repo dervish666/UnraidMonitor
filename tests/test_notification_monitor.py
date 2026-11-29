@@ -33,7 +33,7 @@ def _monitor(notifications, state_path=None, importance="WARNING", muted=False, 
     mute.is_server_muted.return_value = muted
     sent: list[tuple[str, str]] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, loudness=None):
         sent.append((title, message))
         return True
 
@@ -120,7 +120,7 @@ async def test_a_failed_send_is_retried_next_poll(tmp_path):
     config = UnraidConfig(notifications_enabled=True)
     attempts = []
 
-    async def flaky(title, message, alert_type):
+    async def flaky(title, message, alert_type, loudness=None):
         attempts.append(title)
         if len(attempts) == 1:
             raise RuntimeError("telegram down")
@@ -158,7 +158,7 @@ async def test_a_send_reporting_false_is_retried_next_poll(tmp_path):
     results = [False, True]
     attempts = []
 
-    async def flaky(title, message, alert_type):
+    async def flaky(title, message, alert_type, loudness=None):
         attempts.append(title)
         return results[len(attempts) - 1]
 

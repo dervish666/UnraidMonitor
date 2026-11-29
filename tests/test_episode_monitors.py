@@ -64,7 +64,9 @@ class Sent:
         self.alerts: list[dict[str, Any]] = []
         self.results: list[bool] = []
 
-    async def __call__(self, title: str, message: str, alert_type: str, kind: str | None = None) -> bool:
+    async def __call__(
+        self, title: str, message: str, alert_type: str, kind: str | None = None, loudness: Any = None,
+    ) -> bool:
         self.alerts.append({"title": title, "message": message, "alert_type": alert_type, "kind": kind})
         return self.results.pop(0) if self.results else True
 

@@ -410,7 +410,7 @@ class GatedAlert:
         self.gate = asyncio.Event()
         self.results = list(results or [])
 
-    async def __call__(self, title, message, alert_type):
+    async def __call__(self, title, message, alert_type, loudness=None):
         self.calls.append(title)
         await self.gate.wait()
         return self.results.pop(0) if self.results else True

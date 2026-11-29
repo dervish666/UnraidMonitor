@@ -587,7 +587,9 @@ def register_commands(
         )
         _register_memory_commands(dp, memory_monitor, protected_containers, memory_config, state)
 
+        manage_registered = False
         if ignore_manager is not None and mute_manager is not None:
+            manage_registered = True
             _register_manage_commands(
                 dp, state, ignore_manager, mute_manager,
                 resource_monitor, unraid_system_monitor, server_mute_manager, array_mute_manager,
@@ -622,14 +624,29 @@ def register_commands(
             dp.callback_query.register(create_nl_confirm_callback(nl_processor, controller), F.data.startswith("nl_confirm:"))
             dp.callback_query.register(create_nl_cancel_callback(nl_processor), F.data.startswith("nl_cancel"))
             dp.message.register(create_nl_handler(nl_processor), NLFilter())
+        else:
+            _register_no_chat_handler(dp, chat_configured=nl_processor is not None, show_manage=manage_registered)
 
         # Must be last: an unfiltered handler claims every callback not matched above.
         dp.callback_query.register(unhandled_callback)
 
         return controller, diagnostic_service
 
+    _register_no_chat_handler(dp, chat_configured=nl_processor is not None, show_manage=False)
     dp.callback_query.register(unhandled_callback)
     return None, None
+
+
+def _register_no_chat_handler(dp: Dispatcher, chat_configured: bool, show_manage: bool) -> None:
+    """Answer plain text when no NL handler is registered to take it.
+
+    Registered where the NL handler would be: after every command, before
+    unknown_command. The two claim the same text, so only one is registered.
+    """
+    from src.bot.nl_handler import NLFilter, create_no_chat_handler
+    dp.message.register(
+        create_no_chat_handler(chat_configured=chat_configured, show_manage=show_manage), NLFilter(),
+    )
 
 
 # ---------------------------------------------------------------------------

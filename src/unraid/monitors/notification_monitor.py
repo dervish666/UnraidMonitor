@@ -15,6 +15,7 @@ import logging
 import os
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
+from src.alerts.loudness import Loudness
 from src.constants import (
     NOTIFICATION_DEDUP_HISTORY,
     NOTIFICATION_IMPORTANCE_LEVELS,
@@ -49,6 +50,17 @@ def _importance_rank(importance: str) -> int:
     except ValueError:
         logger.warning(f"Unrecognised notification importance {importance!r}; treating as urgent")
         return len(NOTIFICATION_IMPORTANCE_LEVELS)
+
+
+def notification_loudness(importance: str) -> Loudness:
+    """ALERT (or an importance Unraid has not used before) rings through quiet
+    hours, WARNING rings outside them, and anything below WARNING is silent."""
+    rank = _importance_rank(importance)
+    if rank >= _importance_rank("ALERT"):
+        return Loudness.URGENT
+    if rank >= _importance_rank("WARNING"):
+        return Loudness.NORMAL
+    return Loudness.SILENT
 
 
 def _load_seen(path: str) -> list[str]:
@@ -110,6 +122,9 @@ class UnraidNotificationMonitor:
         # (an API key without notification access) must not page "Unraid API
         # unavailable, array state unknown" or hold back the ladder's recovery.
         self.poll_health = PollHealth()
+        # Set once the first fetch has finished, either way, so the startup
+        # message can wait for it and list a relay that cannot fetch.
+        self.first_poll_done = asyncio.Event()
 
     @property
     def is_running(self) -> bool:
@@ -147,8 +162,10 @@ class UnraidNotificationMonitor:
         except Exception as e:
             logger.error(f"Failed to fetch Unraid notifications: {e}")
             self.poll_health.failed(e)
+            self.first_poll_done.set()
             return 0
         self.poll_health.ok()
+        self.first_poll_done.set()
 
         # First run on a fresh install: record what's already there rather than
         # replaying a backlog of old notifications into the chat.
@@ -197,6 +214,7 @@ class UnraidNotificationMonitor:
                     title=self._format_title(notification),
                     message=self._format_message(notification),
                     alert_type=NOTIFICATION_ALERT_TYPE,
+                    loudness=notification_loudness(str(notification.get("importance") or "")),
                 )
             except Exception as e:
                 logger.error(f"Failed to relay notification {notification.get('id')}: {e}")
@@ -219,6 +237,8 @@ class UnraidNotificationMonitor:
                         f"over the next few polls. The Unraid web UI has them all now."
                     ),
                     alert_type=NOTIFICATION_ALERT_TYPE,
+                    # The held-back ones ring (or not) on their own when they go out.
+                    loudness=Loudness.SILENT,
                 )
             except Exception as e:
                 logger.error(f"Failed to send notification overflow notice: {e}")

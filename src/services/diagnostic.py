@@ -106,6 +106,10 @@ class DiagnosticContext:
     alert_context: str = ""
     brief_summary: str | None = None
     created_at: datetime | None = None
+    # When the container last stopped (State.FinishedAt). The uptime above
+    # counts from the last start to now, so for a stopped container it says
+    # nothing about how long it ran.
+    finished_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.created_at is None:
@@ -179,6 +183,7 @@ class DiagnosticService:
         oom_killed = state.get("OOMKilled", False)
         state_error = state.get("Error", "")
         started_at = _parse_docker_timestamp(state.get("StartedAt", ""))
+        finished_at = _parse_docker_timestamp(state.get("FinishedAt", ""))
         restart_count = attrs.get("RestartCount", 0)
 
         # Calculate uptime
@@ -244,7 +249,16 @@ class DiagnosticService:
             restart_policy=restart_policy,
             health_status=health_status,
             alert_context=alert_context,
+            finished_at=finished_at,
         )
+
+    def has_ai(self) -> bool:
+        """Whether a diagnosis gets an AI analysis or Docker's facts alone.
+
+        Resolved on every call, because /model can add or drop a provider at
+        runtime.
+        """
+        return self._resolve_provider() is not None
 
     def _resolve_provider(self) -> Any:
         """Resolve the current LLM provider, preferring registry for runtime changes."""

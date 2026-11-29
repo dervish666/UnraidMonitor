@@ -19,6 +19,7 @@ poller that finds one going out leaves the decision to its next poll.
 import logging
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
+from src.alerts.loudness import Loudness
 from src.constants import UNRAID_UNAVAILABLE_AFTER_FAILURES
 from src.utils.poll_health import PollHealth
 
@@ -67,7 +68,9 @@ class UnraidAvailability:
             return
         if self._mute_manager.is_server_muted():
             return
-        await self._announce(False, "Unraid API Restored", "Talking to the Unraid API again.")
+        await self._announce(
+            False, "Unraid API Restored", "Talking to the Unraid API again.", Loudness.SILENT,
+        )
 
     async def record_failure(self, poller: str, error: Any) -> None:
         health = self.poll(poller)
@@ -85,9 +88,11 @@ class UnraidAvailability:
             f"{health.consecutive_failures} {poller} polls in a row failed.\n"
             f"Last error: {error}\n\n"
             f"Array, disk and system state are unknown, not healthy.",
+            # Nothing on the server is being watched: rings through quiet hours.
+            Loudness.URGENT,
         )
 
-    async def _announce(self, outage: bool, title: str, message: str) -> None:
+    async def _announce(self, outage: bool, title: str, message: str, loudness: Loudness) -> None:
         """Send one outage or recovery message; commit the state only if delivered.
 
         No await separates a caller's test of _announcing from the set here,
@@ -95,14 +100,16 @@ class UnraidAvailability:
         """
         self._announcing = True
         try:
-            if await self._send(title, message):
+            if await self._send(title, message, loudness):
                 self._outage_announced = outage
         finally:
             self._announcing = False
 
-    async def _send(self, title: str, message: str) -> bool:
+    async def _send(self, title: str, message: str, loudness: Loudness) -> bool:
         try:
-            return bool(await self._on_alert(title=title, message=message, alert_type="server"))
+            return bool(await self._on_alert(
+                title=title, message=message, alert_type="server", loudness=loudness,
+            ))
         except Exception as e:
             logger.error(f"Failed to send Unraid availability alert: {e}")
             return False
