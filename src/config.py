@@ -1431,6 +1431,7 @@ class ConfigWriter:
                     "memory_usage": UNRAID_MEMORY_USAGE_THRESHOLD,
                     "disk_temp": UNRAID_DISK_TEMP_THRESHOLD,
                     "array_usage": UNRAID_ARRAY_USAGE_THRESHOLD,
+                    "cache_usage": UNRAID_CACHE_USAGE_THRESHOLD,
                 },
             },
         }

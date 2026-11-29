@@ -9,20 +9,23 @@ A Telegram bot for monitoring Docker containers and Unraid servers. Get real-tim
 - **Interactive Setup Wizard** - Guided first-run setup via Telegram with auto-classification of containers
 - **Container Monitoring** - Status, health checks, crash detection, and recovery notifications
 - **Resource Alerts** - CPU/memory usage with per-container thresholds, adjustable directly from alert buttons
-- **Log Watching** - Automatic alerts when errors appear in container logs
-- **AI Diagnostics** - LLM-powered log analysis and troubleshooting (Anthropic, OpenAI, or Ollama)
+- **Log Watching** - Alerts when errors appear in container logs. Pick the watched containers from `/manage` → ⚙️ Features, and a container you install later gets one "watch its logs?" question
+- **Diagnostics** - `/diagnose` explains a container's trouble with an LLM (Anthropic, OpenAI, or Ollama). Without one it shows Docker's facts and the recent log lines
 - **Smart Ignore Patterns** - AI-generated patterns to filter known errors, with interactive toggle selection
 - **Multi-Provider LLM** - Switch between Anthropic Claude, OpenAI GPT, or local Ollama models at runtime
 - **Container Control** - Start, stop, restart, and pull containers with inline confirmation buttons
 - **Image-Update Detection** - Opt-in daily digest of containers with newer images available, with Pull buttons
 - **Auto-Heal** - Opt-in automatic restart of unhealthy containers (HEALTHCHECK failures) with storm guard
-- **Unraid Server Monitoring** - CPU/memory, disk temperatures, array health, and parity-operation progress
+- **Unraid Server Monitoring** - CPU/memory, disk temperatures, array health, array and cache pool usage, and parity-operation progress
 - **Unraid Notification Relay** - Opt-in forwarding of Unraid's own notification feed (SMART, disk errors, share full) with an adjustable importance floor
 - **UPS Monitoring (NUT)** - Reads your UPS over the network from a [NUT](https://networkupstools.org/) server: mains loss, low battery, overload and bypass alerts, plus `/ups` for battery and runtime
 - **Memory Pressure Management** - Automatic container priority handling during high memory
-- **Mute System** - Temporarily silence alerts per container, server, or array
+- **Mute System** - Temporarily silence alerts per container, or for server, array and UPS alerts
+- **Quiet Delivery** - Recoveries, reminders and digests arrive without a sound. Optional quiet hours let only urgent alerts ring overnight
+- **Offline Report** - After the bot has been down, the startup message says for how long, and one alert lists the containers that did not come back, with Start buttons
+- **Off-Host Heartbeat** - Optional push URL (Healthchecks.io, Uptime Kuma) pinged every minute, so a dead bot or host gets noticed somewhere else
 - **Natural Language Chat** - Ask questions naturally instead of using commands
-- **Interactive Dashboard** - `/manage` hub for status, resources, server, disks, ignores, mutes, and a Features panel to toggle optional monitors
+- **Interactive Dashboard** - `/manage` hub for status, resources, server, disks, ignores, mutes, a Thresholds panel for every alert threshold, and a Features panel to toggle optional monitors
 - **Sectioned Help** - `/help` with navigable category buttons instead of a text wall
 
 ## Screenshots
@@ -38,83 +41,16 @@ A Telegram bot for monitoring Docker containers and Unraid servers. Get real-tim
 | <img src="screenshots/manage-dashboard.png" alt="The /manage dashboard showing server CPU, RAM and uptime with buttons for Status, Resources, Server, Disks, Manage Ignores, Manage Mutes and Features" width="420"> | <img src="screenshots/command-menu.png" alt="Telegram autocomplete listing the bot commands with a one-line description of each" width="420"> |
 | **The `/manage` hub.** Server vitals at the top, then every panel one tap away, feature toggles included. | **Commands, if you want them.** The menu is built from what your install actually has enabled, so it never offers something the bot cannot do. |
 
-## What's New in v0.23.0
+## What's New in v0.24.0
 
-- **Health alerts and auto-heal work** - Docker's unhealthy events were being missed, so neither ever fired. A container that goes unhealthy during a mute is announced when the mute ends
-- **Alerts survive a Telegram outage** - A failed send is retried on the next poll instead of being recorded as sent, and `/mute-server` now mutes system, array and UPS alerts as it says
-- **One alert per problem** - A sustained high reading sends one alert, a reminder every 6 hours and a recovery message, instead of repeating every 5 minutes. `docker stop` is no longer reported as a crash
-- **Safer actions** - Restart buttons on alerts ask for confirmation, chat confirmations are single-use and expire, and `/pull` never removes a container until its replacement is running
-- **Sturdier startup and state** - The bot runs without Docker and picks it up later, `/health` shows when each monitor last succeeded, config typos are named, and a corrupt data file is kept aside and reported instead of replaced
+- **Good news arrives silently.** Recoveries, reminders and digests no longer buzz your phone. Optional [quiet hours](#quiet-hours) let only urgent alerts ring overnight: crashes, disk faults, the UPS on battery
+- **Cache pools and thresholds.** A cache pool filling up now alerts, and `/manage` → 🎚️ Thresholds shows every alert threshold with buttons to raise or lower it
+- **Choose watched logs from Telegram.** `/manage` → ⚙️ Features → Configure log watching. A container you install later gets one question: watch its logs?
+- **An away report.** After the bot has been offline, the startup message says for how long, and a few minutes later one alert lists containers that did not come back, with Start buttons
+- **Diagnose works without AI.** With no provider set it shows Docker's facts and the recent log lines
+- **A safer `/pull`.** It pulls the tag the container follows, keeps the old container until the new one has stayed up, and puts it back if the new one fails
 
-## What's New in v0.22.5
-
-- **Ollama models get tools only when they support them** - The bot now asks Ollama which models can use tools instead of guessing from the name, so models like Gemma 2 chat normally instead of failing
-- **Pull keeps your networks** - Updating a container with Pull now reconnects every network it was on, not just the main one
-
-## What's New in v0.22.4
-
-- **Ollama and OpenAI chat can use tools again** - A question that needed a tool, such as container status, failed on the follow-up request. Newer Ollama models like Qwen 3.5 are also recognised as tool-capable
-
-## What's New in v0.22.3
-
-- **Unraid notifications stop going missing** - Ones with underscores in them, such as disk names and serial numbers, failed to send. Any alert whose formatting won't parse now goes out as plain text
-- **No UPS, no fuss** - The startup message only mentions UPS if you turned it off or it stopped answering
-
-## What's New in v0.22.2
-
-- **A startup message you can read at a glance** - Anything that needs a look comes first, the rest is one line, and it names the AI model each feature uses. It also stopped claiming UPS monitoring was off when it was on
-
-## What's New in v0.22.1
-
-- **AI features use the newest Claude models again** - Picking a model with `/model` used to freeze the bot on whatever was newest that day. `sonnet` and `opus` now always mean the latest, and existing choices upgrade themselves. A full model ID you pick on purpose stays pinned
-
-## What's New in v0.22.0
-
-- **Stopping a watched container no longer hammers Docker** - The log watcher re-checked a stopped container hundreds of times a second until it came back. It now waits between checks
-- **Crash alerts get through** - An error alert no longer silences the crash alert that follows it, and "RESTART LOOP" now fires for containers crashing a minute or more apart
-- **Memory handling can't get stuck** - Four ways the memory monitor could go quiet for good are fixed, and container memory now matches `docker stats` on Unraid 7 instead of counting the disk cache
-- **UPS and mutes** - A power cut that starts during a mute is reported when the mute ends if you're still on battery, and `/ups` during a network blip no longer hides a real outage
-- **Ignore Similar works on long errors** - It used to save a pattern that could never match
-
-## What's New in v0.21.2
-
-- **Replying to an alert now picks the right container** - `/mute`, `/ignore` and `/diagnose` read the container name off the alert you replied to. Replying to a restart-loop alert used to mute a container called "4" (the crash count) and tell you it had worked. Reply-to-alert `/diagnose` had never worked on anything but resource alerts
-- **The 🔄 Restart button on an alert asks first** - It restarted immediately on one tap, while `/restart` has always wanted a ✅. Alerts stay in your chat for days, so a stale one was a mis-tap away from bouncing a container
-- **A full array no longer texts you every five minutes** - The capacity warning now fires once per crossing and re-arms when usage drops back under the threshold
-- **Fewer slow leaks** - The Unraid client stopped leaking a connection on every network drop, and your runtime `/model` choice survives a crash mid-save
-
-## What's New in v0.21.1
-
-- **Memory was reported as ~98% when the real figure was ~55%** - The percentage came from one Unraid API field and the gigabytes from another, and those two mean different things. `/server`, the Memory Critical alert body and the figures handed to the AI were all wrong together. Alert thresholds read the percentage, so no false alerts were firing
-- **`/server detailed` now shows the total and the reclaimable disk cache** - "55% used" next to "0.5 GB free" was baffling without them
-
-## What's New in v0.21.0
-
-- **UPS monitoring, over the network** - The bot reads your UPS from a [NUT](https://networkupstools.org/) server, so the UPS does not have to be plugged into the machine running the bot. Alerts on mains loss, low battery, overload and bypass
-- **New `/ups` command** - Model, status, battery percentage, runtime left, load and input voltage. `/ups detailed` dumps every variable
-- **On by default, quiet by default** - With no NUT server to talk to it logs one line and stays silent, rather than nagging the majority of installs that have no UPS. Turn it off in `/manage` -> ⚙️ Features
-- **A UPS it cannot read says "unavailable", never "healthy"** - A monitor that lost contact with `upsd` knows nothing, and reporting that as an OK would be worse than useless
-
-> **Setup gotcha:** `upsd` binds to `127.0.0.1` only by default. If the bot runs in a container you need `LISTEN 0.0.0.0 3493` in `upsd.conf` before it can connect. See [Configure NUT](#5-configure-nut-for-ups-monitoring-optional).
-
-## What's New in v0.20.0
-
-- **No more false parity alarms** - A parity sync or disk rebuild is reported as progress ("45% complete"), not as a disk problem, and you're told when it finishes. A genuinely failed disk still alerts during a sync
-- **Unraid notifications in Telegram** - Opt-in relay of Unraid's own notification feed (SMART, disk errors, share full, parity results) so everything lands in one place. Enable in `/manage` → ⚙️ Features
-- **Control how chatty it is** - The notification button cycles WARNING+ (default), ALERT only, or everything including INFO, and applies instantly
-
-## What's New in v0.19.0
-
-- **Four broken buttons fixed** - Array threshold options no longer fail silently *after* saving the value; Stop buttons on memory alerts now work even with memory management disabled; "Re-mute 1h" means one hour rather than sixty
-- **Command autocomplete** - Type `/` in Telegram to see every command, built from the features your install actually has enabled
-- **`/manage` panels have Back and Refresh** - Status, Resources, Server and Disks are no longer dead ends
-- **`/pull` keeps your GPU** - nvidia device access, custom runtimes and supplementary groups now survive a container update
-- **Failures are visible** - A handler that crashes replies instead of going quiet, and no button can spin forever
-- **Top memory users on pressure alerts** - Memory warnings list the top 5 memory-consuming containers, largest first, with a one-tap 🔄 Restart for containers that just need a bounce (v0.18.0)
-
-> **Note on UPS support:** UPS monitoring reads from a NUT server, not from Unraid's API. Unraid exposes `upsDevices`, but that data comes from `apcupsd` over a local USB link, which is no use to a bot in a container and no use at all without the cable. NUT works over TCP, so it covers both cases. See the [changelog](CHANGELOG.md).
-
-See the [changelog](CHANGELOG.md) for full details.
+Older releases and every fix are in the [changelog](CHANGELOG.md).
 
 ---
 
@@ -392,6 +328,7 @@ log_watching:
     - "DeprecationWarning"
     - "DEBUG"
   cooldown_seconds: 900  # 15 min between alerts for same container
+  new_container_prompt: true  # Ask "watch its logs?" when a new container appears
 
 # Containers to hide from status reports
 ignored_containers:
@@ -483,6 +420,7 @@ unraid:
     memory_usage: 90     # Alert above this %
     disk_temp: 50        # Alert above this temp (C)
     array_usage: 85      # Alert above this %
+    cache_usage: 85      # Alert when a cache pool is above this %
     # ups_battery: 30    # IGNORED - see `nut.thresholds.battery_charge` below
 
   notifications:
@@ -499,11 +437,20 @@ floored at `WARNING`, because the feed also carries routine INFO chatter
 Toggle it from Telegram with `/manage` → ⚙️ Features. Enabling or disabling
 restarts the bot; changing the importance floor applies immediately.
 
+Every threshold above (and the UPS ones below) can be changed from
+`/manage` → 🎚️ Thresholds, or from the Adjust buttons on an alert. A
+threshold alert fires once, reminds you every 6 hours while the problem
+lasts, and sends one recovery when it clears.
+
 ### UPS Monitoring (NUT)
 
 Reads your UPS from a [NUT](https://networkupstools.org/) server over TCP 3493.
 Enabled by default, but it does nothing until a host resolves, and it never
 alerts about a NUT server it has never reached.
+
+Why NUT and not Unraid's API: Unraid exposes `upsDevices`, but that data comes
+from `apcupsd` over a local USB link, which is no use to a bot in a container.
+NUT works over TCP, so it covers both cases.
 
 ```yaml
 nut:
@@ -555,6 +502,28 @@ auto_heal:
   window_minutes: 60         # Rolling window for the restart count
 ```
 
+An unhealthy alert for a container not on the list has a 🩹 Auto-heal this button that adds it.
+
+### Quiet Hours
+
+Recoveries, reminders, digests and progress messages always arrive silently. Quiet hours go further: inside the window only urgent alerts make a sound (crashes, disk faults, UPS on battery, low battery or forced shutdown, critical memory, Unraid API down, ALERT-level relays, auto-heal giving up). Everything else still arrives, just without the buzz.
+
+```yaml
+quiet_hours:
+  enabled: false   # Off by default
+  start: "23:00"   # In the TZ timezone (default Europe/London)
+  end: "07:00"     # An end before the start runs across midnight
+```
+
+### Off-Host Heartbeat
+
+The Docker healthcheck only works while the host is up. To hear about a dead bot or a dead server, point `heartbeat_url` at a push monitor ([Healthchecks.io](https://healthchecks.io), an Uptime Kuma push monitor). The bot pings it every 60 seconds while its monitors are running; when the pings stop, that service raises the alarm. `/health` shows the last ping, with the URL cut to its host.
+
+```yaml
+bot:
+  heartbeat_url: "https://hc-ping.com/your-uuid"
+```
+
 ---
 
 ## Commands
@@ -563,16 +532,16 @@ auto_heal:
 
 | Command | Description |
 |---------|-------------|
-| `/status` | Overview of all containers |
+| `/status` | Overview of all containers, with a button for each stopped or unhealthy one (up to 8) |
 | `/status <name>` | Details for a specific container |
 | `/resources` | CPU/memory usage for all containers |
 | `/resources <name>` | Detailed stats with thresholds |
 | `/logs <name> [n]` | Last n log lines (default 20) |
-| `/diagnose <name>` | AI log analysis with 📋 More Details button |
+| `/diagnose <name>` | AI log analysis with 📋 More Details button, or Docker's facts and recent logs without AI |
 | `/restart <name>` | Restart with ✅ Confirm / ❌ Cancel buttons |
 | `/stop <name>` | Stop with confirmation buttons |
 | `/start <name>` | Start with confirmation buttons |
-| `/pull <name>` | Pull latest image and recreate (with confirmation) |
+| `/pull <name>` | Pull the image tag the container follows and recreate it (with confirmation). Keeps the old container until the new one has stayed up |
 
 **Tip:** Partial names work — `/status rad` matches `radarr`
 
@@ -593,16 +562,18 @@ auto_heal:
 |---------|-------------|
 | `/mute <name> <duration>` | Mute container (e.g., `/mute plex 2h`, `/mute handbrake 1w`; max 7 days) |
 | `/unmute <name>` | Unmute a container |
-| `/mute-server <duration>` | Mute system, array and UPS alerts together |
-| `/unmute-server` | Unmute all three |
-| `/mute-array <duration>` | Mute array alerts |
-| `/unmute-array` | Unmute array alerts |
+| `/mute_server <duration>` | Mute system, array and UPS alerts together |
+| `/unmute_server` | Unmute all three |
+| `/mute_array <duration>` | Mute array alerts |
+| `/unmute_array` | Unmute array alerts |
 | `/mutes` | Show all active mutes |
 | `/ignore` | Select errors to ignore with ☐/☑ toggle buttons |
 | `/ignores` | List all ignore patterns |
-| `/cancel-kill` | Cancel pending memory pressure kill |
+| `/cancel_kill` | Cancel pending memory pressure kill |
 
 **Duration formats:** `30m`, `2h`, `1d`, `1w`
+
+The hyphenated spellings (`/mute-server`, `/cancel-kill` and so on) still work. Telegram's menu and tappable links take no hyphens, so the bot shows the underscore names.
 
 ### Setup & Management
 
@@ -610,7 +581,7 @@ auto_heal:
 |---------|-------------|
 | `/setup` | Re-run the setup wizard (merges with existing config) |
 | `/cancel` | Exit the setup wizard mid-flow |
-| `/manage` | Interactive dashboard — status, resources, server, disks, ignores, mutes, features |
+| `/manage` | Interactive dashboard: status, resources, server, disks, ignores, mutes, thresholds, features |
 | `/health` | Bot version, uptime, and monitor status |
 | `/model` | Switch the global LLM provider and model at runtime |
 | `/model <feature> <model>` | Per-feature model override (`chat`, `diagnose`, `analyze`); `default` resets to global |
@@ -628,7 +599,7 @@ Instead of commands, you can ask questions naturally:
 
 Follow-up questions work too — say "restart it" after discussing a container.
 
-**Note:** Requires at least one LLM provider to be configured (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_HOST`). Use `/model` to switch providers.
+**Note:** Requires at least one LLM provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_HOST`) and a working Docker connection. Without them, a plain message gets a pointer to what is missing. Use `/model` to switch providers.
 
 ---
 
@@ -756,7 +727,7 @@ This means the container can't access the Docker socket.
 - Check logs for API errors
 - Use `/model` to see which providers are configured and switch between them
 - If using Ollama, ensure the server is reachable and has models pulled
-- The bot works without AI — you'll get basic alerts, but `/diagnose` and natural language chat won't work
+- The bot works without AI. Alerts are unchanged, `/diagnose` shows Docker's facts and the recent log lines, and natural language chat is off
 
 ### UPS monitoring not working
 
@@ -817,7 +788,11 @@ data/
 ├── model_selection.json    # Active LLM provider/model choice
 ├── chat_ids.json           # Persistent Telegram chat IDs for alert delivery across restarts
 ├── announced_version.json  # Last-announced version (gates the startup "What's new" message)
-└── announced_updates.json  # Image-update dedup map (stops restarts re-announcing the same update)
+├── announced_updates.json  # Image-update dedup map (stops restarts re-announcing the same update)
+├── announced_notifications.json  # Relayed Unraid notification ids (no repeats after a restart)
+├── dead_monitor_restart.json     # Last self-restart after every monitor died (at most one per 30 minutes)
+├── last_alive.json               # Time, version and running containers, for the offline report
+└── log_watch_dismissed.json      # Containers you answered "Not now" for
 ```
 
 ---

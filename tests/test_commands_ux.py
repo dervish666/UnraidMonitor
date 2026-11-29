@@ -440,7 +440,7 @@ async def test_every_panel_button_opens_its_picker_and_lands_back_on_the_panel(t
     _, panel = render()
     metric_buttons = [b for b in _buttons(panel) if b.callback_data.split(":")[0] in pickers]
     assert {b.callback_data.split(":")[1] for b in metric_buttons} == {
-        "cpu_temp", "cpu_usage", "memory_usage", "capacity", "cache_usage", "disk_temp",
+        "cpu_usage", "memory_usage", "capacity", "cache_usage", "disk_temp",
         "battery_charge", "load",
     }
 

@@ -540,8 +540,9 @@ def manage_delete_mute_callback(
 # (picker prefix, metric, short button label), per group. The metric names
 # are the pickers' keys in alert_callbacks._UNRAID_METRICS.
 _THRESHOLD_GROUPS: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
+    # No CPU temp: the Unraid API reports none (client.py sets it to None),
+    # so that threshold never fires and a picker for it would change nothing.
     "server": ("🖥️ *Server*", [
-        ("srv_thresh", "cpu_temp", "CPU temp"),
         ("srv_thresh", "cpu_usage", "CPU usage"),
         ("srv_thresh", "memory_usage", "Memory"),
     ]),
