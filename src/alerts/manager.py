@@ -1,12 +1,12 @@
 import logging
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 
 from src.alerts.loudness import Loudness
-from src.constants import IMAGE_UPDATE_MAX_SHOWN
+from src.constants import HEAL_ADD_PREFIX, IMAGE_UPDATE_MAX_SHOWN
 from src.utils.formatting import (
     escape_markdown, fit_callback, fit_name_and_text, format_bytes, format_uptime, parse_int,
     strip_log_timestamps,
@@ -149,11 +149,18 @@ class ChatIdStore:
 class AlertManager:
     """Manages sending alerts to Telegram."""
 
-    def __init__(self, bot: Bot, chat_id: int, error_display_max_chars: int = 200, cooldown_seconds: int = 900):
+    def __init__(
+        self, bot: Bot, chat_id: int, error_display_max_chars: int = 200, cooldown_seconds: int = 900,
+        heal_offer: Callable[[str], bool] | None = None,
+    ):
         self.bot = bot
         self.chat_id = chat_id
         self.error_display_max_chars = error_display_max_chars
         self.cooldown_seconds = cooldown_seconds
+        # Whether an unhealthy alert for this container offers "Auto-heal
+        # this". Set only where the heal_add: handler is registered (startup
+        # passes the same HealOffer to both), so the button never dangles.
+        self.heal_offer = heal_offer
 
     async def _deliver(
         self, text: str, keyboard: InlineKeyboardMarkup | None, sent_msg: str, fail_msg: str,
@@ -270,9 +277,7 @@ Uptime: {uptime_str}"""
 
 {count_text}
 
-Latest: `{display_error}`
-
-/logs {container_name} 50 - View last 50 lines"""
+Latest: `{display_error}`"""
 
         # The preview is what gets cut first: the name has to survive for
         # the handler to find the container at all.
@@ -393,6 +398,13 @@ Exceeded for: {duration_str}
         safe_name = escape_markdown(container_name)
         text = f"🏥 *UNHEALTHY:* {safe_name}\n\nHealth check status: {health_status}"
 
+        quiet_row = [
+            InlineKeyboardButton(text="🔕 Mute 1h", callback_data=fit_callback("mute:", container_name, ":60")),
+        ]
+        if self.heal_offer is not None and self.heal_offer(container_name):
+            quiet_row.append(InlineKeyboardButton(
+                text="🩹 Auto-heal this", callback_data=fit_callback(HEAL_ADD_PREFIX, container_name),
+            ))
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -400,6 +412,7 @@ Exceeded for: {duration_str}
                     InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
                     InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", container_name)),
                 ],
+                quiet_row,
             ]
         )
 

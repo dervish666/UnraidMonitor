@@ -159,10 +159,15 @@ def ups_command(
 
 def ups_mute_callback(
     mute_manager: "ServerMuteManager",
+    offer_unmute: bool = False,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for the mute buttons on a UPS alert (ups_mute:<minutes>).
 
-    Undo points at /unmute-server, which clears system, array and UPS mutes
-    together; there is no UPS-only unmute yet.
+    The undo named is /manage → Mutes, which unmutes UPS alone: /unmute_server
+    would also lift a system or array mute the user still wants.
+    *offer_unmute* adds a UPS-only Unmute button (mdm:ups).
     """
-    return category_mute_callback(mute_manager.mute_ups, "UPS", "/unmute-server")
+    return category_mute_callback(
+        mute_manager.mute_ups, "UPS", "/unmute_server", "mdm:ups:ups" if offer_unmute else None,
+        undo_text="To unmute early: /manage → Mutes.",
+    )

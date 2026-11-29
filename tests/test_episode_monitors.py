@@ -66,6 +66,7 @@ class Sent:
 
     async def __call__(
         self, title: str, message: str, alert_type: str, kind: str | None = None, loudness: Any = None,
+        severity: Any = None,
     ) -> bool:
         self.alerts.append({"title": title, "message": message, "alert_type": alert_type, "kind": kind})
         return self.results.pop(0) if self.results else True
@@ -120,7 +121,7 @@ async def test_array_capacity_hovering_on_the_line_alerts_once():
     monitor, sent = _array_monitor(readings, config=UnraidConfig())
     for _ in readings:
         await monitor.check_once()
-    assert sent.titles == ["💾 Array Capacity Warning"]
+    assert sent.titles == ["Array 85% full"]
     assert sent.alerts[0]["kind"] == "capacity"
 
 
@@ -135,7 +136,7 @@ async def test_array_capacity_reminds_after_six_hours_then_recovers_once():
     await monitor.check_once()
     await monitor.check_once()
     assert sent.titles == [
-        "💾 Array Capacity Warning", "💾 Array Capacity Warning", "Array Capacity Normal",
+        "Array 90% full", "Array 90% full", "Array usage back to normal",
     ]
     assert "Still over after 6h" in sent.alerts[1]["message"]
     assert sent.alerts[2]["alert_type"] == "recovery"
@@ -149,8 +150,8 @@ async def test_array_capacity_alert_lost_to_an_outage_is_retried():
         await monitor.check_once()
     # failed alert, alert, held, failed recovery, recovery
     assert sent.titles == [
-        "💾 Array Capacity Warning", "💾 Array Capacity Warning",
-        "Array Capacity Normal", "Array Capacity Normal",
+        "Array 90% full", "Array 90% full",
+        "Array usage back to normal", "Array usage back to normal",
     ]
 
 
@@ -172,7 +173,7 @@ async def test_a_full_pool_alerts_once():
 
     await monitor.check_once()
     await monitor.check_once()
-    assert sent.titles == ["💾 Cache Pool Capacity Warning"]
+    assert sent.titles == ["Cache pool cache 92% full"]
     alert = sent.alerts[0]
     assert alert["kind"] == "cache_usage" and alert["alert_type"] == "array"
     assert "Pool: cache" in alert["message"]
@@ -185,7 +186,7 @@ async def test_cache_pool_episode_recovers_once_after_the_mover_runs():
     monitor, sent = _array_monitor(readings)
     for _ in readings:
         await monitor.check_once()
-    assert sent.titles == ["💾 Cache Pool Capacity Warning", "Cache Pool Capacity Normal"]
+    assert sent.titles == ["Cache pool cache 90% full", "Cache pool cache back to normal"]
 
 
 async def test_cache_pool_threshold_is_read_live():
@@ -196,7 +197,7 @@ async def test_cache_pool_threshold_is_read_live():
     assert sent.alerts == []
     config.cache_usage_threshold = 85
     await monitor.check_once()
-    assert sent.titles == ["💾 Cache Pool Capacity Warning"]
+    assert sent.titles == ["Cache pool cache 88% full"]
 
 
 async def test_multi_device_pool_alerts_once_naming_the_first_device():
@@ -254,8 +255,8 @@ async def test_disk_temperature_reminder_and_recovery():
     await monitor.check_once()
     await monitor.check_once()
     assert sent.titles == [
-        "💾 Data Disk High Temperature", "💾 Data Disk High Temperature",
-        "Data Disk Temperature Normal",
+        "Disk 1 hot (55°C)", "Disk 1 hot (55°C)",
+        "Disk 1 temperature back to normal",
     ]
     assert sent.alerts[0]["kind"] == "disk_temp"
     assert "Still hot after 6h" in sent.alerts[1]["message"]
@@ -278,7 +279,7 @@ async def test_array_mute_expiry_reannounces_a_pool_still_full(tmp_path):
     _expire(mutes, "array")
     await monitor.check_once()  # first poll after expiry
     await monitor.check_once()  # and only once
-    assert sent.titles == ["💾 Cache Pool Capacity Warning"] * 2
+    assert sent.titles == ["Cache pool cache 95% full"] * 2
     assert "Still over after" in sent.alerts[1]["message"]
 
 
@@ -292,7 +293,7 @@ async def test_array_mute_expiry_closes_an_episode_that_ended_under_it(tmp_path)
     await monitor.check_once()
     _expire(mutes, "array")
     await monitor.check_once()
-    assert sent.titles == ["💾 Cache Pool Capacity Warning", "Cache Pool Capacity Normal"]
+    assert sent.titles == ["Cache pool cache 95% full", "Cache pool cache back to normal"]
 
 
 def _system_monitor(mutes: Any, temps: list[float]) -> tuple[UnraidSystemMonitor, Sent]:
@@ -316,7 +317,7 @@ async def test_early_system_unmute_reannounces_a_cpu_still_hot(tmp_path):
     rearm_unmuted(("server",), system_monitor=monitor)
     await monitor.check_once()
     await monitor.check_once()
-    assert sent.titles == ["High CPU Temperature", "High CPU Temperature"]
+    assert sent.titles == ["High CPU temperature (90°C)", "High CPU temperature (90°C)"]
     assert sent.alerts[1]["kind"] == "cpu_temp"
 
 
@@ -328,7 +329,7 @@ async def test_system_mute_expiry_reannounces_without_any_command(tmp_path):
     await monitor.check_once()
     _expire(mutes, "server")
     await monitor.check_once()
-    assert sent.titles == ["High CPU Temperature", "High CPU Temperature"]
+    assert sent.titles == ["High CPU temperature (90°C)", "High CPU temperature (90°C)"]
 
 
 async def test_a_mute_no_poll_saw_rearms_nothing(tmp_path):
@@ -339,7 +340,7 @@ async def test_a_mute_no_poll_saw_rearms_nothing(tmp_path):
     mutes.mute_system(timedelta(hours=1))
     mutes.unmute_system()
     await monitor.check_once()
-    assert sent.titles == ["High CPU Temperature"]
+    assert sent.titles == ["High CPU temperature (90°C)"]
 
 
 class _Ups:
@@ -359,7 +360,7 @@ async def test_ups_mute_expiry_reannounces_a_load_still_high(tmp_path):
     _expire(mutes, "ups")
     await ups.check_once()
     await ups.check_once()
-    assert sent.titles == ["UPS Load High", "UPS Load High"]
+    assert sent.titles == ["UPS load high (95%)", "UPS load high (95%)"]
     assert "Still high after" in sent.alerts[1]["message"]
 
 
@@ -410,7 +411,7 @@ async def test_threshold_buttons_follow_the_kind_not_the_headline(tmp_path):
     # The old headline with no kind gets mute buttons only.
     await handler("💾 Array Capacity Warning", "body", "array")
     assert _buttons(bot) == ["arr_mute:60", "arr_mute:1440"]
-    await handler("High CPU Temperature", "body", "server")
+    await handler("High CPU temperature", "body", "server")
     assert _buttons(bot) == ["srv_mute:60", "srv_mute:1440"]
 
 
@@ -534,7 +535,7 @@ async def test_low_battery_repeats_as_a_countdown_and_a_new_cut_alerts_at_once()
     ups._battery_episodes.clock = lambda: later
     for _ in range(3):
         await ups.check_once()
-    low = [a["message"] for a in sent.alerts if a["title"] == "UPS Battery Low"]
+    low = [a["message"] for a in sent.alerts if a["title"].startswith("UPS battery low")]
     assert [m.split("%")[0] for m in low] == ["Battery at 45", "Battery at 40", "Battery at 39"]
-    assert "UPS Back On Mains" in sent.titles
-    assert "UPS Battery Normal" not in sent.titles
+    assert "UPS back on mains" in sent.titles
+    assert not any("battery" in t.lower() and "normal" in t.lower() for t in sent.titles)

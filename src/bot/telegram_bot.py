@@ -15,7 +15,15 @@ from src.constants import (
 )
 from src.state import ContainerStateManager
 from src.utils.formatting import escape_markdown, safe_reply
-from src.bot.commands import help_command, help_section_callback, help_back_callback, status_command, logs_command
+from src.bot.commands import (
+    STATUS_DETAIL_PREFIX,
+    help_command,
+    help_section_callback,
+    help_back_callback,
+    status_command,
+    status_detail_callback,
+    logs_command,
+)
 from src.bot.control_commands import (
     restart_command,
     stop_command,
@@ -54,6 +62,8 @@ from src.bot.alert_callbacks import (
     server_mute_callback,
     server_threshold_callback,
     server_set_threshold_callback,
+    ups_threshold_callback,
+    ups_set_threshold_callback,
 )
 from src.bot.memory_commands import cancel_kill_command
 from src.bot.mute_command import mute_command, mutes_command, unmute_command
@@ -70,6 +80,8 @@ from src.bot.manage_command import (
     manage_delete_ignore_callback,
     manage_delete_mute_callback,
     manage_features_callback,
+    manage_thresholds_callback,
+    build_thresholds_view,
     feat_image_toggle_callback,
     feat_notifications_callback,
     feat_ups_toggle_callback,
@@ -131,6 +143,7 @@ if TYPE_CHECKING:
     from src.unraid.monitors.array_monitor import ArrayMonitor
     from src.unraid.monitors.system_monitor import UnraidSystemMonitor
     from src.bot.setup_wizard import SetupWizard
+    from src.bot.alert_actions import HealOffer
 
 logger = logging.getLogger(__name__)
 
@@ -291,8 +304,18 @@ def _register_unraid_commands(
     array_monitor: "ArrayMonitor | None",
     unraid_config: "UnraidConfig | None",
     ups_monitor: "UpsMonitor | None" = None,
+    nut_config: "NutConfig | None" = None,
+    offer_unmute: bool = False,
+    render_thresholds: "Callable[[], tuple[str, Any]] | None" = None,
 ) -> None:
-    """Register Unraid server/array/disk/UPS commands and alert button callbacks."""
+    """Register Unraid server/array/disk/UPS commands and alert button callbacks.
+
+    Hyphenated commands also answer to an underscore spelling: Telegram
+    links a tapped /mute-server only up to the hyphen, and keeps hyphens
+    out of the "/" menu. *offer_unmute* says the mdm: handler is registered,
+    so mute confirmations may carry an Unmute button. *render_thresholds*
+    is the Thresholds panel, where its set buttons land.
+    """
     if unraid_system_monitor is not None:
         dp.message.register(server_command(unraid_system_monitor), Command("server"))
         dp.message.register(array_command(unraid_system_monitor), Command("array"))
@@ -301,28 +324,58 @@ def _register_unraid_commands(
     if ups_monitor is not None:
         dp.message.register(ups_command(ups_monitor), Command("ups"))
 
-    if server_mute_manager is not None:
-        dp.callback_query.register(ups_mute_callback(server_mute_manager), F.data.startswith("ups_mute:"))
-        dp.message.register(mute_server_command(server_mute_manager), Command("mute-server"))
-        dp.message.register(
-            unmute_server_command(server_mute_manager, array_monitor, ups_monitor), Command("unmute-server"),
+    if ups_thresholds_available(ups_monitor, nut_config):
+        assert nut_config is not None
+        dp.callback_query.register(ups_threshold_callback(nut_config), F.data.startswith("ups_thresh:"))
+        dp.callback_query.register(
+            ups_set_threshold_callback(nut_config, render_thresholds), F.data.startswith("ups_set:"),
         )
-        dp.callback_query.register(server_mute_callback(server_mute_manager), F.data.startswith("srv_mute:"))
+
+    if server_mute_manager is not None:
+        dp.callback_query.register(
+            ups_mute_callback(server_mute_manager, offer_unmute=offer_unmute), F.data.startswith("ups_mute:"),
+        )
+        dp.message.register(mute_server_command(server_mute_manager), Command("mute_server", "mute-server"))
+        dp.message.register(
+            unmute_server_command(server_mute_manager, array_monitor, ups_monitor),
+            Command("unmute_server", "unmute-server"),
+        )
+        dp.callback_query.register(
+            server_mute_callback(server_mute_manager, offer_unmute=offer_unmute), F.data.startswith("srv_mute:"),
+        )
 
     if server_mute_manager is not None and unraid_config is not None:
         dp.callback_query.register(server_threshold_callback(unraid_config), F.data.startswith("srv_thresh:"))
-        dp.callback_query.register(server_set_threshold_callback(unraid_config), F.data.startswith("srv_set:"))
+        dp.callback_query.register(
+            server_set_threshold_callback(unraid_config, render_thresholds), F.data.startswith("srv_set:"),
+        )
 
     if array_mute_manager is not None:
-        dp.message.register(mute_array_command(array_mute_manager), Command("mute-array"))
+        dp.message.register(mute_array_command(array_mute_manager), Command("mute_array", "mute-array"))
         dp.message.register(
-            unmute_array_command(array_mute_manager, array_monitor=array_monitor), Command("unmute-array"),
+            unmute_array_command(array_mute_manager, array_monitor=array_monitor),
+            Command("unmute_array", "unmute-array"),
         )
-        dp.callback_query.register(array_mute_callback(array_mute_manager), F.data.startswith("arr_mute:"))
+        dp.callback_query.register(
+            array_mute_callback(array_mute_manager, offer_unmute=offer_unmute), F.data.startswith("arr_mute:"),
+        )
+        # The Disks button renders on disk alerts beside the array mute buttons.
+        from src.bot.alert_actions import disks_view_callback
+        from src.constants import DISKS_VIEW_CALLBACK
+        dp.callback_query.register(
+            disks_view_callback(unraid_system_monitor), F.data == DISKS_VIEW_CALLBACK,
+        )
 
     if array_mute_manager is not None and unraid_config is not None:
         dp.callback_query.register(array_threshold_callback(unraid_config), F.data.startswith("arr_thresh:"))
-        dp.callback_query.register(array_set_threshold_callback(unraid_config), F.data.startswith("arr_set:"))
+        dp.callback_query.register(
+            array_set_threshold_callback(unraid_config, render_thresholds), F.data.startswith("arr_set:"),
+        )
+
+
+def ups_thresholds_available(ups_monitor: "UpsMonitor | None", nut_config: "NutConfig | None") -> bool:
+    """Whether the UPS threshold pickers are registered: only with a UPS to watch."""
+    return ups_monitor is not None and nut_config is not None
 
 
 def _register_memory_commands(
@@ -341,8 +394,12 @@ def _register_memory_commands(
     """
     memory_enabled = bool(memory_config is not None and getattr(memory_config, "enabled", False))
     # /cancel-kill only has meaning when the pressure loop can schedule a kill.
+    # The underscore spelling (the one /help and the "/" menu show) is
+    # registered only then, so neither offers a command that cannot act; the
+    # old spelling still says why it does nothing.
+    names = ("cancel_kill", "cancel-kill") if memory_enabled else ("cancel-kill",)
     dp.message.register(
-        cancel_kill_command(memory_monitor if memory_enabled else None), Command("cancel-kill"),
+        cancel_kill_command(memory_monitor if memory_enabled else None), Command(*names),
     )
     if memory_monitor is not None:
         dp.callback_query.register(
@@ -381,11 +438,22 @@ def _register_manage_commands(
     ups_monitor: "UpsMonitor | None" = None,
     array_monitor: "ArrayMonitor | None" = None,
     log_watch: "LogWatchControl | None" = None,
+    render_thresholds: "Callable[[], tuple[str, Any]] | None" = None,
+    status_drill_down: bool = False,
 ) -> None:
-    """Register /manage dashboard command and all its sub-callbacks."""
-    dp.message.register(manage_command(unraid_system_monitor), Command("manage"))
-    dp.callback_query.register(manage_back_callback(unraid_system_monitor), F.data == "manage:back")
-    dp.callback_query.register(manage_status_callback(state), F.data == "manage:status")
+    """Register /manage dashboard command and all its sub-callbacks.
+
+    *render_thresholds* is the Thresholds panel, None when no threshold
+    picker is registered (the dashboard then shows no Thresholds button).
+    """
+    show_thresholds = render_thresholds is not None
+    dp.message.register(manage_command(unraid_system_monitor, show_thresholds), Command("manage"))
+    dp.callback_query.register(
+        manage_back_callback(unraid_system_monitor, show_thresholds), F.data == "manage:back",
+    )
+    dp.callback_query.register(manage_status_callback(state, status_drill_down), F.data == "manage:status")
+    if render_thresholds is not None:
+        dp.callback_query.register(manage_thresholds_callback(render_thresholds), F.data == "manage:thresholds")
     dp.callback_query.register(manage_resources_callback(resource_monitor), F.data == "manage:resources")
     dp.callback_query.register(manage_server_callback(unraid_system_monitor), F.data == "manage:server")
     dp.callback_query.register(manage_disks_callback(unraid_system_monitor), F.data == "manage:disks")
@@ -430,7 +498,7 @@ def _register_manage_commands(
         F.data == "feat:heal",
     )
     dp.callback_query.register(
-        feat_heal_toggle_callback(state, heal_selection, protected_containers),
+        feat_heal_toggle_callback(state, heal_selection, protected_containers, auto_heal_config),
         F.data.startswith("fh_tog:"),
     )
     dp.callback_query.register(
@@ -445,7 +513,7 @@ def _register_manage_commands(
         F.data == "feat:memres",
     )
     dp.callback_query.register(
-        feat_memres_toggle_callback(state, memres_selection, protected_containers),
+        feat_memres_toggle_callback(state, memres_selection, protected_containers, memory_config),
         F.data.startswith("mr_tog:"),
     )
     dp.callback_query.register(
@@ -504,15 +572,25 @@ def register_commands(
     restart_cb: Callable[[], Awaitable[None]] | None = None,
     log_watch: "LogWatchControl | None" = None,
     new_container_prompter: "NewContainerPrompter | None" = None,
+    heal_offer: "HealOffer | None" = None,
 ) -> tuple[ContainerController | None, DiagnosticService | None]:
     """Register all command handlers.
 
     Returns tuple of (ContainerController, DiagnosticService) if docker_client provided.
     """
-    dp.message.register(help_command(), Command("help"))
-    dp.callback_query.register(help_section_callback(), F.data.startswith("help:") & (F.data != "help:back"))
-    dp.callback_query.register(help_back_callback(), F.data == "help:back")
-    dp.message.register(status_command(state, resource_monitor), Command("status"))
+    # /help reads the dispatcher when asked, so it lists only what is registered
+    # by then, /health (registered later in start_monitoring) included.
+    dp.message.register(help_command(dp), Command("help"))
+    dp.callback_query.register(help_section_callback(dp), F.data.startswith("help:") & (F.data != "help:back"))
+    dp.callback_query.register(help_back_callback(dp), F.data == "help:back")
+    # The details view's Logs/Diagnose/Restart buttons need Docker's handlers,
+    # so /status offers its per-container buttons under the same condition.
+    status_drill_down = bool(docker_client)
+    dp.message.register(status_command(state, resource_monitor, drill_down=status_drill_down), Command("status"))
+    if status_drill_down:
+        dp.callback_query.register(
+            status_detail_callback(state, resource_monitor), F.data.startswith(STATUS_DETAIL_PREFIX),
+        )
 
     if docker_client:
         _log_max_lines = bot_config.log_max_lines if bot_config else LOG_MAX_LINES
@@ -559,8 +637,25 @@ def register_commands(
             F.data.startswith("logs:"),
         )
         dp.callback_query.register(diagnose_callback(state, diagnostic_service), F.data.startswith("diagnose:"))
+        # /manage (and with it the mdm: unmute handler) needs both managers;
+        # a mute confirmation offers Unmute only when that handler exists.
+        manage_registered = ignore_manager is not None and mute_manager is not None
         if mute_manager is not None:
-            dp.callback_query.register(mute_callback(state, mute_manager), F.data.startswith("mute:"))
+            dp.callback_query.register(
+                mute_callback(state, mute_manager, offer_unmute=manage_registered), F.data.startswith("mute:"),
+            )
+        # "Auto-heal this" on unhealthy alerts. Startup gives the alert manager
+        # this same offer only when Docker is wired, as it is in this block.
+        if heal_offer is not None:
+            from src.bot.alert_actions import heal_add_callback, heal_no_callback, heal_yes_callback
+            from src.constants import HEAL_ADD_PREFIX, HEAL_NO_CALLBACK, HEAL_YES_PREFIX
+            dp.callback_query.register(
+                heal_add_callback(state, heal_offer), F.data.startswith(HEAL_ADD_PREFIX),
+            )
+            dp.callback_query.register(
+                heal_yes_callback(state, heal_offer), F.data.startswith(HEAL_YES_PREFIX),
+            )
+            dp.callback_query.register(heal_no_callback(), F.data == HEAL_NO_CALLBACK)
         # The prompter is built whenever log watching is, prompting or not,
         # so a prompt left in the chat from an earlier run still answers.
         if new_container_prompter is not None:
@@ -581,15 +676,27 @@ def register_commands(
             dp.message.register(mutes_command(mute_manager, server_mute_manager, array_mute_manager), Command("mutes"))
             dp.message.register(unmute_command(state, mute_manager), Command("unmute"))
 
+        # The Thresholds panel shows a group only where its pickers are
+        # registered, the same conditions _register_unraid_commands uses.
+        server_thresholds = server_mute_manager is not None and unraid_config is not None
+        array_thresholds = array_mute_manager is not None and unraid_config is not None
+        ups_thresholds = ups_thresholds_available(ups_monitor, nut_config)
+        render_thresholds: Callable[[], tuple[str, Any]] | None = None
+        if manage_registered and (server_thresholds or array_thresholds or ups_thresholds):
+            def render_thresholds() -> tuple[str, Any]:
+                return build_thresholds_view(
+                    unraid_config, nut_config,
+                    server=server_thresholds, array=array_thresholds, ups=ups_thresholds,
+                )
+
         _register_unraid_commands(
             dp, unraid_system_monitor, server_mute_manager, array_mute_manager,
-            array_monitor, unraid_config, ups_monitor,
+            array_monitor, unraid_config, ups_monitor, nut_config,
+            offer_unmute=manage_registered, render_thresholds=render_thresholds,
         )
         _register_memory_commands(dp, memory_monitor, protected_containers, memory_config, state)
 
-        manage_registered = False
         if ignore_manager is not None and mute_manager is not None:
-            manage_registered = True
             _register_manage_commands(
                 dp, state, ignore_manager, mute_manager,
                 resource_monitor, unraid_system_monitor, server_mute_manager, array_mute_manager,
@@ -604,6 +711,8 @@ def register_commands(
                 ups_monitor=ups_monitor,
                 array_monitor=array_monitor,
                 log_watch=log_watch,
+                render_thresholds=render_thresholds,
+                status_drill_down=status_drill_down,
             )
 
         if registry is not None:
@@ -665,13 +774,15 @@ def register_setup_wizard(
     setup) and registers all wizard-related message/callback handlers.
 
     Args:
-        register_start: If True, also register /start to trigger the wizard.
-            Set to False on normal runs to avoid conflicting with the
-            container /start command registered by register_commands.
+        register_start: If True (first run), also register /start to trigger
+            the wizard, and answer /help and any other command with how to
+            finish setup. Set to False on normal runs to avoid conflicting
+            with the container /start and /help registered by register_commands.
     """
     from src.bot.setup_wizard import (
         SetupModeMiddleware,
         WizardState,
+        create_setup_help_handler,
         create_start_handler,
         create_cancel_handler,
         create_host_handler,
@@ -720,3 +831,11 @@ def register_setup_wizard(
         create_relay_callback(wizard),
         F.data.startswith("setup:relay:"),
     )
+
+    if register_start:
+        # First run registers nothing but the wizard, so without these /help
+        # (which the wizard's own replies recommend) and every other command
+        # got silence. The catch-all must be the last message registration.
+        setup_help = create_setup_help_handler(wizard)
+        dp.message.register(setup_help, Command("help"))
+        dp.message.register(setup_help, F.text.startswith("/"))

@@ -13,21 +13,27 @@ import docker
 
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from src.config import MemoryConfig, ResourceConfig, UnraidConfig
+from src.config import MemoryConfig, NutConfig, ResourceConfig, UnraidConfig
 from src.constants import (
     MEMORY_THRESHOLD_STEPS,
+    NUT_BATTERY_CHARGE_STEPS,
+    NUT_BATTERY_CHARGE_THRESHOLD,
+    NUT_LOAD_STEPS,
+    NUT_LOAD_THRESHOLD,
     cpu_threshold_steps,
     UNRAID_ARRAY_USAGE_THRESHOLD,
     UNRAID_CACHE_USAGE_THRESHOLD,
     UNRAID_CPU_TEMP_THRESHOLD,
     UNRAID_CPU_USAGE_THRESHOLD,
     UNRAID_DISK_TEMP_THRESHOLD,
+    UNRAID_MEMORY_USAGE_STEPS,
+    UNRAID_MEMORY_USAGE_THRESHOLD,
 )
 from src.state import ContainerStateManager
 from src.services.container_control import ContainerController
 from src.bot.control_commands import build_confirmation
 from src.services.diagnostic import DiagnosticService
-from src.utils.formatting import validate_container_name, escape_markdown, extract_alert_container, fit_callback, format_duration_minutes, format_bytes, safe_reply, resolve_cut_name
+from src.utils.formatting import validate_container_name, escape_markdown, extract_alert_container, fit_callback, format_duration_minutes, format_bytes, safe_edit, safe_reply, resolve_cut_name
 from src.bot.diagnose_command import diagnosis_reply
 from src.utils.sanitize import sanitize_logs_for_display
 from src.services.docker_client import DockerClientLike
@@ -342,11 +348,24 @@ def diagnose_callback(
     return handler
 
 
+def unmute_keyboard(callback_data: str) -> InlineKeyboardMarkup:
+    """The 🔔 Unmute button on a mute confirmation, an mdm: button that the
+    /manage → Mutes handler answers."""
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔔 Unmute", callback_data=callback_data),
+    ]])
+
+
 def mute_callback(
     state: ContainerStateManager,
     mute_manager: Any,
+    offer_unmute: bool = False,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for mute button callback handler."""
+    """Factory for mute button callback handler.
+
+    *offer_unmute* adds an Unmute button to the confirmation. Pass it only
+    where the mdm: handler is registered, or the button does nothing.
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         if not mute_manager:
@@ -369,9 +388,14 @@ def mute_callback(
 
         if callback.message:
             await callback.message.answer(
-                f"🔕 Muted *{escape_markdown(actual_name)}* for {duration_str}"
+                f"🔕 Muted *{escape_markdown(actual_name)}* for {duration_str}\n"
+                f"Every alert for it is silenced, crashes included."
                 f"{save_note_of(mute_manager)}",
                 parse_mode="Markdown",
+                reply_markup=(
+                    unmute_keyboard(fit_callback("mdm:container:", actual_name))
+                    if offer_unmute else None
+                ),
             )
 
     return handler
@@ -607,6 +631,14 @@ _UNRAID_METRICS: dict[str, tuple[list[int], str, str, int, str]] = {
     "disk_temp": ([45, 50, 55, 60, 65, 70], "°C", "Disk Temperature", UNRAID_DISK_TEMP_THRESHOLD, "disk_temp_threshold"),
     "cpu_temp":  ([70, 80, 85, 90, 95, 100], "°C", "CPU Temperature", UNRAID_CPU_TEMP_THRESHOLD, "cpu_temp_threshold"),
     "cpu_usage": ([80, 85, 90, 95, 98], "%", "CPU Usage", UNRAID_CPU_USAGE_THRESHOLD, "cpu_usage_threshold"),
+    "memory_usage": (
+        UNRAID_MEMORY_USAGE_STEPS, "%", "Memory Usage", UNRAID_MEMORY_USAGE_THRESHOLD, "memory_usage_threshold",
+    ),
+    # UPS: read off NutConfig, not UnraidConfig.
+    "battery_charge": (
+        NUT_BATTERY_CHARGE_STEPS, "%", "UPS Battery Charge", NUT_BATTERY_CHARGE_THRESHOLD, "battery_charge_threshold",
+    ),
+    "load": (NUT_LOAD_STEPS, "%", "UPS Load", NUT_LOAD_THRESHOLD, "load_threshold"),
 }
 
 _METRIC_TO_SET_KEY: dict[str, str] = {
@@ -615,12 +647,37 @@ _METRIC_TO_SET_KEY: dict[str, str] = {
     "disk_temp": "disk_temp",
     "cpu_temp": "cpu_temp",
     "cpu_usage": "cpu_usage",
+    "memory_usage": "memory_usage",
+    "battery_charge": "battery_charge",
+    "load": "load",
 }
 
 # Buttons carry the set-key (what UnraidConfig.set_threshold expects), while
 # _UNRAID_METRICS is keyed on the picker's metric name -- these differ for
 # capacity/array_usage, so _apply_threshold has to map back.
 _SET_KEY_TO_METRIC: dict[str, str] = {v: k for k, v in _METRIC_TO_SET_KEY.items()}
+
+# Said under the picker where "higher" is not obviously "fewer alerts".
+_METRIC_HINTS: dict[str, str] = {
+    "battery_charge": "Alerts when the battery falls below this while on battery power.",
+}
+
+# Suffix on a picker or set button opened from /manage → Thresholds. Those
+# edit the panel in place and land back on it, where an alert's picker posts
+# a new message under the alert.
+PANEL_SUFFIX = "p"
+
+# Every threshold metric each picker family accepts, picker key and set key.
+SERVER_THRESHOLD_METRICS = ("cpu_temp", "cpu_usage", "memory_usage")
+ARRAY_THRESHOLD_METRICS = ("capacity", "cache_usage", "disk_temp")
+UPS_THRESHOLD_METRICS = ("battery_charge", "load")
+
+
+def _set_keys(metrics: Iterable[str]) -> set[str]:
+    return {_METRIC_TO_SET_KEY[m] for m in metrics}
+
+
+PanelRenderer = Callable[[], tuple[str, InlineKeyboardMarkup]]
 
 
 async def _show_threshold_picker(
@@ -629,52 +686,76 @@ async def _show_threshold_picker(
     current: int,
     set_prefix: str,
     allowed_metrics: set[str],
+    from_panel: bool = False,
 ) -> None:
-    """Show threshold picker keyboard for any Unraid metric."""
+    """Show threshold picker keyboard for any Unraid or UPS metric.
+
+    From an alert it offers values above the current one (the alert just
+    fired) in a new message. From the Thresholds panel it offers the whole
+    ladder, either direction, by editing the panel in place.
+    """
     if metric not in allowed_metrics or metric not in _UNRAID_METRICS:
         await callback.answer("Unknown metric")
         return
 
     steps, unit, label, default, _ = _UNRAID_METRICS[metric]
     set_key = _METRIC_TO_SET_KEY.get(metric, metric)
+    suffix = f":{PANEL_SUFFIX}" if from_panel else ""
 
     await callback.answer()
 
-    options = [v for v in steps if v > current] or [steps[-1]]
+    if from_panel:
+        options = [v for v in steps if v != current]
+    else:
+        options = [v for v in steps if v > current] or [steps[-1]]
 
-    row = [
+    buttons = [
         InlineKeyboardButton(
-            text=f"{v}{unit}", callback_data=f"{set_prefix}:{set_key}:{v}",
+            text=f"{v}{unit}", callback_data=f"{set_prefix}:{set_key}:{v}{suffix}",
         )
         for v in options
     ]
-    reset_row = [InlineKeyboardButton(
+    # An alert's picker keeps its one row; the panel shows the full ladder,
+    # so it wraps at three a row to stay readable on a phone.
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)] if from_panel else [buttons]
+    rows.append([InlineKeyboardButton(
         text=f"↩️ Reset to default ({default}{unit})",
-        callback_data=f"{set_prefix}:{set_key}:0",
-    )]
+        callback_data=f"{set_prefix}:{set_key}:0{suffix}",
+    )])
+    if from_panel:
+        rows.append([InlineKeyboardButton(text="⬅️ Back", callback_data="manage:thresholds")])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
 
-    if callback.message:
-        try:
-            await callback.message.answer(
-                f"⚙️ Set *{label}* threshold\nCurrent: {current}{unit}",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[row, reset_row]),
-            )
-        except TelegramBadRequest:
-            await callback.message.answer(
-                f"Set {label} threshold\nCurrent: {current}{unit}",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[row, reset_row]),
-            )
+    hint = _METRIC_HINTS.get(metric)
+    text = f"⚙️ Set *{label}* threshold\nCurrent: {current}{unit}" + (f"\n_{hint}_" if hint else "")
+
+    if not callback.message:
+        return
+    if from_panel:
+        await safe_edit(callback.message, text, reply_markup=keyboard)
+        return
+    try:
+        await callback.message.answer(text, parse_mode="Markdown", reply_markup=keyboard)
+    except TelegramBadRequest:
+        await callback.message.answer(
+            f"Set {label} threshold\nCurrent: {current}{unit}" + (f"\n{hint}" if hint else ""),
+            reply_markup=keyboard,
+        )
 
 
 async def _apply_threshold(
     callback: CallbackQuery,
     metric: str,
     value: int,
-    unraid_config: UnraidConfig,
+    unraid_config: UnraidConfig | NutConfig,
     allowed_metrics: set[str],
+    render_panel: PanelRenderer | None = None,
 ) -> None:
-    """Apply a threshold and send confirmation."""
+    """Apply a threshold and send confirmation.
+
+    With *render_panel* (a button from the Thresholds panel), the message
+    goes back to the panel showing the new value instead of a dead-end line.
+    """
     if metric not in allowed_metrics:
         await callback.answer("Invalid metric")
         return
@@ -699,6 +780,11 @@ async def _apply_threshold(
         msg = f"✅ *{label}* threshold set to {actual}{unit}"
 
     await callback.answer(f"{'Reset' if value == 0 else 'Set'} to {actual}{unit}")
+
+    if render_panel is not None and callback.message:
+        text, keyboard = render_panel()
+        await safe_edit(callback.message, text, reply_markup=keyboard)
+        return
 
     if isinstance(callback.message, Message):
         try:
@@ -822,8 +908,19 @@ def category_mute_callback(
     mute: Callable[[timedelta], Any],
     label: str,
     unmute_command: str,
+    unmute_data: str | None = None,
+    undo_text: str | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Shared handler for the array/server/UPS mute buttons (<prefix>:<minutes>)."""
+    """Shared handler for the array/server/UPS mute buttons (<prefix>:<minutes>).
+
+    *unmute_data* (an mdm: callback) adds an Unmute button to the
+    confirmation; pass it only where the mdm: handler is registered.
+    *undo_text* replaces the "Use <unmute_command>" line, for a category
+    whose only command would undo more than this mute.
+    """
+    keyboard = unmute_keyboard(unmute_data) if unmute_data else None
+    undo = undo_text or f"Use `{unmute_command}` to unmute early."
+    undo_plain = undo_text or f"Use {unmute_command} to unmute early."
 
     async def handler(callback: CallbackQuery) -> None:
         minutes = await _parse_minutes_callback(callback)
@@ -839,13 +936,15 @@ def category_mute_callback(
             try:
                 await callback.message.answer(
                     f"🔇 *Muted {label} alerts* for {duration_str}\n"
-                    f"Use `{unmute_command}` to unmute early.{note}",
+                    f"{undo}{note}",
                     parse_mode="Markdown",
+                    reply_markup=keyboard,
                 )
             except TelegramBadRequest:
                 await callback.message.answer(
                     f"🔇 Muted {label} alerts for {duration_str}\n"
-                    f"Use {unmute_command} to unmute early.{note}"
+                    f"{undo_plain}{note}",
+                    reply_markup=keyboard,
                 )
 
     return handler
@@ -853,16 +952,20 @@ def category_mute_callback(
 
 def array_mute_callback(
     array_mute_manager: "ServerMuteManager",
+    offer_unmute: bool = False,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for array mute button callback handler."""
 
-    return category_mute_callback(array_mute_manager.mute_array, "array", "/unmute-array")
+    return category_mute_callback(
+        array_mute_manager.mute_array, "array", "/unmute_array",
+        "mdm:array:array" if offer_unmute else None,
+    )
 
 
 def _threshold_picker_callback(
     set_prefix: str, allowed: set[str],
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Shared handler for <prefix>:<metric>:<current> — shows threshold options."""
+    """Shared handler for <prefix>:<metric>:<current>[:p], showing threshold options."""
 
     async def handler(callback: CallbackQuery) -> None:
         if not callback.data:
@@ -875,15 +978,18 @@ def _threshold_picker_callback(
             current = int(parts[2])
         except ValueError:
             current = 0
-        await _show_threshold_picker(callback, parts[1], current, set_prefix, allowed)
+        from_panel = len(parts) > 3 and parts[3] == PANEL_SUFFIX
+        await _show_threshold_picker(callback, parts[1], current, set_prefix, allowed, from_panel)
 
     return handler
 
 
 def _threshold_set_callback(
-    unraid_config: UnraidConfig, allowed: set[str],
+    unraid_config: UnraidConfig | NutConfig,
+    allowed: set[str],
+    render_panel: PanelRenderer | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Shared handler for <prefix>:<metric>:<value> — applies a threshold."""
+    """Shared handler for <prefix>:<metric>:<value>[:p], applying a threshold."""
 
     async def handler(callback: CallbackQuery) -> None:
         if not callback.data:
@@ -897,7 +1003,11 @@ def _threshold_set_callback(
         except ValueError:
             await callback.answer("Invalid threshold value")
             return
-        await _apply_threshold(callback, parts[1], value, unraid_config, allowed)
+        from_panel = len(parts) > 3 and parts[3] == PANEL_SUFFIX
+        await _apply_threshold(
+            callback, parts[1], value, unraid_config, allowed,
+            render_panel if from_panel else None,
+        )
 
     return handler
 
@@ -905,43 +1015,71 @@ def _threshold_set_callback(
 def array_threshold_callback(
     unraid_config: UnraidConfig,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for array threshold adjustment button — shows options."""
+    """Factory for array threshold adjustment button, showing options."""
 
-    return _threshold_picker_callback("arr_set", {"capacity", "cache_usage", "disk_temp"})
+    return _threshold_picker_callback("arr_set", set(ARRAY_THRESHOLD_METRICS))
 
 
 def array_set_threshold_callback(
     unraid_config: UnraidConfig,
+    render_panel: PanelRenderer | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for applying a selected array threshold."""
 
-    return _threshold_set_callback(unraid_config, {"array_usage", "cache_usage", "disk_temp"})
+    return _threshold_set_callback(unraid_config, _set_keys(ARRAY_THRESHOLD_METRICS), render_panel)
 
 
 def server_mute_callback(
     server_mute_manager: Any,
+    offer_unmute: bool = False,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for server mute button callback handler."""
 
     # System only: muting a noisy CPU alert must not also silence the array
-    # or a power cut. /mute-server is the everything switch.
-    return category_mute_callback(server_mute_manager.mute_system, "system", "/unmute-server")
+    # or a power cut. /mute_server is the everything switch.
+    return category_mute_callback(
+        server_mute_manager.mute_system, "system", "/unmute_server",
+        "mdm:server:server" if offer_unmute else None,
+        # /unmute_server lifts the array and UPS mutes too.
+        undo_text="To unmute early: /manage → Mutes.",
+    )
 
 
 def server_threshold_callback(
     unraid_config: UnraidConfig,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for server threshold adjustment button — shows options."""
+    """Factory for server threshold adjustment button, showing options."""
 
-    return _threshold_picker_callback("srv_set", {"cpu_temp", "cpu_usage"})
+    return _threshold_picker_callback("srv_set", set(SERVER_THRESHOLD_METRICS))
 
 
 def server_set_threshold_callback(
     unraid_config: UnraidConfig,
+    render_panel: PanelRenderer | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for applying a selected server threshold."""
 
-    return _threshold_set_callback(unraid_config, {"cpu_temp", "cpu_usage"})
+    return _threshold_set_callback(unraid_config, _set_keys(SERVER_THRESHOLD_METRICS), render_panel)
+
+
+def ups_threshold_callback(
+    nut_config: NutConfig,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for the UPS threshold picker (ups_thresh:<metric>:<current>[:p])."""
+
+    return _threshold_picker_callback("ups_set", set(UPS_THRESHOLD_METRICS))
+
+
+def ups_set_threshold_callback(
+    nut_config: NutConfig,
+    render_panel: PanelRenderer | None = None,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for applying a UPS threshold (ups_set:<metric>:<value>[:p]).
+
+    Applies live: the running UpsMonitor shares this config object.
+    """
+
+    return _threshold_set_callback(nut_config, _set_keys(UPS_THRESHOLD_METRICS), render_panel)
 
 
 def pull_callback(

@@ -68,7 +68,8 @@ async def test_array_monitor_alerts_on_disk_problem():
     await monitor.check_once()
 
     assert len(alerts) == 1
-    assert "Problem" in alerts[0]["title"]
+    assert alerts[0]["title"] == "Disk 1 disabled"
+    assert alerts[0]["severity"].name == "URGENT"
 
 
 @pytest.mark.asyncio
@@ -210,7 +211,7 @@ async def test_array_monitor_capacity_warning():
     await monitor.check_once()
 
     assert len(alerts) == 1
-    assert "Capacity Warning" in alerts[0]["title"]
+    assert alerts[0]["title"] == "Array 90% full"
     assert "90.0%" in alerts[0]["message"]
 
 
@@ -248,9 +249,9 @@ async def test_array_monitor_checks_all_disk_types():
 
     # Verify different disk types in alerts
     titles = [alert["title"] for alert in alerts]
-    assert any("Data Disk" in title for title in titles)
-    assert any("Parity Disk" in title for title in titles)
-    assert any("Cache Disk" in title for title in titles)
+    assert sorted(titles) == sorted([
+        "Disk 1 hot (55°C)", "Parity disk 1 hot (60°C)", "Cache disk 1 disabled",
+    ])
 
 
 @pytest.mark.asyncio
@@ -295,9 +296,9 @@ async def test_disk_temp_flapping_at_threshold_alerts_once():
     await monitor.check_once()  # 45: closes the episode
     await monitor.check_once()  # 51: a new one
     assert [a["title"] for a in alerts] == [
-        "💾 Data Disk High Temperature",
-        "Data Disk Temperature Normal",
-        "💾 Data Disk High Temperature",
+        "Disk 1 hot (51°C)",
+        "Disk 1 temperature back to normal",
+        "Disk 1 hot (51°C)",
     ]
     assert alerts[1]["alert_type"] == "recovery"
 

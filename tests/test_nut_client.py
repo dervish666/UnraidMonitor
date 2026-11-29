@@ -280,7 +280,7 @@ class _Recorder:
     def __init__(self):
         self.alerts = []
 
-    async def __call__(self, title, message, alert_type, loudness=None):
+    async def __call__(self, title, message, alert_type, loudness=None, severity=None):
         self.alerts.append((title, message, alert_type))
 
 
@@ -318,7 +318,7 @@ async def test_monitor_alerts_when_a_real_server_reports_mains_loss(upsd):
     upsd.variables["ups.status"] = "OB DISCHRG"
     upsd.variables["battery.charge"] = "76"
     await monitor.check_once()
-    assert [a[0] for a in recorder.alerts] == ["UPS On Battery"]
+    assert [a[0] for a in recorder.alerts] == ["UPS on battery"]
     # alert_type drives the mute buttons, so it has to be "ups" and not "server".
     assert recorder.alerts[0][2] == "ups"
     assert "Battery: 76%" in recorder.alerts[0][1]

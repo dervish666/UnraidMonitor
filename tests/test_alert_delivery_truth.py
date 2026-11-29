@@ -42,7 +42,7 @@ class FlakyBot:
 def _handler_over(results: list[bool]):
     calls: list[str] = []
 
-    async def on_alert(title, message, alert_type, kind=None, loudness=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None, severity=None):
         calls.append(title)
         return results[min(len(calls), len(results)) - 1]
 
@@ -118,7 +118,7 @@ async def test_system_alert_lost_to_outage_is_retried_next_poll(tmp_path):
     await monitor.check_once()
     await monitor.check_once()  # delivered once: cooldown now holds
 
-    assert calls == ["Memory Critical", "Memory Critical"]
+    assert calls == ["Memory critical (99%)", "Memory critical (99%)"]
 
 
 async def test_disk_fault_lost_to_outage_is_retried_next_poll(tmp_path):
@@ -132,7 +132,7 @@ async def test_disk_fault_lost_to_outage_is_retried_next_poll(tmp_path):
     for _ in range(3):
         await monitor.check_once()
 
-    assert calls == ["💾 Data Disk Problem", "💾 Data Disk Problem"]
+    assert calls == ["Disk 1 disabled", "Disk 1 disabled"]
 
 
 async def test_mute_server_silences_the_array_through_startup_wiring(tmp_path, monkeypatch):
@@ -159,7 +159,7 @@ async def test_mute_server_silences_the_array_through_startup_wiring(tmp_path, m
 
     uc.server_mute_manager.unmute_server()
     await uc.array_monitor.check_once()
-    assert calls == ["💾 Data Disk Problem"]
+    assert calls == ["Disk 1 disabled"]
 
 
 async def test_legacy_array_mute_is_imported_once(tmp_path):
@@ -217,12 +217,12 @@ async def test_unraid_outage_alerts_once_and_recovery_once(tmp_path):
 
     for _ in range(6):
         await monitor.check_once()
-    assert calls == ["Unraid API Unavailable"]
+    assert calls == ["Unraid API unavailable"]
 
     client.get_system_metrics = AsyncMock(return_value={"cpu_percent": 1, "memory_percent": 1})
     await monitor.check_once()
     await monitor.check_once()
-    assert calls == ["Unraid API Unavailable", "Unraid API Restored"]
+    assert calls == ["Unraid API unavailable", "Unraid API restored"]
 
 
 async def test_failing_array_poll_alerts_despite_healthy_system_polls(tmp_path):
@@ -250,7 +250,7 @@ async def test_failing_array_poll_alerts_despite_healthy_system_polls(tmp_path):
         if second % 300 == 0:
             await array.check_once()
 
-    assert calls == ["Unraid API Unavailable"]
+    assert calls == ["Unraid API unavailable"]
     assert ladder.available is False
     item = _unraid_status(client, system, array, None)
     assert item.state == BROKEN
@@ -261,7 +261,7 @@ async def test_failing_array_poll_alerts_despite_healthy_system_polls(tmp_path):
     client.get_array_status = AsyncMock(return_value={"state": "STARTED", "disks": []})
     await array.check_once()
     await system.check_once()
-    assert calls == ["Unraid API Unavailable", "Unraid API Restored"]
+    assert calls == ["Unraid API unavailable", "Unraid API restored"]
     assert ladder.available is True
 
 
@@ -277,7 +277,7 @@ async def test_unraid_outage_under_mute_is_announced_after_it(tmp_path):
 
     mute.unmute_server()
     await ladder.record_failure("system", "still down")
-    assert calls == ["Unraid API Unavailable"]
+    assert calls == ["Unraid API unavailable"]
 
 
 # -- Image updates -----------------------------------------------------------

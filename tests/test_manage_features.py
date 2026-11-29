@@ -7,11 +7,11 @@ import pytest
 @pytest.mark.parametrize(
     "factory_name, config_attr, restarting, no_restart",
     [
-        ("feat_image_toggle_callback", "img", "♻️ Enabling image updates — restarting to apply…",
+        ("feat_image_toggle_callback", "img", "♻️ Enabling image updates. Restarting to apply…",
          "Image updates enabled. Restart the bot to apply."),
-        ("feat_ups_toggle_callback", "ups", "♻️ Enabling UPS monitoring — restarting to apply…",
+        ("feat_ups_toggle_callback", "ups", "♻️ Enabling UPS monitoring. Restarting to apply…",
          "UPS monitoring enabled. Restart the bot to apply."),
-        ("feat_notifications_callback", "notif", "♻️ Enabling Unraid notifications — restarting to apply…",
+        ("feat_notifications_callback", "notif", "♻️ Enabling Unraid notifications. Restarting to apply…",
          "Unraid notifications enabled. Restart the bot to apply."),
     ],
 )

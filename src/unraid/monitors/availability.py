@@ -20,6 +20,7 @@ import logging
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
 from src.alerts.loudness import Loudness
+from src.alerts.severity import Severity
 from src.constants import UNRAID_UNAVAILABLE_AFTER_FAILURES
 from src.utils.poll_health import PollHealth
 
@@ -69,7 +70,7 @@ class UnraidAvailability:
         if self._mute_manager.is_server_muted():
             return
         await self._announce(
-            False, "Unraid API Restored", "Talking to the Unraid API again.", Loudness.SILENT,
+            False, "Unraid API restored", "Talking to the Unraid API again.", Loudness.SILENT,
         )
 
     async def record_failure(self, poller: str, error: Any) -> None:
@@ -84,7 +85,7 @@ class UnraidAvailability:
         )
         await self._announce(
             True,
-            "Unraid API Unavailable",
+            "Unraid API unavailable",
             f"{health.consecutive_failures} {poller} polls in a row failed.\n"
             f"Last error: {error}\n\n"
             f"Array, disk and system state are unknown, not healthy.",
@@ -100,15 +101,20 @@ class UnraidAvailability:
         """
         self._announcing = True
         try:
-            if await self._send(title, message, loudness):
+            # Nothing being watched is a fault; talking again is good news.
+            severity = Severity.URGENT if outage else Severity.GOOD
+            if await self._send(title, message, loudness, severity):
                 self._outage_announced = outage
         finally:
             self._announcing = False
 
-    async def _send(self, title: str, message: str, loudness: Loudness) -> bool:
+    async def _send(
+        self, title: str, message: str, loudness: Loudness, severity: Severity,
+    ) -> bool:
         try:
             return bool(await self._on_alert(
                 title=title, message=message, alert_type="server", loudness=loudness,
+                severity=severity,
             ))
         except Exception as e:
             logger.error(f"Failed to send Unraid availability alert: {e}")

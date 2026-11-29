@@ -10,7 +10,8 @@ from src.constants import (
     UNRAID_NOTIFICATION_MIN_IMPORTANCE,
 )
 from src.utils.formatting import escape_markdown, fit_callback, format_mute_expiry, resolve_cut_name, safe_edit
-from src.bot.commands import format_status_summary
+from src.bot.alert_callbacks import PANEL_SUFFIX, _UNRAID_METRICS
+from src.bot.commands import status_summary_view
 from src.bot.resources_command import format_resources_summary
 from src.bot.unraid_commands import (
     format_disks, format_server_brief, format_server_detailed, rearm_unmuted,
@@ -41,8 +42,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _build_manage_keyboard() -> InlineKeyboardMarkup:
-    """Build the main /manage dashboard keyboard."""
+def _build_manage_keyboard(show_thresholds: bool = False) -> InlineKeyboardMarkup:
+    """Build the main /manage dashboard keyboard.
+
+    *show_thresholds* adds the Thresholds panel, for when at least one
+    threshold picker is registered.
+    """
+    last_row = [InlineKeyboardButton(text="⚙️ Features", callback_data="manage:features")]
+    if show_thresholds:
+        last_row.append(InlineKeyboardButton(text="🎚️ Thresholds", callback_data="manage:thresholds"))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -57,9 +65,7 @@ def _build_manage_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📝 Manage Ignores", callback_data="manage:ignores"),
                 InlineKeyboardButton(text="🔕 Manage Mutes", callback_data="manage:mutes"),
             ],
-            [
-                InlineKeyboardButton(text="⚙️ Features", callback_data="manage:features"),
-            ],
+            last_row,
         ]
     )
 
@@ -92,6 +98,7 @@ def _panel_keyboard(section: str) -> InlineKeyboardMarkup:
 
 def manage_command(
     system_monitor: "UnraidSystemMonitor | None" = None,
+    show_thresholds: bool = False,
 ) -> Callable[[Message], Awaitable[None]]:
     """Factory for /manage command handler."""
 
@@ -103,7 +110,7 @@ def manage_command(
             if brief:
                 server_info = brief + "\n\n"
 
-        keyboard = _build_manage_keyboard()
+        keyboard = _build_manage_keyboard(show_thresholds)
 
         await message.answer(
             f"{server_info}What would you like to do?",
@@ -116,8 +123,9 @@ def manage_command(
 
 def manage_back_callback(
     system_monitor: "UnraidSystemMonitor | None" = None,
+    show_thresholds: bool = False,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for manage back button callback — re-renders dashboard."""
+    """Factory for manage back button callback; re-renders the dashboard."""
 
     async def handler(callback: CallbackQuery) -> None:
         await callback.answer()
@@ -129,7 +137,7 @@ def manage_back_callback(
             if brief:
                 server_info = brief + "\n\n"
 
-        keyboard = _build_manage_keyboard()
+        keyboard = _build_manage_keyboard(show_thresholds)
 
         if callback.message:
             await safe_edit(
@@ -143,15 +151,20 @@ def manage_back_callback(
 
 def manage_status_callback(
     state: "ContainerStateManager",
+    drill_down: bool = False,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for status button callback."""
+    """Factory for status button callback.
+
+    *drill_down* adds the /status details buttons above Refresh and Back.
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         await callback.answer()
 
-        summary = format_status_summary(state)
+        summary, rows = status_summary_view(state, drill_down)
+        rows += _panel_keyboard("status").inline_keyboard
         if callback.message:
-            await safe_edit(callback.message, summary, reply_markup=_panel_keyboard("status"))
+            await safe_edit(callback.message, summary, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
     return handler
 
@@ -520,7 +533,101 @@ def manage_delete_mute_callback(
 
 
 # ---------------------------------------------------------------------------
-# Features section — enable/configure optional monitors
+# Thresholds panel: every alert threshold the pickers can change
+# ---------------------------------------------------------------------------
+
+
+# (picker prefix, metric, short button label), per group. The metric names
+# are the pickers' keys in alert_callbacks._UNRAID_METRICS.
+_THRESHOLD_GROUPS: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
+    "server": ("🖥️ *Server*", [
+        ("srv_thresh", "cpu_temp", "CPU temp"),
+        ("srv_thresh", "cpu_usage", "CPU usage"),
+        ("srv_thresh", "memory_usage", "Memory"),
+    ]),
+    "array": ("💾 *Array*", [
+        ("arr_thresh", "capacity", "Array usage"),
+        ("arr_thresh", "cache_usage", "Cache pool"),
+        ("arr_thresh", "disk_temp", "Disk temp"),
+    ]),
+    "ups": ("\U0001f50c *UPS*", [
+        ("ups_thresh", "battery_charge", "UPS battery"),
+        ("ups_thresh", "load", "UPS load"),
+    ]),
+}
+
+
+def build_thresholds_view(
+    unraid_config: "UnraidConfig | None",
+    nut_config: "NutConfig | None",
+    server: bool = False,
+    array: bool = False,
+    ups: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """The Thresholds panel: current values, one picker button each.
+
+    *server*, *array* and *ups* say which picker families are registered;
+    a group is shown only with its pickers, so every button has a handler.
+    """
+    sources: dict[str, object | None] = {
+        "server": unraid_config if server else None,
+        "array": unraid_config if array else None,
+        "ups": nut_config if ups else None,
+    }
+    lines = ["🎚️ *Alert thresholds*"]
+    rows: list[list[InlineKeyboardButton]] = []
+    for group, (heading, metrics) in _THRESHOLD_GROUPS.items():
+        config = sources[group]
+        if config is None:
+            continue
+        lines += ["", heading]
+        buttons = []
+        for prefix, metric, short in metrics:
+            _, unit, label, _, attr = _UNRAID_METRICS[metric]
+            value = int(getattr(config, attr))
+            when = "alerts below" if metric == "battery_charge" else "alerts above"
+            lines.append(f"{label} · {when} {value}{unit}")
+            buttons.append(InlineKeyboardButton(
+                text=f"{short} · {value}{unit}",
+                callback_data=f"{prefix}:{metric}:{value}:{PANEL_SUFFIX}",
+            ))
+        rows += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+    if not rows:
+        lines += ["", "No thresholds to set: Unraid and UPS monitoring are off."]
+    else:
+        lines += [
+            "",
+            "_Tap one to change it. Alerts use the new value from their next check. "
+            "Container CPU and memory limits are set from a resource alert's Raise Limit button._",
+        ]
+    rows.append([
+        InlineKeyboardButton(text="🔄 Refresh", callback_data="manage:thresholds"),
+        *_back_button(),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def manage_thresholds_callback(
+    render: Callable[[], tuple[str, InlineKeyboardMarkup]],
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for the Thresholds panel (manage:thresholds).
+
+    *render* is build_thresholds_view bound at registration, the same one
+    the panel's set buttons return to.
+    """
+
+    async def handler(callback: CallbackQuery) -> None:
+        await callback.answer()
+        if callback.message:
+            text, keyboard = render()
+            await safe_edit(callback.message, text, reply_markup=keyboard)
+
+    return handler
+
+
+# ---------------------------------------------------------------------------
+# Features section: enable or configure optional monitors
 # ---------------------------------------------------------------------------
 
 
@@ -619,19 +726,19 @@ def _build_features_view(
             "error line shows up. Changes apply at once._\n\n"
         )
     text += (
-        f"🔄 *Image updates* — {_image_updates_state(image_update_monitor)}\n"
+        f"🔄 *Image updates* · {_image_updates_state(image_update_monitor)}\n"
         "_Daily check for newer versions of your container images. You'll get a "
         "digest listing what's outdated, each with a one-tap pull button._\n\n"
-        f"🩹 *Auto-heal* — {_auto_heal_state(auto_heal_config)}\n"
+        f"🩹 *Auto-heal* · {_auto_heal_state(auto_heal_config)}\n"
         "_Automatically restarts a container when it reports an unhealthy "
         "healthcheck. Opt in per-container; a storm guard stops restart loops._"
     )
 
     if memory_config is not None:
         text += (
-            f"\n\n🧠 *Memory restart list* — {_memory_restart_state(memory_config)}\n"
+            f"\n\n🧠 *Memory restart list* · {_memory_restart_state(memory_config)}\n"
             "_Containers offered a one-tap Restart button on memory pressure "
-            "alerts — for services that grab memory and only give it back "
+            "alerts, for services that grab memory and only give it back "
             "after a bounce._"
         )
         if not memory_config.enabled:
@@ -639,14 +746,14 @@ def _build_features_view(
 
     if unraid_config is not None and unraid_config.enabled:
         text += (
-            f"\n\n🔔 *Unraid notifications* — {_notifications_state(unraid_config)}\n"
+            f"\n\n🔔 *Unraid notifications* · {_notifications_state(unraid_config)}\n"
             "_Forwards Unraid's own notification feed (SMART, disk errors, "
             "share full, parity results). Raise the level if it gets chatty._"
         )
 
     if nut_config is not None:
         text += (
-            f"\n\n\U0001f50c *UPS monitoring* — {_ups_state(nut_config, ups_monitor)}\n"
+            f"\n\n\U0001f50c *UPS monitoring* · {_ups_state(nut_config, ups_monitor)}\n"
             "_Reads your UPS from a NUT server and alerts on mains loss, low "
             "battery and overload. On by default; it stays quiet if there is no "
             "NUT server to talk to._"
@@ -746,7 +853,7 @@ async def _restart_to_apply(
             verb = "Enabling" if enable else "Disabling"
             await safe_edit(
                 callback.message,
-                f"♻️ {verb} {in_sentence or label} — restarting to apply…",
+                f"♻️ {verb} {in_sentence or label}. Restarting to apply…",
             )
         await restart_cb()
     elif callback.message:
@@ -883,7 +990,7 @@ def _build_memres_picker(
     return _build_container_picker(
         "🧠 *Memory restart list*\n\n"
         "Tap to choose which containers get a one-tap Restart button on memory "
-        "pressure alerts. Restarting is gentler than stopping — ideal for "
+        "pressure alerts. Restarting is gentler than stopping, and suits "
         "services that hog memory but recover after a bounce. Protected "
         "containers are excluded.",
         candidates, selected, "mr_tog", "mr_save",
@@ -1038,10 +1145,16 @@ def feat_heal_toggle_callback(
     state: "ContainerStateManager",
     selection_state: ContainerSelectionState,
     protected_containers: list[str] | None = None,
+    auto_heal_config: "AutoHealConfig | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for auto-heal picker toggle buttons (fh_tog:<container>)."""
+    """Factory for auto-heal picker toggle buttons (fh_tog:<container>).
+
+    A toggle on a picker from before a restart starts from the saved list,
+    so the Save after it cannot wipe the names it never showed.
+    """
     return _toggle_in_picker(
         state, selection_state, protected_containers, _build_heal_picker, "auto-heal",
+        current=(lambda: list(auto_heal_config.containers)) if auto_heal_config is not None else None,
     )
 
 
@@ -1073,6 +1186,7 @@ def feat_heal_save_callback(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
             nut_config, ups_monitor, log_watch,
         ),
+        require_open=True,
     )
 
 
@@ -1094,10 +1208,16 @@ def feat_memres_toggle_callback(
     state: "ContainerStateManager",
     selection_state: ContainerSelectionState,
     protected_containers: list[str] | None = None,
+    memory_config: "MemoryConfig | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for memory-restart picker toggle buttons (mr_tog:<container>)."""
+    """Factory for memory-restart picker toggle buttons (mr_tog:<container>).
+
+    Starts from the saved list on a picker from before a restart, like
+    the auto-heal picker.
+    """
     return _toggle_in_picker(
         state, selection_state, protected_containers, _build_memres_picker, "memory-restart",
+        current=(lambda: list(memory_config.restart_containers)) if memory_config is not None else None,
     )
 
 
@@ -1130,6 +1250,7 @@ def feat_memres_save_callback(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
             nut_config, ups_monitor, log_watch,
         ),
+        require_open=True,
     )
 
 

@@ -203,10 +203,10 @@ async def test_system_monitor_opening_reminder_rearm_recovery(quiet: bool) -> No
     await monitor.check_once()                                  # recovered
 
     _check(bot, quiet, [
-        ("High CPU Temperature", Loudness.NORMAL),
+        ("High CPU temperature", Loudness.NORMAL),
         ("Still going after 6h", Loudness.SILENT),
-        ("High CPU Temperature", Loudness.NORMAL),
-        ("CPU Temp Normal", Loudness.SILENT),
+        ("High CPU temperature", Loudness.NORMAL),
+        ("CPU temperature back to normal", Loudness.SILENT),
     ])
 
 
@@ -225,7 +225,7 @@ async def test_system_memory_critical_rings_through_quiet_hours(quiet: bool) -> 
     await monitor.check_once()
 
     _check(bot, quiet, [
-        ("Memory Critical", Loudness.URGENT),
+        ("Memory critical (97%)", Loudness.URGENT),
         ("Still going after 6h", Loudness.SILENT),
     ])
 
@@ -240,17 +240,17 @@ def _array(parity: dict[str, Any] | None = None, disk: str = "DISK_OK", used: in
     }
 
 
-@pytest.mark.parametrize("final,tier", [
-    ({"status": "COMPLETED", "errors": 0}, Loudness.SILENT),
-    ({"status": "COMPLETED", "errors": "0"}, Loudness.SILENT),
+@pytest.mark.parametrize("final,tier,title", [
+    ({"status": "COMPLETED", "errors": 0}, Loudness.SILENT, "Parity operation finished, 0 errors"),
+    ({"status": "COMPLETED", "errors": "0"}, Loudness.SILENT, "Parity operation finished, 0 errors"),
     # Null is "not reported", not zero: it still rings.
-    ({"status": "COMPLETED", "errors": None}, Loudness.NORMAL),
-    ({"status": "COMPLETED", "errors": 12}, Loudness.NORMAL),
-    ({"status": "CANCELLED", "errors": 0}, Loudness.NORMAL),
-    ({"status": "FAILED", "errors": 0}, Loudness.NORMAL),
+    ({"status": "COMPLETED", "errors": None}, Loudness.NORMAL, "Parity operation finished*"),
+    ({"status": "COMPLETED", "errors": 12}, Loudness.NORMAL, "Parity operation finished, 12 errors"),
+    ({"status": "CANCELLED", "errors": 0}, Loudness.NORMAL, "Parity operation cancelled"),
+    ({"status": "FAILED", "errors": 0}, Loudness.NORMAL, "Parity operation failed"),
 ])
 async def test_parity_progress_is_silent_and_completion_rings_unless_clean(
-    quiet: bool, final: dict[str, Any], tier: Loudness,
+    quiet: bool, final: dict[str, Any], tier: Loudness, title: str,
 ) -> None:
     bot = _bot()
     client = MagicMock()
@@ -261,7 +261,7 @@ async def test_parity_progress_is_silent_and_completion_rings_unless_clean(
     monitor = ArrayMonitor(client, UnraidConfig(), _handler(bot), _mutes())
     await monitor.check_once()
     await monitor.check_once()
-    _check(bot, quiet, [("Parity Operation Running", Loudness.SILENT), ("Parity Operation", tier)])
+    _check(bot, quiet, [("Parity operation running", Loudness.SILENT), (title, tier)])
 
 
 async def test_read_only_check_progress_is_silent(quiet: bool) -> None:
@@ -269,7 +269,7 @@ async def test_read_only_check_progress_is_silent(quiet: bool) -> None:
     client = MagicMock()
     client.get_array_status = AsyncMock(return_value=_array({"status": "RUNNING", "correcting": False}))
     await ArrayMonitor(client, UnraidConfig(), _handler(bot), _mutes()).check_once()
-    _check(bot, quiet, [("Parity Check Running", Loudness.SILENT)])
+    _check(bot, quiet, [("Parity check running", Loudness.SILENT)])
 
 
 async def test_array_disk_fault_capacity_episode(quiet: bool) -> None:
@@ -286,10 +286,10 @@ async def test_array_disk_fault_capacity_episode(quiet: bool) -> None:
     await monitor.check_once()
     await monitor.check_once()
     _check(bot, quiet, [
-        ("Array Capacity Warning", Loudness.NORMAL),
-        ("Data Disk Problem", Loudness.URGENT),
+        ("Array 95% full", Loudness.NORMAL),
+        ("Disk 1 disabled", Loudness.URGENT),
         ("Still over after 6h", Loudness.SILENT),
-        ("Array Capacity Normal", Loudness.SILENT),
+        ("Array usage back to normal", Loudness.SILENT),
     ])
 
 
@@ -325,21 +325,21 @@ async def test_ups_power_cut_sequence(quiet: bool) -> None:
             _later(monitor._battery_episodes, 301)
         await monitor.check_once()
     _check(bot, quiet, [
-        ("UPS On Battery", Loudness.URGENT),
-        ("UPS Battery Low", Loudness.URGENT),
-        ("UPS Battery Critical", Loudness.URGENT),
-        ("UPS Forced Shutdown", Loudness.URGENT),
-        ("UPS Battery Low", Loudness.URGENT),   # a countdown, not a reminder
-        ("UPS Back On Mains", Loudness.SILENT),
+        ("UPS on battery", Loudness.URGENT),
+        ("UPS battery low", Loudness.URGENT),
+        ("UPS battery critical", Loudness.URGENT),
+        ("UPS forced shutdown", Loudness.URGENT),
+        ("UPS battery low", Loudness.URGENT),   # a countdown, not a reminder
+        ("UPS back on mains", Loudness.SILENT),
     ])
 
 
 @pytest.mark.parametrize("status,title", [
-    ("OL RB", "UPS Battery Needs Replacing"),
-    ("OL OVER", "UPS Overloaded"),
-    ("OL BYPASS", "UPS On Bypass"),
-    ("OFF", "UPS Output Off"),
-    ("OL ALARM", "UPS Alarm"),
+    ("OL RB", "UPS battery needs replacing"),
+    ("OL OVER", "UPS overloaded"),
+    ("OL BYPASS", "UPS on bypass"),
+    ("OFF", "UPS output off"),
+    ("OL ALARM", "UPS alarm"),
 ])
 async def test_ups_non_power_flags_are_normal(quiet: bool, status: str, title: str) -> None:
     bot = _bot()
@@ -361,11 +361,11 @@ async def test_ups_load_episode_and_link_outage(quiet: bool) -> None:
     for _ in range(len(readings) - 1):
         await monitor.check_once()
     _check(bot, quiet, [
-        ("UPS Load High", Loudness.NORMAL),
+        ("UPS load high", Loudness.NORMAL),
         ("Still high after 6h", Loudness.SILENT),
-        ("UPS Load Normal", Loudness.SILENT),
-        ("UPS Monitoring Unavailable", Loudness.NORMAL),
-        ("UPS Monitoring Restored", Loudness.SILENT),
+        ("UPS load back to normal", Loudness.SILENT),
+        ("UPS monitoring unavailable", Loudness.NORMAL),
+        ("UPS monitoring restored", Loudness.SILENT),
     ])
 
 
@@ -375,7 +375,7 @@ async def test_ups_bad_credentials_are_normal(quiet: bool) -> None:
         _Nut([NutAuthError("ERR ACCESS-DENIED")]), NutConfig(enabled=True), _handler(bot), _mutes(),
     )
     await monitor.check_once()
-    _check(bot, quiet, [("UPS Monitoring Failed", Loudness.NORMAL)])
+    _check(bot, quiet, [("UPS monitoring stopped, login rejected", Loudness.NORMAL)])
 
 
 async def test_relayed_notifications_follow_their_importance(quiet: bool) -> None:
@@ -413,7 +413,7 @@ async def test_relay_overflow_notice_is_silent(quiet: bool) -> None:
     await relay.check_once()
     await relay.check_once()
     text, flag = _sent(bot)[-1]
-    assert "More Unraid Notifications" in text and flag is True
+    assert "More Unraid notifications" in text and flag is True
 
 
 async def test_unraid_api_outage_rings_and_its_end_does_not(quiet: bool) -> None:
@@ -423,8 +423,8 @@ async def test_unraid_api_outage_rings_and_its_end_does_not(quiet: bool) -> None
     await ladder.record_failure("system", "timeout")
     await ladder.record_success("system")
     _check(bot, quiet, [
-        ("Unraid API Unavailable", Loudness.URGENT),
-        ("Unraid API Restored", Loudness.SILENT),
+        ("Unraid API unavailable", Loudness.URGENT),
+        ("Unraid API restored", Loudness.SILENT),
     ])
 
 

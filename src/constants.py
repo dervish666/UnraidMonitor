@@ -355,3 +355,24 @@ QUIET_HOURS_DEFAULT_END = "07:00"
 # first poll, so a relay that cannot fetch is listed there and not only on
 # /health. Only while the relay is running.
 NOTIFICATION_FIRST_POLL_WAIT_SECONDS = 5.0
+
+# D2: command and panel UX.
+# /status offers a details button for at most this many stopped or unhealthy
+# containers; the rest are counted, so the keyboard stays one screen tall.
+STATUS_DRILL_DOWN_MAX = 8
+# Threshold ladders for /manage → Thresholds and the alert pickers.
+UNRAID_MEMORY_USAGE_STEPS = [80, 85, 90, 95, 98]
+NUT_BATTERY_CHARGE_STEPS = [20, 30, 40, 50, 60, 70, 80]
+NUT_LOAD_STEPS = [60, 70, 80, 90, 95]
+
+# D1: alert headlines and alert buttons.
+# Disk status faults (disabled, missing, wrong disk). Picks the Disks button;
+# the threshold table has no entry for it, so it gets no Adjust row.
+ALERT_KIND_DISK_STATUS = "disk_status"
+# Exact callback data of the Disks button on disk alerts: the /disks view as a
+# new message, so the alert it was tapped on keeps its text and buttons.
+DISKS_VIEW_CALLBACK = "arr_disks"
+# "Auto-heal this" on an unhealthy alert, its confirm and its cancel.
+HEAL_ADD_PREFIX = "heal_add:"
+HEAL_YES_PREFIX = "heal_yes:"
+HEAL_NO_CALLBACK = "heal_no"

@@ -7,6 +7,7 @@ from typing import Any, Callable, Awaitable, TYPE_CHECKING
 
 from src.alerts.episodes import EpisodeTracker, Notice
 from src.alerts.loudness import Loudness
+from src.alerts.severity import Severity
 from src.constants import (
     ALERT_KIND_CPU_TEMP,
     ALERT_KIND_CPU_USAGE,
@@ -140,13 +141,13 @@ class UnraidSystemMonitor:
             await self._episodes.observe(
                 "cpu_temp", cpu_temp, threshold,
                 alert=self._sender(
-                    "High CPU Temperature",
+                    f"High CPU temperature ({cpu_temp:.0f}°C)",
                     f"Temperature: {cpu_temp:.1f}°C (threshold: {threshold}°C)\n"
                     f"Current load: {metrics.get('cpu_percent', 0):.1f}%",
                     ALERT_KIND_CPU_TEMP,
                 ),
                 recover=self._recovery(
-                    "CPU Temp Normal", f"CPU at {cpu_temp:.1f}°C (threshold {threshold}°C)."
+                    "CPU temperature back to normal", f"CPU at {cpu_temp:.1f}°C (threshold {threshold}°C)."
                 ),
             )
 
@@ -162,7 +163,7 @@ class UnraidSystemMonitor:
             await self._episodes.problem(
                 "cpu_usage",
                 self._sender(
-                    "High CPU Usage",
+                    f"High CPU usage ({cpu_percent:.0f}%)",
                     f"Usage: {cpu_percent:.1f}% (threshold: {cpu_threshold}%){temp_info}",
                     ALERT_KIND_CPU_USAGE,
                 ),
@@ -171,7 +172,7 @@ class UnraidSystemMonitor:
             await self._episodes.clear(
                 "cpu_usage",
                 self._recovery(
-                    "CPU Load Normal", f"CPU at {cpu_percent:.1f}% (threshold {cpu_threshold}%)."
+                    "CPU load back to normal", f"CPU at {cpu_percent:.1f}% (threshold {cpu_threshold}%)."
                 ),
             )
 
@@ -190,12 +191,12 @@ class UnraidSystemMonitor:
             await self._episodes.observe(
                 "memory", memory_percent, mem_threshold,
                 alert=self._sender(
-                    "Memory Critical",
+                    f"Memory critical ({memory_percent:.0f}%)",
                     f"Usage: {memory_percent:.1f}% (threshold: {mem_threshold}%)\n{used_line}",
                     ALERT_KIND_MEMORY,
                 ),
                 recover=self._recovery(
-                    "Memory Normal",
+                    "Memory back to normal",
                     f"Memory at {memory_percent:.1f}% (threshold {mem_threshold}%).",
                 ),
             )
@@ -208,13 +209,14 @@ class UnraidSystemMonitor:
             body = message
             if notice.reminder:
                 body += f"\n\nStill going after {notice.open_seconds / 3600:.0f}h."
+            urgent = kind == ALERT_KIND_MEMORY
             return bool(await self._on_alert(
                 title=title, message=body, alert_type="server", kind=kind,
                 # Memory this high with memory management off can take the
                 # server down before morning, so it rings through quiet hours.
-                loudness=notice.loudness(
-                    Loudness.URGENT if kind == ALERT_KIND_MEMORY else Loudness.NORMAL
-                ),
+                loudness=notice.loudness(Loudness.URGENT if urgent else Loudness.NORMAL),
+                # A silent reminder is still the same problem.
+                severity=Severity.URGENT if urgent else Severity.WARNING,
             ))
         return send
 
@@ -222,6 +224,7 @@ class UnraidSystemMonitor:
         async def send() -> bool:
             return bool(await self._on_alert(
                 title=title, message=message, alert_type="recovery", loudness=Loudness.SILENT,
+                severity=Severity.GOOD,
             ))
         return send
 

@@ -198,13 +198,13 @@ async def test_read_only_check_is_named_and_excuses_nothing():
     ])
     await monitor.check_once()
     titles = [a["title"] for a in alerts]
-    assert "🔍 Parity Check Running" in titles
-    assert "stays protected" in alerts[titles.index("🔍 Parity Check Running")]["message"]
+    assert "Parity check running" in titles
+    assert "stays protected" in alerts[titles.index("Parity check running")]["message"]
     # Nothing is written during a read-only check, so DISK_INVALID is a fault.
     assert any("disk1" in a["message"] and "Parity" not in a["title"] for a in alerts)
 
     await monitor.check_once()
-    assert alerts[-1]["title"] == "✅ Parity Check Complete"
+    assert alerts[-1]["title"] == "Parity check finished, 0 errors"
 
 
 async def test_correcting_or_unknown_operation_keeps_the_rebuild_wording():
@@ -212,8 +212,8 @@ async def test_correcting_or_unknown_operation_keeps_the_rebuild_wording():
         _array({"status": "RUNNING", "correcting": None}, "DISK_INVALID"),
     ])
     await monitor.check_once()
-    assert [a["title"] for a in alerts] == ["🔄 Parity Operation Running"]
-    assert "not** fully protected" in alerts[0]["message"]
+    assert [a["title"] for a in alerts] == ["Parity operation running"]
+    assert "*not* fully protected" in alerts[0]["message"]
 
 
 # --- /manage ignores: a stale button never deletes the wrong pattern --------

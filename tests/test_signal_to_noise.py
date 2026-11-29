@@ -128,7 +128,7 @@ class _ServerMutes:
 def _system_monitor(memory_alerts=True):
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type, kind=None, loudness=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None, severity=None):
         titles.append(title)
         return True
 
@@ -150,19 +150,19 @@ async def test_sustained_high_cpu_alerts_once_then_reminds_then_recovers():
     client.get_system_metrics.return_value = _metrics(cpu=99)
     for _ in range(20):  # ten minutes of polls
         await monitor.check_once()
-    assert titles == ["High CPU Usage"]
+    assert titles == ["High CPU usage (99%)"]
 
     # Six hours later, one reminder.
     later = monitor._episodes.clock() + ALERT_REMINDER_SECONDS + 1
     monitor._episodes.clock = lambda: later
     await monitor.check_once()
     await monitor.check_once()
-    assert titles == ["High CPU Usage", "High CPU Usage"]
+    assert titles == ["High CPU usage (99%)", "High CPU usage (99%)"]
 
     client.get_system_metrics.return_value = _metrics(cpu=5)
     await monitor.check_once()
     await monitor.check_once()
-    assert titles[-1] == "CPU Load Normal" and titles.count("CPU Load Normal") == 1
+    assert titles[-1] == "CPU load back to normal" and titles.count("CPU load back to normal") == 1
 
 
 async def test_cpu_wobbling_just_under_the_threshold_does_not_flap():
@@ -173,7 +173,7 @@ async def test_cpu_wobbling_just_under_the_threshold_does_not_flap():
                 threshold - 1, threshold + 5, threshold + 5]:
         client.get_system_metrics.return_value = _metrics(cpu=cpu)
         await monitor.check_once()
-    assert titles == ["High CPU Usage"]
+    assert titles == [f"High CPU usage ({threshold + 5}%)"]
 
 
 async def test_no_recovery_message_without_an_alert_first():
@@ -187,7 +187,7 @@ async def test_lost_alert_is_retried_and_does_not_open_the_episode():
     sent = iter([False, True])
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type, kind=None, loudness=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None, severity=None):
         titles.append(title)
         return next(sent, True)
 
@@ -197,7 +197,7 @@ async def test_lost_alert_is_retried_and_does_not_open_the_episode():
     await monitor.check_once()
     await monitor.check_once()
     await monitor.check_once()
-    assert titles == ["Memory Critical", "Memory Critical"]
+    assert titles == ["Memory critical (99%)", "Memory critical (99%)"]
 
 
 async def test_system_memory_alert_steps_aside_for_memory_management():
@@ -231,7 +231,7 @@ class _NutClient:
 async def test_ups_load_alerts_once_then_reminds_then_recovers():
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type, kind=None, loudness=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None, severity=None):
         titles.append(title)
         return True
 
@@ -241,17 +241,17 @@ async def test_ups_load_alerts_once_then_reminds_then_recovers():
     client.reply = {"ups.status": "OL", "ups.load": "95"}
     for _ in range(30):
         await monitor.check_once()
-    assert titles == ["UPS Load High"]
+    assert titles == ["UPS load high (95%)"]
 
     later = monitor._episodes.clock() + ALERT_REMINDER_SECONDS + 1
     monitor._episodes.clock = lambda: later
     await monitor.check_once()
-    assert titles == ["UPS Load High", "UPS Load High"]
+    assert titles == ["UPS load high (95%)", "UPS load high (95%)"]
 
     client.reply = {"ups.status": "OL", "ups.load": "20"}
     await monitor.check_once()
     await monitor.check_once()
-    assert titles[-1] == "UPS Load Normal" and titles.count("UPS Load Normal") == 1
+    assert titles[-1] == "UPS load back to normal" and titles.count("UPS load back to normal") == 1
 
 
 # -- Container resources -------------------------------------------------------------

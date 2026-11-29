@@ -700,7 +700,8 @@ class UnraidConfig:
         """Set a threshold and persist to config.yaml.
 
         Args:
-            metric: "array_usage", "cache_usage", "disk_temp", "cpu_temp", or "cpu_usage".
+            metric: "array_usage", "cache_usage", "disk_temp", "cpu_temp",
+                "cpu_usage" or "memory_usage".
             value: New threshold value, or 0 to reset to default.
         """
         if metric == "array_usage":
@@ -723,6 +724,10 @@ class UnraidConfig:
             if value == 0:
                 value = UNRAID_CPU_USAGE_THRESHOLD
             self.cpu_usage_threshold = max(1, min(value, 100))
+        elif metric == "memory_usage":
+            if value == 0:
+                value = UNRAID_MEMORY_USAGE_THRESHOLD
+            self.memory_usage_threshold = max(1, min(value, 100))
         else:
             return
         self._persist()
@@ -737,6 +742,7 @@ class UnraidConfig:
             thresholds["disk_temp"] = self.disk_temp_threshold
             thresholds["cpu_temp"] = self.cpu_temp_threshold
             thresholds["cpu_usage"] = self.cpu_usage_threshold
+            thresholds["memory_usage"] = self.memory_usage_threshold
 
             notifications = config_section(unraid, "notifications")
             notifications["enabled"] = self.notifications_enabled
@@ -954,6 +960,28 @@ class NutConfig:
         Takes effect after a restart: the monitor is only built at startup.
         """
         self.enabled = enabled
+        self._persist()
+
+    def set_threshold(self, metric: str, value: int) -> None:
+        """Set a UPS alert threshold and persist to config.yaml.
+
+        Applies live: the running UpsMonitor reads both off this object on
+        every poll. Bounds match what _read accepts.
+
+        Args:
+            metric: "battery_charge" or "load".
+            value: New threshold value, or 0 to reset to default.
+        """
+        if metric == "battery_charge":
+            if value == 0:
+                value = NUT_BATTERY_CHARGE_THRESHOLD
+            self.battery_charge_threshold = max(1, min(value, 100))
+        elif metric == "load":
+            if value == 0:
+                value = NUT_LOAD_THRESHOLD
+            self.load_threshold = max(1, min(value, 200))
+        else:
+            return
         self._persist()
 
     def _persist(self) -> None:

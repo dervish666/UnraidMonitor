@@ -41,6 +41,7 @@ class Recorder:
 
     async def __call__(
         self, title: str, message: str, alert_type: str, kind: str | None = None, loudness: Any = None,
+        severity: Any = None,
     ) -> bool:
         self.titles.append(title)
         return True
@@ -64,6 +65,7 @@ def _array(mutes: ServerMuteManager, readings: list[dict]) -> tuple[ArrayMonitor
 
     async def on_alert(
         title: str, message: str, alert_type: str, kind: str | None = None, loudness: Any = None,
+        severity: Any = None,
     ) -> bool:
         return await rec(title, message, alert_type)
 
@@ -108,7 +110,7 @@ async def _disk_reheats_under_a_mute(tmp_path, unmute) -> list[str]:
     await monitor.check_once()                # hot again, unseen
     await unmute(mutes, monitor)
     await monitor.check_once()
-    return [t for t in rec.titles if "High Temperature" in t]
+    return [t for t in rec.titles if t.startswith("Disk 1 hot")]
 
 
 async def test_unmute_server_reannounces_a_disk_that_reheated_under_the_mute(tmp_path):
@@ -140,7 +142,7 @@ async def test_manage_unmute_of_the_system_mute_leaves_the_array_alone(tmp_path)
     mutes.mute_system(timedelta(hours=1))
     await _unmute_via_manage(tmp_path, mutes, "server", array_monitor=monitor)
     await monitor.check_once()
-    assert len([t for t in rec.titles if "High Temperature" in t]) == 1
+    assert len([t for t in rec.titles if t.startswith("Disk 1 hot")]) == 1
 
 
 async def test_manage_unmute_reports_a_second_power_cut_under_the_mute(tmp_path):
@@ -153,7 +155,7 @@ async def test_manage_unmute_reports_a_second_power_cut_under_the_mute(tmp_path)
     await ups.check_once()                    # second cut, unseen
     await _unmute_via_manage(tmp_path, mutes, "ups", ups_monitor=ups)
     await ups.check_once()
-    assert rec.titles.count("UPS On Battery") == 2
+    assert rec.titles.count("UPS on battery") == 2
 
 
 async def test_unmute_server_still_says_back_on_mains(tmp_path):
@@ -166,7 +168,7 @@ async def test_unmute_server_still_says_back_on_mains(tmp_path):
     await ups.check_once()                    # mains back, unseen
     await unmute_server_command(mutes, ups_monitor=ups)(_message())
     await ups.check_once()
-    assert rec.titles == ["UPS On Battery", "UPS Back On Mains"]
+    assert rec.titles == ["UPS on battery", "UPS back on mains"]
 
 
 async def test_rearm_happens_once(tmp_path):
@@ -178,4 +180,4 @@ async def test_rearm_happens_once(tmp_path):
     ups.clear_alert_state()
     await ups.check_once()
     await ups.check_once()
-    assert rec.titles.count("UPS On Battery") == 2
+    assert rec.titles.count("UPS on battery") == 2

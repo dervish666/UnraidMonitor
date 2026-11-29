@@ -223,8 +223,10 @@ def test_unraid_commands_in_help():
     assert "/server" in server_content
     assert "/array" in server_content
     assert "/disks" in server_content
-    assert "/mute-server" in alerts_content
-    assert "/mute-array" in alerts_content
+    # Underscore spellings: Telegram links a tapped command only up to a hyphen.
+    assert "/mute\\_server" in alerts_content
+    assert "/mute\\_array" in alerts_content
+    assert "/mute-server" not in alerts_content
 
 
 @pytest.mark.asyncio

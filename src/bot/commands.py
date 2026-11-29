@@ -7,102 +7,171 @@ import docker
 
 from src.models import ContainerInfo
 from src.state import ContainerStateManager
-from src.utils.formatting import fit_callback, format_bytes, format_uptime, escape_markdown, safe_reply, safe_edit
+from src.constants import STATUS_DRILL_DOWN_MAX
+from src.utils.formatting import (
+    escape_markdown, fit_callback, format_bytes, format_uptime, resolve_cut_name, safe_edit, safe_reply,
+)
 from src.utils.sanitize import sanitize_logs_for_display
 from src.bot.control_commands import resolve_container
 from src.bot.resources_command import format_progress_bar
 from src.services.docker_client import DockerClientLike
 
 if TYPE_CHECKING:
+    from aiogram import Dispatcher
+
     from src.monitors.resource_monitor import ResourceMonitor
 
 logger = logging.getLogger(__name__)
 
 
-# Help sections — each key is a callback suffix, value is (emoji, title, content)
-_HELP_SECTIONS: dict[str, tuple[str, str, str]] = {
+# Help sections. Each line names the command it documents, and /help shows a
+# line only when that command is registered, so a feature that is off (no
+# Unraid key, no UPS, no LLM) is not offered. A note names the command it
+# depends on, or None when it always applies. Command lines are plain text
+# (escaped on render); notes are Markdown.
+_HelpLine = tuple[str, str]
+_HelpNote = tuple[str | None, str]
+
+_HELP: dict[str, tuple[str, str, list[_HelpLine], list[_HelpNote]]] = {
     "containers": (
         "📦",
         "Containers",
-        "/status [name] — Container status summary or details\n"
-        "/resources [name] — CPU & memory usage\n"
-        "/logs <name> [n] — View recent container logs\n"
-        "/diagnose <name> — Container state and recent logs (AI analysis with a key)\n"
-        "/restart <name> — Restart a container\n"
-        "/stop <name> — Stop a container\n"
-        "/start <name> — Start a container\n"
-        "/pull <name> — Pull latest image & recreate\n"
-        "\n_Partial names work: /status rad → radarr_",
+        [
+            ("status", "/status [name] · Container status summary or details"),
+            ("resources", "/resources [name] · CPU & memory usage"),
+            ("logs", "/logs <name> [n] · View recent container logs"),
+            ("diagnose", "/diagnose <name> · Container state and recent logs (AI analysis with a key)"),
+            ("restart", "/restart <name> · Restart a container"),
+            ("stop", "/stop <name> · Stop a container"),
+            ("start", "/start <name> · Start a container"),
+            ("pull", "/pull <name> · Pull latest image & recreate"),
+        ],
+        [(None, "_Partial names work: /status rad → radarr_")],
     ),
     "server": (
         "🖥",
         "Unraid Server",
-        "/server — Quick server overview\n"
-        "/server detailed — Full server stats\n"
-        "/array — Array status and disk health\n"
-        "/disks — Individual disk usage details\n"
-        "/ups — UPS status (battery, load, runtime)\n"
-        "/cancel-kill — Cancel pending memory kill",
+        [
+            ("server", "/server · Quick server overview"),
+            ("server", "/server detailed · Full server stats"),
+            ("array", "/array · Array status and disk health"),
+            ("disks", "/disks · Individual disk usage details"),
+            ("ups", "/ups · UPS status (battery, load, runtime)"),
+            ("cancel_kill", "/cancel_kill · Cancel pending memory kill"),
+        ],
+        [],
     ),
     "alerts": (
         "🔔",
         "Alerts & Ignores",
-        "/mute <name> <dur> — Mute container alerts\n"
-        "/unmute <name> — Unmute container\n"
-        "/mute-server <dur> — Mute system, array and UPS alerts\n"
-        "/unmute-server — Unmute all three\n"
-        "/mute-array <dur> — Mute array alerts\n"
-        "/unmute-array — Unmute array\n"
-        "/mutes — List active mutes\n"
-        "/ignore — Ignore error patterns\n"
-        "/ignores — List active ignores\n"
-        "\n_Reply /diagnose to an alert to check that container_\n"
-        "_Click \"Ignore Similar\" on alerts for smart patterns_",
+        [
+            ("mute", "/mute <name> <dur> · Mute container alerts"),
+            ("unmute", "/unmute <name> · Unmute container"),
+            ("mute_server", "/mute_server <dur> · Mute system, array and UPS alerts"),
+            ("unmute_server", "/unmute_server · Unmute all three"),
+            ("mute_array", "/mute_array <dur> · Mute array alerts"),
+            ("unmute_array", "/unmute_array · Unmute array"),
+            ("mutes", "/mutes · List active mutes"),
+            ("ignore", "/ignore · Ignore error patterns"),
+            ("ignores", "/ignores · List active ignores"),
+        ],
+        [
+            ("diagnose", "_Reply /diagnose to an alert to check that container_"),
+            ("ignore", '_Tap "Ignore Similar" on alerts for smart patterns_'),
+        ],
     ),
     "setup": (
         "⚙️",
         "Setup & Management",
-        "/setup — Re-run the setup wizard\n"
-        "/cancel — Exit the setup wizard\n"
-        "/manage — Dashboard with status, resources, ignores & mutes\n"
-        "/health — Bot version, uptime & monitor status\n"
-        "/model — Switch LLM provider and model at runtime\n"
-        "\n_Chat and AI analysis need an Anthropic, OpenAI or Ollama key_",
+        [
+            ("setup", "/setup · Re-run the setup wizard"),
+            ("cancel", "/cancel · Exit the setup wizard"),
+            ("manage", "/manage · Dashboard with status, resources, ignores & mutes"),
+            ("health", "/health · Bot version, uptime & monitor status"),
+            ("model", "/model · Switch LLM provider and model at runtime"),
+        ],
+        [(None, "_Chat and AI analysis need an Anthropic, OpenAI or Ollama key_")],
     ),
 }
 
 HELP_OVERVIEW = "📋 *Commands*\n\nChoose a category:"
 
 
-def _build_help_keyboard() -> InlineKeyboardMarkup:
-    """Build the help category selection keyboard."""
+def _section_body(key: str, registered: set[str] | None) -> str:
+    """One help section's text, keeping lines whose command is registered.
+
+    *registered* None keeps every line (no dispatcher to ask).
+    """
+    _, _, lines, notes = _HELP[key]
+
+    def shown(command: str | None) -> bool:
+        return command is None or registered is None or command in registered
+
+    body = [escape_markdown(text) for command, text in lines if shown(command)]
+    if not body:
+        return ""
+    kept_notes = [text for command, text in notes if shown(command)]
+    if kept_notes:
+        body.append("")
+        body.extend(kept_notes)
+    return "\n".join(body)
+
+
+# Every line, unfiltered: what the help says when every feature is on.
+_HELP_SECTIONS: dict[str, tuple[str, str, str]] = {
+    key: (emoji, title, _section_body(key, None))
+    for key, (emoji, title, _, _) in _HELP.items()
+}
+
+
+def _registered(dp: "Dispatcher | None") -> set[str] | None:
+    """Commands registered on *dp*, read at call time.
+
+    Read per call rather than at registration: /help is registered first, and
+    /health only once start_monitoring() has run.
+    """
+    if dp is None:
+        return None
+    from src.bot.command_menu import registered_command_names
+    return registered_command_names(dp)
+
+
+def _build_help_keyboard(registered: set[str] | None = None) -> InlineKeyboardMarkup:
+    """Build the help category keyboard, skipping sections with nothing to show."""
     buttons = []
-    for key, (emoji, title, _) in _HELP_SECTIONS.items():
+    for key, (emoji, title, _, _) in _HELP.items():
+        if not _section_body(key, registered):
+            continue
         buttons.append([
             InlineKeyboardButton(text=f"{emoji} {title}", callback_data=f"help:{key}")
         ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def help_command() -> Callable[[Message], Awaitable[None]]:
-    """Factory for /help command handler."""
+def help_command(dp: "Dispatcher | None" = None) -> Callable[[Message], Awaitable[None]]:
+    """Factory for /help command handler.
+
+    With *dp*, only registered commands are listed.
+    """
     async def handler(message: Message) -> None:
-        await safe_reply(message, HELP_OVERVIEW, reply_markup=_build_help_keyboard())
+        keyboard = _build_help_keyboard(_registered(dp))
+        await safe_reply(message, HELP_OVERVIEW, reply_markup=keyboard)
     return handler
 
 
-def help_section_callback() -> Callable[[CallbackQuery], Awaitable[None]]:
+def help_section_callback(dp: "Dispatcher | None" = None) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for help section button callback."""
     async def handler(callback: CallbackQuery) -> None:
         data = callback.data or ""
         section_key = data.split(":", 1)[1] if ":" in data else ""
 
-        section = _HELP_SECTIONS.get(section_key)
-        if not section:
+        section = _HELP.get(section_key)
+        content = _section_body(section_key, _registered(dp)) if section else ""
+        if not section or not content:
             await callback.answer("Unknown section")
             return
 
-        emoji, title, content = section
+        emoji, title, _, _ = section
         text = f"{emoji} *{title}*\n\n{content}"
 
         await callback.answer()
@@ -115,18 +184,42 @@ def help_section_callback() -> Callable[[CallbackQuery], Awaitable[None]]:
     return handler
 
 
-def help_back_callback() -> Callable[[CallbackQuery], Awaitable[None]]:
+def help_back_callback(dp: "Dispatcher | None" = None) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for help back button callback."""
     async def handler(callback: CallbackQuery) -> None:
         await callback.answer()
         if callback.message:
-            await safe_edit(callback.message, HELP_OVERVIEW, reply_markup=_build_help_keyboard())
+            await safe_edit(
+                callback.message, HELP_OVERVIEW, reply_markup=_build_help_keyboard(_registered(dp)),
+            )
 
     return handler
 
 
-def format_status_summary(state: ContainerStateManager) -> str:
-    """Format container status summary."""
+# The details button behind each stopped or unhealthy name in /status.
+STATUS_DETAIL_PREFIX = "status:"
+
+
+def _needs_attention(state: ContainerStateManager) -> list[tuple[str, ContainerInfo]]:
+    """Unhealthy containers first (running but failing), then stopped ones.
+
+    Each container once, with the mark its button shows.
+    """
+    containers = sorted(state.get_all(), key=lambda c: c.name.lower())
+    unhealthy = [("⚠️", c) for c in containers if c.health == "unhealthy"]
+    seen = {c.name for _, c in unhealthy}
+    stopped = [("🔴", c) for c in containers if c.status != "running" and c.name not in seen]
+    return unhealthy + stopped
+
+
+def status_summary_view(
+    state: ContainerStateManager, drill_down: bool = False,
+) -> tuple[str, list[list[InlineKeyboardButton]]]:
+    """The /status summary and, with *drill_down*, a details button per
+    stopped or unhealthy container (at most STATUS_DRILL_DOWN_MAX).
+
+    Returns the text and the button rows, so /manage can add its own row.
+    """
     summary = state.get_summary()
     all_containers = state.get_all()
 
@@ -148,14 +241,37 @@ def format_status_summary(state: ContainerStateManager) -> str:
     if unhealthy:
         lines.append(f"*Unhealthy:* {', '.join(unhealthy)}")
 
+    rows: list[list[InlineKeyboardButton]] = []
     if not stopped and not unhealthy:
         lines.append("")
         lines.append("_All containers healthy_ ✨")
+    elif drill_down:
+        attention = _needs_attention(state)
+        shown = attention[:STATUS_DRILL_DOWN_MAX]
+        buttons = [
+            InlineKeyboardButton(
+                text=f"{mark} {c.name}",
+                callback_data=fit_callback(STATUS_DETAIL_PREFIX, c.name),
+            )
+            for mark, c in shown
+        ]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        lines.append("")
+        more = len(attention) - len(shown)
+        if more:
+            lines.append(f"_Tap one for details. {more} more not shown: /status <name>_")
+        else:
+            lines.append("_Tap one for details_")
     else:
         lines.append("")
         lines.append("_Use /status <name> for details_")
 
-    return "\n".join(lines)
+    return "\n".join(lines), rows
+
+
+def format_status_summary(state: ContainerStateManager) -> str:
+    """Format container status summary."""
+    return status_summary_view(state)[0]
 
 
 async def format_container_details(
@@ -172,7 +288,8 @@ async def format_container_details(
     status_emoji = "🟢" if container.status == "running" else "🔴"
 
     lines = [
-        f"*{container.name}*",
+        # Escaped: Docker names may contain "_", which Markdown reads as italics.
+        f"*{escape_markdown(container.name)}*",
         "",
         f"Status: {status_emoji} {container.status}",
         f"Health: {health_emoji.get(container.health, '➖')} {container.health or 'no healthcheck'}",
@@ -221,41 +338,76 @@ async def format_container_details(
     return "\n".join(lines)
 
 
+def _details_keyboard(name: str) -> InlineKeyboardMarkup:
+    """Logs, Diagnose and Restart for one container: Docker-only handlers."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", name, ":50")),
+                InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", name)),
+                InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", name)),
+            ],
+        ]
+    )
+
+
 def status_command(
     state: ContainerStateManager,
     resource_monitor: "ResourceMonitor | None" = None,
+    drill_down: bool = False,
 ) -> Callable[[Message], Awaitable[None]]:
-    """Factory for /status command handler."""
+    """Factory for /status command handler.
+
+    *drill_down* adds a details button per stopped or unhealthy container to
+    the summary. Pass it only where status_detail_callback is registered.
+    """
     async def handler(message: Message) -> None:
         text = message.text or ""
         parts = text.strip().split(maxsplit=1)
 
         if len(parts) == 1:
             # No argument - show summary
-            response = format_status_summary(state)
-        else:
-            # Search for container
-            query = parts[1].strip()
-            container, error = resolve_container(state, query)
+            response, rows = status_summary_view(state, drill_down)
+            keyboard = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+            await safe_reply(message, response, reply_markup=keyboard)
+            return
 
-            if container is None:
-                response = error or ""
-            else:
-                response = await format_container_details(container, resource_monitor)
-                name = container.name
-                keyboard = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", name, ":50")),
-                            InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", name)),
-                            InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", name)),
-                        ],
-                    ]
-                )
-                await safe_reply(message, response, reply_markup=keyboard)
-                return
+        # Search for container
+        query = parts[1].strip()
+        container, error = resolve_container(state, query)
 
-        await safe_reply(message, response)
+        if container is None:
+            await safe_reply(message, error or "")
+            return
+
+        response = await format_container_details(container, resource_monitor)
+        await safe_reply(message, response, reply_markup=_details_keyboard(container.name))
+
+    return handler
+
+
+def status_detail_callback(
+    state: ContainerStateManager,
+    resource_monitor: "ResourceMonitor | None" = None,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for the /status summary's container buttons (status:<name>).
+
+    Replies with the same details and buttons as /status <name>. A name cut
+    to fit the button resolves against the containers the bot knows.
+    """
+    async def handler(callback: CallbackQuery) -> None:
+        data = callback.data or ""
+        value = data[len(STATUS_DETAIL_PREFIX):] if data.startswith(STATUS_DETAIL_PREFIX) else ""
+        name = resolve_cut_name(value, state.get_all_names()) if value else None
+        container = state.get(name) if name else None
+        if container is None:
+            await callback.answer("I can't find that container any more. Send /status for the current list.")
+            return
+
+        await callback.answer()
+        if isinstance(callback.message, Message):
+            response = await format_container_details(container, resource_monitor)
+            await safe_reply(callback.message, response, reply_markup=_details_keyboard(container.name))
 
     return handler
 

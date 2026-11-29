@@ -14,12 +14,15 @@ from src.constants import (
     ALERT_KIND_CACHE_USAGE,
     ALERT_KIND_CPU_TEMP,
     ALERT_KIND_CPU_USAGE,
+    ALERT_KIND_DISK_STATUS,
     ALERT_KIND_DISK_TEMP,
     ALERT_KIND_MEMORY,
+    DISKS_VIEW_CALLBACK,
     MUTE_MAINTENANCE_INTERVAL_SECONDS,
 )
 
 from src.alerts.loudness import Loudness
+from src.alerts.severity import Severity, default_severity, headline
 from src.alerts.manager import ChatIdStore
 from src.alerts.mute_manager import MuteManager
 from src.alerts.rate_limiter import RateLimiter
@@ -119,20 +122,37 @@ _THRESHOLD_BUTTONS: dict[str, tuple[str, str, str]] = {
     ALERT_KIND_DISK_TEMP: ("arr_thresh", "disk_temp_threshold", "°C"),
     ALERT_KIND_CPU_TEMP: ("srv_thresh", "cpu_temp_threshold", "°C"),
     ALERT_KIND_CPU_USAGE: ("srv_thresh", "cpu_usage_threshold", "%"),
+    ALERT_KIND_MEMORY: ("srv_thresh", "memory_usage_threshold", "%"),
 }
+
+# The picker's metric key where it differs from the alert kind.
+_THRESHOLD_METRIC = {ALERT_KIND_MEMORY: "memory_usage"}
+
+
+# Alert kinds about one disk, which get the Disks button.
+_DISK_VIEW_KINDS = frozenset({ALERT_KIND_DISK_STATUS, ALERT_KIND_DISK_TEMP})
+
+
+def _mute_row(prefix: str) -> list[InlineKeyboardButton]:
+    return [
+        InlineKeyboardButton(text="🔇 Mute 1h", callback_data=f"{prefix}:60"),
+        InlineKeyboardButton(text="🔇 Mute 24h", callback_data=f"{prefix}:1440"),
+    ]
 
 
 def _threshold_row(
     kind: str | None, prefix: str, unraid_config: Any,
 ) -> list[InlineKeyboardButton] | None:
     """The Adjust Threshold row for an alert of this kind, or None."""
-    spec = _THRESHOLD_BUTTONS.get(kind) if kind else None
+    if not kind:
+        return None
+    spec = _THRESHOLD_BUTTONS.get(kind)
     if spec is None or spec[0] != prefix or unraid_config is None:
         return None
     current = getattr(unraid_config, spec[1])
     return [InlineKeyboardButton(
         text=f"⚙️ Adjust Threshold ({current}{spec[2]})",
-        callback_data=f"{prefix}:{kind}:{current}",
+        callback_data=f"{prefix}:{_THRESHOLD_METRIC.get(kind, kind)}:{current}",
     )]
 
 
@@ -157,7 +177,7 @@ def make_server_alert_handler(
     """
     async def on_server_alert(
         title: str, message: str, alert_type: str, kind: str | None = None,
-        loudness: Loudness | None = None,
+        loudness: Loudness | None = None, severity: Severity | None = None,
     ) -> bool:
         chat_ids = chat_id_store.get_all_chat_ids()
         if not chat_ids:
@@ -167,24 +187,19 @@ def make_server_alert_handler(
             # A producer that forgot to choose rings, rather than going quiet.
             loudness = Loudness.SILENT if alert_type == "recovery" else Loudness.NORMAL
             logger.warning(f"Server alert {title!r} sent without a loudness; using {loudness.value}")
+        if severity is None:
+            severity = default_severity(alert_type, kind, loudness)
+            logger.warning(f"Server alert {title!r} sent without a severity; using {severity.name}")
 
-        safe_title = escape_markdown_fn(title)
-        if alert_type == "recovery":
-            prefix = "✅ *RECOVERED:*"
-        elif alert_type == "ups":
-            prefix = "\U0001f50c *UPS ALERT:*"
-        else:
-            prefix = "\U0001f5a5️ *SERVER ALERT:*"
-        alert_text = f"{prefix} {safe_title}\n\n{message}"
-        keyboard = None
+        alert_text = f"{headline(severity, title, escape_markdown_fn)}\n\n{message}"
+        rows: list[list[InlineKeyboardButton]] = []
 
-        # Enhance memory alerts with per-container stats and kill buttons
+        # Memory alerts name the biggest containers and offer to stop them.
         if kind == ALERT_KIND_MEMORY and resource_monitor_ref[0] is not None:
             try:
                 all_stats = await asyncio.wait_for(
                     resource_monitor_ref[0].get_all_stats(), timeout=5.0
                 )
-                # Sort by memory usage descending, take top 5
                 all_stats.sort(key=lambda s: s.memory_bytes, reverse=True)
                 top = all_stats[:5]
 
@@ -193,59 +208,42 @@ def make_server_alert_handler(
                     alert_text += f"\n\nTop memory: {top_text}"
 
                     protected = set(config.protected_containers or [])
-                    buttons = []
                     for s in top:
                         if s.name not in protected:
-                            label = f"⏹ Stop {s.name} ({s.memory_display})"
-                            buttons.append(
-                                [InlineKeyboardButton(
-                                    text=label, callback_data=fit_callback("mem_kill:", s.name)
-                                )]
-                            )
-                    if buttons:
-                        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
+                            rows.append([InlineKeyboardButton(
+                                text=f"⏹ Stop {s.name} ({s.memory_display})",
+                                callback_data=fit_callback("mem_kill:", s.name),
+                            )])
             except Exception as e:
                 logger.warning(f"Failed to get container stats for server alert: {e}")
 
-        # UPS alerts get their own mute category, so silencing a noisy UPS
-        # does not also silence CPU and array alerts.
+        # Each category's buttons appear only with the manager its handler is
+        # registered with, so none of them can render without a handler.
         if alert_type == "ups" and server_mute_manager is not None:
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="🔇 Mute 1h", callback_data="ups_mute:60"),
-                InlineKeyboardButton(text="🔇 Mute 24h", callback_data="ups_mute:1440"),
-            ]])
-
-        # Add mute and threshold buttons to array alerts
-        if alert_type == "array" and array_mute_manager is not None:
-            arr_buttons: list[list[InlineKeyboardButton]] = [
-                [
-                    InlineKeyboardButton(text="🔇 Mute 1h", callback_data="arr_mute:60"),
-                    InlineKeyboardButton(text="🔇 Mute 24h", callback_data="arr_mute:1440"),
-                ],
-            ]
+            # UPS alerts get their own mute category, so silencing a noisy UPS
+            # does not also silence CPU and array alerts.
+            rows.append(_mute_row("ups_mute"))
+        elif alert_type == "array" and array_mute_manager is not None:
+            if kind in _DISK_VIEW_KINDS:
+                # A look before a mute: the view lists every disk's status and
+                # temperature, as a new message so this alert stays readable.
+                rows.append([InlineKeyboardButton(
+                    text="💾 Disks", callback_data=DISKS_VIEW_CALLBACK,
+                )])
+            rows.append(_mute_row("arr_mute"))
             arr_row = _threshold_row(kind, "arr_thresh", unraid_config)
             if arr_row is not None:
-                arr_buttons.append(arr_row)
-            keyboard = InlineKeyboardMarkup(inline_keyboard=arr_buttons)
-
-        # Add mute and threshold buttons to CPU server alerts. srv_mute is only
-        # registered with a server mute manager, so without one the buttons
-        # would do nothing. Relayed Unraid notifications arrive as
-        # "notification" and get none: Unraid's feed is not muted by a system mute.
-        if (
-            alert_type == "server" and server_mute_manager is not None
-            and kind != ALERT_KIND_MEMORY and keyboard is None
-        ):
-            srv_buttons: list[list[InlineKeyboardButton]] = [
-                [
-                    InlineKeyboardButton(text="🔇 Mute 1h", callback_data="srv_mute:60"),
-                    InlineKeyboardButton(text="🔇 Mute 24h", callback_data="srv_mute:1440"),
-                ],
-            ]
+                rows.append(arr_row)
+        elif alert_type == "server" and server_mute_manager is not None:
+            # Memory included: the system monitor skips its whole poll, memory
+            # too, while the system category is muted. Relayed Unraid
+            # notifications arrive as "notification" and get none: a system
+            # mute does not hold Unraid's feed.
+            rows.append(_mute_row("srv_mute"))
             srv_row = _threshold_row(kind, "srv_thresh", unraid_config)
             if srv_row is not None:
-                srv_buttons.append(srv_row)
-            keyboard = InlineKeyboardMarkup(inline_keyboard=srv_buttons)
+                rows.append(srv_row)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
         delivered = 0
         for cid in chat_ids:

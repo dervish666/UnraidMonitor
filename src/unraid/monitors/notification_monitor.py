@@ -16,6 +16,7 @@ import os
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
 from src.alerts.loudness import Loudness
+from src.alerts.severity import Severity
 from src.constants import (
     NOTIFICATION_DEDUP_HISTORY,
     NOTIFICATION_IMPORTANCE_LEVELS,
@@ -30,8 +31,6 @@ if TYPE_CHECKING:
     from src.unraid.client import UnraidClientWrapper
 
 logger = logging.getLogger(__name__)
-
-_IMPORTANCE_EMOJI = {"ALERT": "🔴", "WARNING": "⚠️", "INFO": "ℹ️"}
 
 # Not "server": that type carries the system Mute buttons, and a system mute
 # does not stop the relay (it holds only while system and array are both
@@ -50,6 +49,15 @@ def _importance_rank(importance: str) -> int:
     except ValueError:
         logger.warning(f"Unrecognised notification importance {importance!r}; treating as urgent")
         return len(NOTIFICATION_IMPORTANCE_LEVELS)
+
+
+_IMPORTANCE_SEVERITY = {"INFO": Severity.INFO, "WARNING": Severity.WARNING}
+
+
+def notification_severity(importance: str) -> Severity:
+    """The headline mark. ALERT, and an importance Unraid has not used before,
+    are urgent, matching how they ring."""
+    return _IMPORTANCE_SEVERITY.get(importance.upper(), Severity.URGENT)
 
 
 def notification_loudness(importance: str) -> Loudness:
@@ -210,11 +218,13 @@ class UnraidNotificationMonitor:
         relayed = 0
         for notification in to_send:
             try:
+                importance = str(notification.get("importance") or "")
                 sent = await self._on_alert(
                     title=self._format_title(notification),
                     message=self._format_message(notification),
                     alert_type=NOTIFICATION_ALERT_TYPE,
-                    loudness=notification_loudness(str(notification.get("importance") or "")),
+                    loudness=notification_loudness(importance),
+                    severity=notification_severity(importance),
                 )
             except Exception as e:
                 logger.error(f"Failed to relay notification {notification.get('id')}: {e}")
@@ -231,14 +241,14 @@ class UnraidNotificationMonitor:
             logger.warning(f"{overflow} further notification(s) held back this poll")
             try:
                 await self._on_alert(
-                    title="🔔 More Unraid Notifications",
+                    title="More Unraid notifications queued",
                     message=(
                         f"{overflow} further notification(s) are queued and will follow "
                         f"over the next few polls. The Unraid web UI has them all now."
                     ),
                     alert_type=NOTIFICATION_ALERT_TYPE,
                     # The held-back ones ring (or not) on their own when they go out.
-                    loudness=Loudness.SILENT,
+                    loudness=Loudness.SILENT, severity=Severity.INFO,
                 )
             except Exception as e:
                 logger.error(f"Failed to send notification overflow notice: {e}")
@@ -262,10 +272,8 @@ class UnraidNotificationMonitor:
 
     @staticmethod
     def _format_title(notification: dict[str, Any]) -> str:
-        importance = str(notification.get("importance") or "").upper()
-        emoji = _IMPORTANCE_EMOJI.get(importance, "🔔")
-        title = notification.get("title") or "Unraid Notification"
-        return f"{emoji} {title}"
+        # The severity mark goes in front of it, so the title is Unraid's own.
+        return str(notification.get("title") or "Unraid notification")
 
     @staticmethod
     def _format_message(notification: dict[str, Any]) -> str:

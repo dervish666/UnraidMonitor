@@ -32,7 +32,7 @@ def _monitor(snapshot):
     mute.is_array_muted.return_value = False
     sent: list[tuple[str, str]] = []
 
-    async def on_alert(title, message, alert_type, loudness=None):
+    async def on_alert(title, message, alert_type, kind=None, loudness=None, severity=None):
         sent.append((title, message))
         return True
 
@@ -52,8 +52,8 @@ async def test_running_sync_reports_progress_not_a_problem():
 
     await monitor.check_once()
 
-    assert "🔄 Parity Operation Running" in _titles(sent)
-    assert not any("Problem" in t for t in _titles(sent))
+    assert "Parity operation running" in _titles(sent)
+    assert "Parity disk invalid" not in _titles(sent)
     assert any("45%" in m for _, m in sent)
 
 
@@ -78,7 +78,7 @@ async def test_paused_sync_still_suppresses_and_says_so():
 
     await monitor.check_once()
 
-    assert not any("Problem" in t for t in _titles(sent))
+    assert "Parity disk invalid" not in _titles(sent)
     assert any("PAUSED" in m for _, m in sent)
 
 
@@ -95,7 +95,7 @@ async def test_completion_is_announced():
     sent.clear()
     await monitor.check_once()
 
-    assert "✅ Parity Operation Complete" in _titles(sent)
+    assert "Parity operation finished, 0 errors" in _titles(sent)
     assert any("Errors: 0" in m for _, m in sent)
 
 
@@ -110,7 +110,7 @@ async def test_failed_operation_is_announced_as_failed():
     sent.clear()
     await monitor.check_once()
 
-    assert "🔴 Parity Operation Failed" in _titles(sent)
+    assert "Parity operation failed" in _titles(sent)
 
 
 @pytest.mark.asyncio
@@ -139,7 +139,7 @@ async def test_disabled_disk_during_a_sync_still_alerts():
 
     await monitor.check_once()
 
-    assert "💾 Data Disk Problem" in _titles(sent)
+    assert "Disk 1 disabled" in _titles(sent)
     assert any("DISK_DSBL" in m for _, m in sent)
 
 
@@ -150,7 +150,7 @@ async def test_invalid_disk_with_no_operation_running_still_alerts():
 
     await monitor.check_once()
 
-    assert "💾 Parity Disk Problem" in _titles(sent)
+    assert "Parity disk invalid" in _titles(sent)
 
 
 @pytest.mark.asyncio
@@ -162,7 +162,7 @@ async def test_missing_parity_status_behaves_like_before():
 
     await monitor.check_once()
 
-    assert "💾 Parity Disk Problem" in _titles(sent)
+    assert "Parity disk invalid" in _titles(sent)
 
 
 @pytest.mark.asyncio
@@ -179,4 +179,4 @@ async def test_fault_appearing_after_the_sync_is_not_suppressed_by_stale_state()
     sent.clear()
     await monitor.check_once()
 
-    assert "💾 Parity Disk Problem" in _titles(sent)
+    assert "Parity disk disabled" in _titles(sent)

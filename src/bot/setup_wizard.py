@@ -796,6 +796,39 @@ def create_start_handler(
     return handler
 
 
+SETUP_HELP_NOT_STARTED = (
+    "👋 *Setup needed*\n\n"
+    "The bot isn't configured yet, so the monitoring commands are not available. "
+    "Send /start to scan your containers and choose what to watch. "
+    "It takes a minute.\n\n"
+    "The full command list appears in /help once setup is saved."
+)
+
+SETUP_HELP_IN_PROGRESS = (
+    "⚙️ *Setup in progress*\n\n"
+    "Answer the setup messages above: tap their buttons, or type your Unraid "
+    "host when asked. /cancel stops the wizard and /start begins again.\n\n"
+    "The full command list appears in /help once setup is saved."
+)
+
+
+def create_setup_help_handler(
+    wizard: SetupWizard,
+) -> Callable[[Message], Awaitable[None]]:
+    """Answer /help, and any other command, before the first setup is saved.
+
+    First run registers only the wizard's handlers, so /help (which the
+    wizard itself recommends) used to get no reply at all.
+    """
+
+    async def handler(message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        text = SETUP_HELP_IN_PROGRESS if wizard.is_active(user_id) else SETUP_HELP_NOT_STARTED
+        await safe_reply(message, text)
+
+    return handler
+
+
 def create_cancel_handler(
     wizard: SetupWizard,
 ) -> Callable[[Message], Awaitable[None]]:

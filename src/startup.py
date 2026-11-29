@@ -747,6 +747,10 @@ async def start_monitoring(
     async def _restart_to_apply() -> None:
         await restart_bot(bot, chat_id_store)
 
+    from src.bot.alert_actions import HealOffer
+    # One object answers both "does the unhealthy alert offer Auto-heal this"
+    # and "is its handler registered".
+    heal_offer = HealOffer(config.auto_heal, config.protected_containers)
     controller, diagnostic_service = register_commands(
         dp,
         state,
@@ -777,6 +781,7 @@ async def start_monitoring(
         restart_cb=_restart_to_apply,
         log_watch=log_watch,
         new_container_prompter=new_container_prompter,
+        heal_offer=heal_offer,
     )
 
     if nl_processor and controller:
@@ -786,6 +791,9 @@ async def start_monitoring(
         from src.services.auto_healer import AutoHealer
         auto_healer = AutoHealer(config=config.auto_heal, controller=controller, alert_manager=alert_manager)
         monitor.set_auto_healer(auto_healer)
+        # register_commands registered the heal_add: handlers in the same
+        # Docker branch that made this controller.
+        alert_manager.heal_offer = heal_offer.applies
         logger.info(
             f"Auto-heal {'enabled' if config.auto_heal.enabled else 'disabled'} "
             f"for {len(config.auto_heal.containers)} container(s)"

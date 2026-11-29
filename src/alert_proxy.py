@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from aiogram import Bot
 
@@ -47,6 +47,8 @@ class AlertManagerProxy:
         self._retry_alerts: list[tuple[str, dict[str, Any]]] = []
         self._managers: dict[int, AlertManager] = {}
         self._send_lock = asyncio.Lock()
+        # Set by startup where the heal_add: handler is registered.
+        self.heal_offer: Callable[[str], bool] | None = None
 
     @property
     def queued_count(self) -> int:
@@ -60,7 +62,10 @@ class AlertManagerProxy:
                 error_display_max_chars=self.error_display_max_chars,
                 cooldown_seconds=self.cooldown_seconds,
             )
-        return self._managers[chat_id]
+        manager = self._managers[chat_id]
+        # Read on every send: startup sets it after the first manager may exist.
+        manager.heal_offer = self.heal_offer
+        return manager
 
     async def _send_alert(self, method_name: str, **kwargs: Any) -> bool:
         """Generic alert sender that delegates to AlertManager.

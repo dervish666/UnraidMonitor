@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
 from src.alerts.episodes import EpisodeTracker, Notice
 from src.alerts.loudness import Loudness
+from src.alerts.severity import Severity
 from src.constants import (
     NUT_ALERT_FLAGS,
     NUT_UNAVAILABLE_AFTER_FAILURES,
@@ -265,10 +266,10 @@ class UpsMonitor:
             self.clear_alert_state()
 
         if self._outage_announced and await self._alert(
-            "UPS Monitoring Restored",
+            "UPS monitoring restored",
             f"Talking to {self._client.target} again.\n"
             f"{self._describe_now(variables)}",
-            loudness=Loudness.SILENT,
+            loudness=Loudness.SILENT, severity=Severity.GOOD,
         ):
             self._outage_announced = False
 
@@ -290,10 +291,10 @@ class UpsMonitor:
             self._available = False
             if not self._outage_announced and not self._mute_manager.is_ups_muted():
                 self._outage_announced = await self._alert(
-                    "UPS Monitoring Failed",
+                    "UPS monitoring stopped, login rejected",
                     f"{self._client.target} rejected the credentials.\n"
                     f"Check NUT_USERNAME and NUT_PASSWORD.",
-                    loudness=Loudness.NORMAL,
+                    loudness=Loudness.NORMAL, severity=Severity.WARNING,
                 )
             if self._outage_announced:
                 # Only stop once the user knows; stopping while muted or
@@ -336,12 +337,12 @@ class UpsMonitor:
             # starts under a mute is still announced once the mute ends.
             if not self._outage_announced and not self._mute_manager.is_ups_muted():
                 self._outage_announced = await self._alert(
-                    "UPS Monitoring Unavailable",
+                    "UPS monitoring unavailable",
                     f"Lost contact with {self._client.target} after "
                     f"{self._consecutive_failures} attempts.\n"
                     f"Last error: {error}\n\n"
                     f"UPS status is unknown, not healthy.",
-                    loudness=Loudness.NORMAL,
+                    loudness=Loudness.NORMAL, severity=Severity.WARNING,
                 )
         else:
             logger.debug(
@@ -367,9 +368,9 @@ class UpsMonitor:
             else:
                 body = "Mains is back."
             if await self._alert(
-                "UPS Back On Mains",
+                "UPS back on mains",
                 f"{body}\n{self._describe_now(variables)}",
-                loudness=Loudness.SILENT,
+                loudness=Loudness.SILENT, severity=Severity.GOOD,
             ):
                 self._on_battery_since = None
             else:
@@ -386,12 +387,14 @@ class UpsMonitor:
             cooldown = (
                 _REPLACE_BATTERY_COOLDOWN if flag == "RB" else _FLAG_COOLDOWN
             )
+            urgent = flag in _URGENT_FLAGS
             if await self._rate_limited(
                 f"flag:{flag}",
                 cooldown,
                 self._flag_title(flag),
                 f"{STATUS_MEANINGS.get(flag, flag)}.\n{self._describe_now(variables)}",
-                Loudness.URGENT if flag in _URGENT_FLAGS else Loudness.NORMAL,
+                Loudness.URGENT if urgent else Loudness.NORMAL,
+                Severity.URGENT if urgent else Severity.WARNING,
             ) is False:
                 undelivered.add(flag)
 
@@ -410,12 +413,13 @@ class UpsMonitor:
             async def battery_alert(notice: Notice) -> bool:
                 # Every repeat of this countdown rings: it is the runtime left
                 # before the server goes down, not a "still going" reminder.
+                left = f", {runtime} left" if runtime != "unknown" else ""
                 return await self._alert(
-                    "UPS Battery Low",
+                    f"UPS battery low ({charge:.0f}%{left})",
                     f"Battery at {charge:.0f}% "
                     f"(threshold: {battery_threshold}%) while on battery.\n"
                     f"Runtime left: {runtime}",
-                    loudness=Loudness.URGENT,
+                    loudness=Loudness.URGENT, severity=Severity.URGENT,
                 )
 
             await self._battery_episodes.observe(
@@ -440,19 +444,20 @@ class UpsMonitor:
             if notice.reminder:
                 still = f"\nStill high after {notice.open_seconds / 3600:.0f}h."
             return await self._alert(
-                "UPS Load High",
+                f"UPS load high ({load:.0f}%)",
                 f"Load at {load:.0f}%{watts} "
                 f"(threshold: {threshold}%).\n"
                 f"Runtime on battery would be shorter than usual.{still}",
-                loudness=notice.loudness(),
+                # A silent reminder is still the same problem.
+                loudness=notice.loudness(), severity=Severity.WARNING,
             )
 
         async def load_recovered() -> bool:
             return await self._alert(
-                "UPS Load Normal",
+                "UPS load back to normal",
                 f"Load at {load:.0f}% (threshold: {threshold}%).",
                 alert_type="recovery",
-                loudness=Loudness.SILENT,
+                loudness=Loudness.SILENT, severity=Severity.GOOD,
             )
 
         await self._episodes.observe(
@@ -520,16 +525,16 @@ class UpsMonitor:
     @staticmethod
     def _flag_title(flag: str) -> str:
         titles = {
-            "OB": "UPS On Battery",
-            "LB": "UPS Battery Critical",
-            "RB": "UPS Battery Needs Replacing",
-            "OVER": "UPS Overloaded",
-            "BYPASS": "UPS On Bypass",
-            "OFF": "UPS Output Off",
-            "FSD": "UPS Forced Shutdown",
-            "ALARM": "UPS Alarm",
+            "OB": "UPS on battery",
+            "LB": "UPS battery critical",
+            "RB": "UPS battery needs replacing",
+            "OVER": "UPS overloaded",
+            "BYPASS": "UPS on bypass",
+            "OFF": "UPS output off",
+            "FSD": "UPS forced shutdown",
+            "ALARM": "UPS alarm",
         }
-        return titles.get(flag, f"UPS Status {flag}")
+        return titles.get(flag, f"UPS status {flag}")
 
     # ------------------------------------------------------------------
     # Alert plumbing
@@ -537,11 +542,13 @@ class UpsMonitor:
 
     async def _alert(
         self, title: str, message: str, alert_type: str = "ups", *, loudness: Loudness,
+        severity: Severity,
     ) -> bool:
         """True when the alert reached at least one chat."""
         try:
             return bool(await self._on_alert(
                 title=title, message=message, alert_type=alert_type, loudness=loudness,
+                severity=severity,
             ))
         except Exception as e:
             logger.error(f"Failed to send UPS alert {title!r}: {e}")
@@ -549,6 +556,7 @@ class UpsMonitor:
 
     async def _rate_limited(
         self, key: str, cooldown: float, title: str, message: str, loudness: Loudness,
+        severity: Severity,
     ) -> bool | None:
         """True sent, False send failed, None suppressed by the cooldown."""
         now = time.monotonic()
@@ -558,7 +566,7 @@ class UpsMonitor:
         if now - last < cooldown:
             logger.debug(f"Suppressing duplicate UPS alert {key} (cooldown)")
             return None
-        if await self._alert(title, message, loudness=loudness):
+        if await self._alert(title, message, loudness=loudness, severity=severity):
             self._last_alert_times[key] = now
             return True
         return False

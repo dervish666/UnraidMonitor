@@ -22,7 +22,9 @@ from src.alerts.manager import AlertManager, ChatIdStore
 from src.alerts.mute_manager import MuteManager
 from src.alerts.recent_errors import RecentErrorsBuffer
 from src.alerts.server_mute_manager import ServerMuteManager
+from src.bot.alert_actions import HealOffer, disks_view_callback, heal_add_callback, heal_yes_callback
 from src.bot.alert_callbacks import (
+    array_mute_callback,
     array_threshold_callback,
     diagnose_callback,
     logs_callback,
@@ -34,10 +36,12 @@ from src.bot.alert_callbacks import (
     pull_callback,
     raise_limit_callback,
     restart_callback,
+    server_mute_callback,
     server_threshold_callback,
     set_limit_callback,
+    ups_threshold_callback,
 )
-from src.bot.commands import status_command
+from src.bot.commands import status_command, status_detail_callback
 from src.bot.control_commands import build_confirmation, create_ctrl_confirm_callback
 from src.bot.ignore_command import ignore_similar_callback
 from src.bot.offline_report import build_missing_report, start_ask_callback
@@ -63,8 +67,11 @@ from src.bot.manage_command import (
     manage_resources_callback,
     manage_server_callback,
     manage_status_callback,
+    manage_thresholds_callback,
+    build_thresholds_view,
 )
 from src.bot.telegram_bot import create_dispatcher, register_commands
+from src.bot.ups_command import ups_mute_callback
 from src.config import (
     AutoHealConfig,
     ImageUpdatesConfig,
@@ -118,6 +125,10 @@ class World:
             killable_containers=[name], restart_containers=[name],
         )
         self.auto_heal_config = AutoHealConfig(containers=[name])
+        # A separate list, so the unhealthy alert offers "Auto-heal this" for
+        # the container the picker above already holds. No config_path: the
+        # probe's confirm tap writes nothing.
+        self.heal_offer = HealOffer(AutoHealConfig(containers=[]))
         self.nut_config = NutConfig()
         self.image_updates_config = ImageUpdatesConfig()
         self.memory_monitor = MagicMock()
@@ -167,6 +178,7 @@ class World:
             ups_monitor=MagicMock(),
             log_watch=self.log_watch,
             new_container_prompter=self.prompter,
+            heal_offer=self.heal_offer,
         )
         return dp
 
@@ -204,7 +216,7 @@ def _markups(mock: Any) -> list[Keyboard]:
 async def _alert_manager_keyboards(world: World) -> list[tuple[str, Keyboard]]:
     bot = MagicMock()
     bot.send_message = AsyncMock()
-    am = AlertManager(bot, chat_id=1)
+    am = AlertManager(bot, chat_id=1, heal_offer=world.heal_offer.applies)
     n = world.name
     error = "2026-11-29T10:00:00Z ERROR: database connection refused at postgres:5432, retrying " * 2
     await am.send_crash_alert(n, 1, "img:latest", uptime_seconds=60)
@@ -247,18 +259,18 @@ async def _server_alert_keyboards(world: World) -> list[tuple[str, Keyboard]]:
     # The kind each monitor passes picks the threshold buttons; None is what
     # producers without a threshold send.
     cases: list[tuple[str, str, str | None]] = [
-        ("High CPU Temperature", "server", "cpu_temp"),
-        ("High CPU Usage", "server", "cpu_usage"),
-        ("Memory Critical", "server", "memory"),
-        ("Unraid API Unavailable", "server", None),
-        ("💾 Array Capacity Warning", "array", "capacity"),
-        ("💾 Cache Pool Capacity Warning", "array", "cache_usage"),
-        ("💾 Data Disk High Temperature", "array", "disk_temp"),
-        ("💾 Data Disk Problem", "array", None),
-        ("🔄 Parity Operation Running", "array", None),
-        ("UPS On Battery", "ups", None),
-        ("CPU Load Normal", "recovery", None),
-        ("⚠️ Disk High Temperature", NOTIFICATION_ALERT_TYPE, None),
+        ("High CPU temperature (90°C)", "server", "cpu_temp"),
+        ("High CPU usage (99%)", "server", "cpu_usage"),
+        ("Memory critical (97%)", "server", "memory"),
+        ("Unraid API unavailable", "server", None),
+        ("Array 91% full", "array", "capacity"),
+        ("Cache pool cache 92% full", "array", "cache_usage"),
+        ("Disk 1 hot (55°C)", "array", "disk_temp"),
+        ("Disk 1 disabled", "array", "disk_status"),
+        ("Parity operation running", "array", None),
+        ("UPS on battery", "ups", None),
+        ("CPU load back to normal", "recovery", None),
+        ("Disk High Temperature", NOTIFICATION_ALERT_TYPE, None),
     ]
     for title, alert_type, kind in cases:
         assert await handler(title, "body", alert_type, kind=kind)
@@ -288,10 +300,45 @@ def _expiry_keyboards(world: World) -> list[tuple[str, Keyboard]]:
     return out
 
 
+def _attention_state(world: World) -> ContainerStateManager:
+    """The same names as world.state, with the container stopped and plex
+    unhealthy, so the /status summary offers a button for each."""
+    state = ContainerStateManager()
+    state.update(ContainerInfo(world.name, "exited", None, "img:latest", None))
+    state.update(ContainerInfo(NEIGHBOUR, "running", None, "img:latest", None))
+    state.update(ContainerInfo("plex", "running", "unhealthy", "img:latest", None))
+    return state
+
+
 async def _status_keyboard(world: World) -> list[tuple[str, Keyboard]]:
     msg = _message(f"/status {world.name}")
     await status_command(world.state)(msg)
-    return [("/status", kb) for kb in _markups(msg.answer)]
+    out = [("/status", kb) for kb in _markups(msg.answer)]
+    summary = _message("/status")
+    await status_command(_attention_state(world), drill_down=True)(summary)
+    out += [("/status summary", kb) for kb in _markups(summary.answer)]
+    details = _message()
+    await status_detail_callback(world.state)(_callback(f"status:{world.name}", details))
+    out += [("/status summary details", kb) for kb in _markups(details.answer)]
+    return out
+
+
+async def _mute_confirmation_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    """Mute confirmations carry an Unmute button (an mdm: button)."""
+    out: list[tuple[str, Keyboard]] = []
+    cases: list[tuple[str, Callable[[Any], Awaitable[None]], str]] = [
+        ("container mute", mute_callback(world.state, world.mute_manager, offer_unmute=True), f"mute:{world.name}:60"),
+        ("system mute", server_mute_callback(world.server_mutes, offer_unmute=True), "srv_mute:60"),
+        ("array mute", array_mute_callback(world.server_mutes, offer_unmute=True), "arr_mute:60"),
+        ("ups mute", ups_mute_callback(world.server_mutes, offer_unmute=True), "ups_mute:60"),
+    ]
+    for label, handler, data in cases:
+        msg = _message()
+        await handler(_callback(data, msg))
+        markups = _markups(msg.answer)
+        assert markups and markups[0] is not None, f"{label} confirmation has no Unmute button"
+        out += [(f"{label} confirmation", kb) for kb in markups]
+    return out
 
 
 async def _new_container_keyboards(world: World) -> list[tuple[str, Keyboard]]:
@@ -335,13 +382,18 @@ async def _manage_keyboards(world: World, tmp_path: Any) -> list[tuple[str, Keyb
     out: list[tuple[str, Keyboard]] = []
 
     msg = _message("/manage")
-    await manage_command()(msg)
+    await manage_command(None, show_thresholds=True)(msg)
     out += [("/manage", kb) for kb in _markups(msg.answer)]
+
+    def thresholds() -> Any:
+        return build_thresholds_view(world.unraid_config, world.nut_config, server=True, array=True, ups=True)
 
     selection = ContainerSelectionState()
     panels: list[tuple[str, Callable[[Any], Awaitable[None]], str]] = [
         ("manage back", manage_back_callback(), "manage:back"),
         ("manage status", manage_status_callback(world.state), "manage:status"),
+        ("manage status drill-down", manage_status_callback(_attention_state(world), drill_down=True), "manage:status"),
+        ("manage thresholds", manage_thresholds_callback(thresholds), "manage:thresholds"),
         ("manage resources", manage_resources_callback(None), "manage:resources"),
         ("manage server", manage_server_callback(None), "manage:server"),
         ("manage disks", manage_disks_callback(None), "manage:disks"),
@@ -376,7 +428,8 @@ async def _manage_keyboards(world: World, tmp_path: Any) -> list[tuple[str, Keyb
 
 async def _second_level_keyboards(world: World, buttons: list[str]) -> list[tuple[str, Keyboard]]:
     """Keyboards a button's handler renders: the threshold pickers behind
-    res_limit:, arr_thresh: and srv_thresh:."""
+    res_limit:, arr_thresh:, srv_thresh: and ups_thresh:. A picker opened
+    from the Thresholds panel edits the panel; one from an alert answers."""
     out: list[tuple[str, Keyboard]] = []
     for data in buttons:
         msg = _message()
@@ -386,9 +439,31 @@ async def _second_level_keyboards(world: World, buttons: list[str]) -> list[tupl
             await array_threshold_callback(world.unraid_config)(_callback(data, msg))
         elif data.startswith("srv_thresh:"):
             await server_threshold_callback(world.unraid_config)(_callback(data, msg))
+        elif data.startswith("ups_thresh:"):
+            await ups_threshold_callback(world.nut_config)(_callback(data, msg))
+        elif data.startswith("heal_add:"):
+            # The confirmation, then what its Confirm tap renders for a
+            # container that is unhealthy now (a Restart button).
+            await heal_add_callback(world.state, world.heal_offer)(_callback(data, msg))
+            confirm = [b.callback_data for kb in _markups(msg.answer) if kb
+                       for row in kb.inline_keyboard for b in row
+                       if b.callback_data and b.callback_data.startswith("heal_yes:")]
+            assert confirm, f"{data!r} rendered no Confirm button"
+            sick = ContainerStateManager()
+            for n in world.state.get_all_names():
+                sick.update(ContainerInfo(n, "running", "unhealthy", "img:latest", None))
+            done = _message()
+            offer = HealOffer(AutoHealConfig(containers=[]))
+            await heal_yes_callback(sick, offer)(_callback(confirm[0], done))
+            out += [(f"auto-heal added from {confirm[0]}", kb) for kb in _markups(done.edit_text)]
+        elif data == "arr_disks":
+            # Answers with a new message and leaves the alert alone.
+            await disks_view_callback(None)(_callback(data, msg))
+            assert msg.answer.called and not msg.edit_text.called
+            continue
         else:
             continue
-        markups = _markups(msg.answer)
+        markups = _markups(msg.answer) + _markups(msg.edit_text)
         assert markups, f"{data!r} rendered no picker"
         out += [(f"threshold picker from {data}", kb) for kb in markups]
     return out
@@ -404,6 +479,12 @@ async def _probe(world: World, data: str) -> str | None:
     prefix = data.split(":", 1)[0] + ":"
     cb = _callback(data)
     state = world.state
+
+    if prefix == "status:":
+        msg = _message()
+        await status_detail_callback(state)(_callback(data, msg))
+        texts = [c.args[0] for c in msg.answer.call_args_list]
+        return world.name if any(escape_markdown(world.name) in t for t in texts) else None
 
     if prefix in ("restart:", "pull:"):
         controller = MagicMock()
@@ -548,6 +629,25 @@ async def _probe(world: World, data: str) -> str | None:
         dismissed = list(prompter._dismissed)
         return dismissed[0] if len(dismissed) == 1 else None
 
+    if prefix == "heal_add:":
+        offer = HealOffer(AutoHealConfig(containers=[]))
+        asked: list[str] = []
+        real_refusal = offer.refusal
+
+        def spy_refusal(container: str) -> str | None:
+            asked.append(container)
+            return real_refusal(container)
+
+        offer.refusal = spy_refusal  # type: ignore[method-assign]
+        await heal_add_callback(state, offer)(_callback(data, _message()))
+        return asked[0] if asked else None
+
+    if prefix == "heal_yes:":
+        offer = HealOffer(AutoHealConfig(containers=[]))
+        await heal_yes_callback(state, offer)(_callback(data, _message()))
+        added = offer.config.containers
+        return added[0] if len(added) == 1 else None
+
     raise AssertionError(f"button {data!r} carries a container name but the census has no probe for it")
 
 
@@ -580,6 +680,7 @@ async def _census(world: World, tmp_path: Any) -> list[tuple[str, Keyboard]]:
     keyboards += await _memory_keyboards(world)
     keyboards += _expiry_keyboards(world)
     keyboards += await _status_keyboard(world)
+    keyboards += await _mute_confirmation_keyboards(world)
     keyboards += _confirmation_keyboards(world)
     keyboards += _offline_keyboards(world)
     keyboards += await _new_container_keyboards(world)
@@ -632,7 +733,7 @@ async def test_relayed_notification_gets_no_system_mute_buttons(tmp_path):
     CPU alerts and left the relay talking."""
     world = World(tmp_path, SHORT)
     labelled = dict(await _server_alert_keyboards(world))
-    relayed = labelled[f"server alert {'⚠️ Disk High Temperature'!r} ({NOTIFICATION_ALERT_TYPE})"]
+    relayed = labelled[f"server alert {'Disk High Temperature'!r} ({NOTIFICATION_ALERT_TYPE})"]
     assert relayed is None
 
 
@@ -651,11 +752,12 @@ async def test_every_threshold_alert_kind_gets_its_adjust_button(tmp_path):
     world = World(tmp_path, SHORT)
     labelled = dict(await _server_alert_keyboards(world))
     expected = {
-        "High CPU Temperature": "srv_thresh:cpu_temp:",
-        "High CPU Usage": "srv_thresh:cpu_usage:",
-        "💾 Array Capacity Warning": "arr_thresh:capacity:",
-        "💾 Cache Pool Capacity Warning": "arr_thresh:cache_usage:",
-        "💾 Data Disk High Temperature": "arr_thresh:disk_temp:",
+        "High CPU temperature (90°C)": "srv_thresh:cpu_temp:",
+        "High CPU usage (99%)": "srv_thresh:cpu_usage:",
+        "Memory critical (97%)": "srv_thresh:memory_usage:",
+        "Array 91% full": "arr_thresh:capacity:",
+        "Cache pool cache 92% full": "arr_thresh:cache_usage:",
+        "Disk 1 hot (55°C)": "arr_thresh:disk_temp:",
     }
     for title, prefix in expected.items():
         kb = next(v for k, v in labelled.items() if k.startswith(f"server alert {title!r}"))
@@ -664,3 +766,21 @@ async def test_every_threshold_alert_kind_gets_its_adjust_button(tmp_path):
         assert any(d.startswith(prefix) for d in data), (title, data)
         pickers = await _second_level_keyboards(world, [d for d in data if d.startswith(prefix)])
         assert pickers and pickers[0][1] is not None
+
+
+@pytest.mark.parametrize("name", [SHORT, LONG], ids=["short-name", "60-char-name"])
+async def test_census_reaches_the_alert_action_buttons(tmp_path, name):
+    """The census above only proves what it renders; this proves it renders
+    the Disks, Auto-heal and unhealthy Mute buttons and the keyboards behind them."""
+    world = World(tmp_path, name)
+    keyboards = await _census(world, tmp_path)
+    data = [b.callback_data or "" for _, kb in keyboards if kb for row in kb.inline_keyboard for b in row]
+    for prefix in ("arr_disks", "heal_add:", "heal_yes:", "heal_no"):
+        assert any(d.startswith(prefix) for d in data), prefix
+    health = dict(keyboards)["health"]
+    assert health is not None
+    health_data = [b.callback_data or "" for row in health.inline_keyboard for b in row]
+    assert any(d.startswith("mute:") and d.endswith(":60") for d in health_data)
+    added = [kb for label, kb in keyboards if label.startswith("auto-heal added from")]
+    assert added and added[0] is not None
+    assert [b.callback_data for row in added[0].inline_keyboard for b in row][0].startswith("restart:")

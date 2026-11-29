@@ -33,7 +33,7 @@ def _monitor(notifications, state_path=None, importance="WARNING", muted=False, 
     mute.is_server_muted.return_value = muted
     sent: list[tuple[str, str]] = []
 
-    async def on_alert(title, message, alert_type, loudness=None):
+    async def on_alert(title, message, alert_type, loudness=None, severity=None):
         sent.append((title, message))
         return True
 
@@ -60,7 +60,8 @@ async def test_new_notification_is_relayed():
     relayed = await monitor.check_once()
 
     assert relayed == 1
-    assert sent[0][0] == "🔴 Disk Error"
+    # The severity mark is the handler's; the title is Unraid's own.
+    assert sent[0][0] == "Disk Error"
 
 
 @pytest.mark.asyncio
@@ -120,7 +121,7 @@ async def test_a_failed_send_is_retried_next_poll(tmp_path):
     config = UnraidConfig(notifications_enabled=True)
     attempts = []
 
-    async def flaky(title, message, alert_type, loudness=None):
+    async def flaky(title, message, alert_type, loudness=None, severity=None):
         attempts.append(title)
         if len(attempts) == 1:
             raise RuntimeError("telegram down")
@@ -158,7 +159,7 @@ async def test_a_send_reporting_false_is_retried_next_poll(tmp_path):
     results = [False, True]
     attempts = []
 
-    async def flaky(title, message, alert_type, loudness=None):
+    async def flaky(title, message, alert_type, loudness=None, severity=None):
         attempts.append(title)
         return results[len(attempts) - 1]
 
@@ -181,7 +182,7 @@ async def test_burst_is_capped_and_the_overflow_is_announced():
     await monitor.check_once()
 
     assert len(sent) == 11  # 10 relayed + 1 overflow notice
-    assert "More Unraid Notifications" in sent[-1][0]
+    assert "More Unraid notifications" in sent[-1][0]
     assert "5 further" in sent[-1][1]
 
 
@@ -196,7 +197,7 @@ async def test_oldest_is_sent_first():
 
     await monitor.check_once()
 
-    assert [t for t, _ in sent] == ["⚠️ First", "⚠️ Second", "⚠️ Third"]
+    assert [t for t, _ in sent] == ["First", "Second", "Third"]
 
 
 @pytest.mark.asyncio

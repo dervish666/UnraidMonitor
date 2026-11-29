@@ -38,8 +38,13 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "array": "Array status and disk health",
     "disks": "Individual disk usage details",
     "ups": "UPS status, battery and runtime",
+    "cancel_kill": "Cancel a pending memory kill",
     "mute": "Mute alerts for a container",
     "unmute": "Unmute a container",
+    "mute_server": "Mute system, array & UPS alerts",
+    "unmute_server": "Unmute system, array & UPS alerts",
+    "mute_array": "Mute array alerts",
+    "unmute_array": "Unmute array alerts",
     "mutes": "List active mutes",
     "ignore": "Ignore recent error patterns",
     "ignores": "List active ignore patterns",
@@ -56,6 +61,22 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
 _INTENTIONALLY_HIDDEN = {"cancel"}
 
 
+def registered_command_names(dp: "Dispatcher") -> set[str]:
+    """Every name a Command filter on *dp* answers, hyphenated spellings included.
+
+    /help and the "/" menu both read this, so neither offers a command the
+    bot cannot run (no Docker, no Unraid key, no UPS, no LLM provider).
+    """
+    names: set[str] = set()
+    for handler in dp.message.handlers:
+        for flt in handler.filters or []:
+            callback = flt.callback
+            if not isinstance(callback, Command):
+                continue
+            names.update(c for c in callback.commands if isinstance(c, str))
+    return names
+
+
 def collect_registered_commands(dp: "Dispatcher") -> list[BotCommand]:
     """Build the menu from the Command filters registered on the dispatcher.
 
@@ -66,23 +87,13 @@ def collect_registered_commands(dp: "Dispatcher") -> list[BotCommand]:
         BotCommand entries in COMMAND_DESCRIPTIONS order, limited to commands
         that are both registered and valid as a Telegram menu entry.
     """
-    registered: set[str] = set()
-    skipped: set[str] = set()
-
-    for handler in dp.message.handlers:
-        for flt in handler.filters or []:
-            callback = flt.callback
-            if not isinstance(callback, Command):
-                continue
-            for command in callback.commands:
-                if not isinstance(command, str):
-                    continue
-                if _VALID_COMMAND.match(command):
-                    registered.add(command)
-                else:
-                    # e.g. /mute-server -- works when typed, but Telegram will
-                    # not accept a hyphen in the menu.
-                    skipped.add(command)
+    names = registered_command_names(dp)
+    registered = {n for n in names if _VALID_COMMAND.match(n)}
+    # A hyphenated name with an underscore alias (/mute-server, /mute_server)
+    # reaches the menu through the alias; only one without is worth a log line.
+    skipped = {
+        n for n in names - registered if n.replace("-", "_") not in registered
+    }
 
     if skipped:
         logger.info(
@@ -95,7 +106,7 @@ def collect_registered_commands(dp: "Dispatcher") -> list[BotCommand]:
             f"Registered commands missing a menu description: {sorted(undescribed)}"
         )
 
-    described_but_unregistered = COMMAND_DESCRIPTIONS.keys() - registered - skipped
+    described_but_unregistered = COMMAND_DESCRIPTIONS.keys() - registered
     if described_but_unregistered:
         # Usually a feature that is simply off; but it also catches publishing
         # before a command is registered, which is otherwise invisible.

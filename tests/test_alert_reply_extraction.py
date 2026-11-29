@@ -153,3 +153,44 @@ async def test_alerts_carry_no_literal_markdown_asterisks_after_render(sent):
 def test_server_level_alerts_yield_no_container(text):
     """Replying /mute to a server alert must fail honestly, not invent a name."""
     assert extract_alert_container(text) == (None, "")
+
+
+# Real headlines the server, array, UPS, availability and relay producers send
+# since alerts lead with a severity mark. Replying /mute to one must not find a
+# container, so none may look like a container headline once rendered.
+_SERVER_HEADLINES = [
+    ("Memory critical (97%)", "server", "URGENT"),
+    ("High CPU usage (99%)", "server", "WARNING"),
+    ("CPU load back to normal", "recovery", "GOOD"),
+    ("Unraid API unavailable", "server", "URGENT"),
+    ("Disk 3 disabled", "array", "URGENT"),
+    ("Cache pool cache_nvme 92% full", "array", "WARNING"),
+    ("Parity check running", "array", "INFO"),
+    ("UPS on battery", "ups", "URGENT"),
+    ("UPS back on mains", "recovery", "GOOD"),
+    ("Docker container: update available", "unraid_notification", "INFO"),
+]
+
+
+@pytest.mark.parametrize("title,alert_type,severity", _SERVER_HEADLINES)
+async def test_real_server_alerts_render_severity_first_and_yield_no_container(title, alert_type, severity):
+    from types import SimpleNamespace
+
+    from src.alerts.manager import ChatIdStore
+    from src.alerts.severity import Severity
+    from src.monitor_callbacks import make_server_alert_handler
+    from src.utils.formatting import escape_markdown
+
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    store = ChatIdStore()
+    store.set_chat_id(1)
+    handler = make_server_alert_handler(
+        store, bot, SimpleNamespace(protected_containers=[]), escape_markdown, [None],
+    )
+    mark = Severity[severity]
+    assert await handler(title, "Usage: 91% (threshold: 90%)", alert_type, severity=mark)
+
+    text = render_like_telegram(bot.send_message.call_args.kwargs["text"])
+    assert text.split("\n")[0] == f"{mark.value} {title}"
+    assert extract_alert_container(text) == (None, "")

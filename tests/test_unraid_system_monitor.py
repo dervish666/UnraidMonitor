@@ -40,7 +40,7 @@ async def test_system_monitor_triggers_temp_alert():
 
     alert_callback.assert_called_once()
     call_args = alert_callback.call_args
-    assert "CPU Temperature" in call_args[1]["title"]
+    assert "CPU temperature" in call_args[1]["title"]
     assert "85" in call_args[1]["message"]
 
 
@@ -344,4 +344,4 @@ async def test_cpu_usage_alert_needs_a_sustained_spike():
 
     await monitor.check_once()
     alert_callback.assert_called_once()
-    assert "CPU Usage" in alert_callback.call_args[1]["title"]
+    assert "CPU usage" in alert_callback.call_args[1]["title"]

@@ -39,7 +39,7 @@ class Recorder:
     def __init__(self):
         self.alerts = []
 
-    async def __call__(self, title, message, alert_type, loudness=None):
+    async def __call__(self, title, message, alert_type, loudness=None, severity=None):
         self.alerts.append((title, message, alert_type))
         return True
 
@@ -110,7 +110,7 @@ async def test_going_on_battery_alerts_once():
     monitor, rec = build([ONLINE, ON_BATTERY, ON_BATTERY])
     for _ in range(3):
         await monitor.check_once()
-    assert rec.titles.count("UPS On Battery") == 1
+    assert rec.titles.count("UPS on battery") == 1
 
 
 async def test_the_alert_carries_the_battery_and_runtime():
@@ -126,15 +126,15 @@ async def test_returning_to_mains_sends_a_recovery():
     monitor, rec = build([ONLINE, ON_BATTERY, ONLINE])
     for _ in range(3):
         await monitor.check_once()
-    assert "UPS Back On Mains" in rec.titles
+    assert "UPS back on mains" in rec.titles
 
 
 async def test_low_battery_alerts_separately_from_on_battery():
     monitor, rec = build([ONLINE, ON_BATTERY, LOW_BATTERY])
     for _ in range(3):
         await monitor.check_once()
-    assert "UPS On Battery" in rec.titles
-    assert "UPS Battery Critical" in rec.titles
+    assert "UPS on battery" in rec.titles
+    assert "UPS battery critical" in rec.titles
 
 
 async def test_replace_battery_does_not_repeat_every_poll():
@@ -142,7 +142,7 @@ async def test_replace_battery_does_not_repeat_every_poll():
     monitor, rec = build([ONLINE, reading, reading, reading])
     for _ in range(4):
         await monitor.check_once()
-    assert rec.titles.count("UPS Battery Needs Replacing") == 1
+    assert rec.titles.count("UPS battery needs replacing") == 1
 
 
 async def test_calibration_does_not_alert():
@@ -160,7 +160,7 @@ async def test_overload_alerts():
     monitor, rec = build([ONLINE, over])
     await monitor.check_once()
     await monitor.check_once()
-    assert "UPS Overloaded" in rec.titles
+    assert "UPS overloaded" in rec.titles
 
 
 async def test_bypass_alerts():
@@ -168,7 +168,7 @@ async def test_bypass_alerts():
     monitor, rec = build([ONLINE, bypass])
     await monitor.check_once()
     await monitor.check_once()
-    assert "UPS On Bypass" in rec.titles
+    assert "UPS on bypass" in rec.titles
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +189,7 @@ async def test_low_charge_on_battery_alerts():
     monitor, rec = build([ONLINE, draining])
     await monitor.check_once()
     await monitor.check_once()
-    assert "UPS Battery Low" in rec.titles
+    assert "UPS battery low (20%, 5m left)" in rec.titles
 
 
 async def test_high_load_alerts_with_watts_when_nominal_is_known():
@@ -197,8 +197,8 @@ async def test_high_load_alerts_with_watts_when_nominal_is_known():
               "ups.realpower.nominal": "900"}
     monitor, rec = build([loaded])
     await monitor.check_once()
-    assert "UPS Load High" in rec.titles
-    body = next(a[1] for a in rec.alerts if a[0] == "UPS Load High")
+    assert "UPS load high (95%)" in rec.titles
+    body = next(a[1] for a in rec.alerts if a[0] == "UPS load high (95%)")
     assert "855W of 900W" in body
 
 
@@ -237,14 +237,14 @@ async def test_losing_a_working_server_alerts_after_the_grace_period():
     assert rec.alerts == [], "one dropped poll should not alert"
     await monitor.check_once()
     await monitor.check_once()
-    assert "UPS Monitoring Unavailable" in rec.titles
+    assert "UPS monitoring unavailable" in rec.titles
 
 
 async def test_the_unavailable_alert_says_unknown_not_healthy():
     monitor, rec = build([ONLINE] + [NutUnavailable("gone")] * 3)
     for _ in range(4):
         await monitor.check_once()
-    body = next(a[1] for a in rec.alerts if a[0] == "UPS Monitoring Unavailable")
+    body = next(a[1] for a in rec.alerts if a[0] == "UPS monitoring unavailable")
     assert "unknown, not healthy" in body
 
 
@@ -252,14 +252,14 @@ async def test_recovery_after_an_outage_is_announced():
     monitor, rec = build([ONLINE] + [NutUnavailable("gone")] * 3 + [ONLINE])
     for _ in range(5):
         await monitor.check_once()
-    assert "UPS Monitoring Restored" in rec.titles
+    assert "UPS monitoring restored" in rec.titles
 
 
 async def test_bad_credentials_stop_the_loop_instead_of_retrying_forever():
     monitor, rec = build([NutAuthError("denied")])
     monitor._running = True
     await monitor.check_once()
-    assert "UPS Monitoring Failed" in rec.titles
+    assert "UPS monitoring stopped, login rejected" in rec.titles
     assert not monitor.is_running
 
 
@@ -309,7 +309,7 @@ async def test_unmuting_reports_a_battery_run_still_in_progress():
     await monitor.check_once()
     monitor._mute_manager.muted = False
     await monitor.check_once()
-    assert rec.titles == ["UPS On Battery"]
+    assert rec.titles == ["UPS on battery"]
 
 
 async def test_clear_alert_state_lets_the_condition_be_reported_again():
@@ -318,7 +318,7 @@ async def test_clear_alert_state_lets_the_condition_be_reported_again():
     await monitor.check_once()
     monitor.clear_alert_state()
     await monitor.check_once()
-    assert rec.titles.count("UPS On Battery") == 2
+    assert rec.titles.count("UPS on battery") == 2
 
 
 async def test_ups_command_failure_does_not_hide_the_outage_alert():
@@ -332,7 +332,7 @@ async def test_ups_command_failure_does_not_hide_the_outage_alert():
 
     for _ in range(3):
         await monitor.check_once()
-    assert "UPS Monitoring Unavailable" in rec.titles
+    assert "UPS monitoring unavailable" in rec.titles
 
 
 async def test_ups_command_blip_does_not_announce_a_phantom_recovery():
@@ -340,7 +340,7 @@ async def test_ups_command_blip_does_not_announce_a_phantom_recovery():
     await monitor.check_once()
     await monitor.get_snapshot(force=True)
     await monitor.check_once()
-    assert "UPS Monitoring Restored" not in rec.titles
+    assert "UPS monitoring restored" not in rec.titles
 
 
 async def test_ups_mute_button_mutes_ups_and_clamps_duration(tmp_path):
@@ -361,4 +361,6 @@ async def test_ups_mute_button_mutes_ups_and_clamps_duration(tmp_path):
     assert not manager.is_server_muted()
     expiry = dict(manager.get_active_mutes())["ups"]
     assert expiry <= datetime.now() + timedelta(days=30, minutes=1)
-    assert "/unmute-server" in callback.message.answer.call_args[0][0]
+    # /unmute_server would also lift a system or array mute; this names the UPS-only undo.
+    reply = callback.message.answer.call_args[0][0]
+    assert "/manage → Mutes" in reply and "unmute_server" not in reply and "unmute-server" not in reply

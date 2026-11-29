@@ -244,7 +244,7 @@ def mute_server_command(
 
         if len(parts) < 2:
             await message.answer(
-                "Usage: `/mute-server <duration>`\n\n"
+                "Usage: `/mute_server <duration>`\n\n"
                 "Examples: `2h`, `30m`, `24h`\n\n"
                 "This mutes ALL server alerts (system, array, UPS).",
                 parse_mode="Markdown",
@@ -268,7 +268,7 @@ def mute_server_command(
             message,
             f"🔇 *Muted all server alerts* {format_mute_expiry(expiry)}\n\n"
             f"System, array, and UPS alerts suppressed.\n"
-            f"Use `/unmute-server` to unmute early.{save_note_of(mute_manager)}",
+            f"Use `/unmute_server` to unmute early.{save_note_of(mute_manager)}",
         )
 
     return handler
@@ -307,7 +307,7 @@ def mute_array_command(
 
         if len(parts) < 2:
             await message.answer(
-                "Usage: `/mute-array <duration>`\n\n"
+                "Usage: `/mute_array <duration>`\n\n"
                 "Examples: `2h`, `30m`, `24h`\n\n"
                 "This mutes array alerts (disk/parity warnings).",
                 parse_mode="Markdown",
@@ -331,7 +331,7 @@ def mute_array_command(
             message,
             f"🔇 *Muted array alerts* {format_mute_expiry(expiry)}\n\n"
             f"Disk and parity alerts suppressed.\n"
-            f"Use `/unmute-array` to unmute early.{save_note_of(mute_manager)}",
+            f"Use `/unmute_array` to unmute early.{save_note_of(mute_manager)}",
         )
 
     return handler

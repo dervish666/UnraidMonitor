@@ -410,7 +410,7 @@ class GatedAlert:
         self.gate = asyncio.Event()
         self.results = list(results or [])
 
-    async def __call__(self, title, message, alert_type, loudness=None):
+    async def __call__(self, title, message, alert_type, loudness=None, severity=None):
         self.calls.append(title)
         await self.gate.wait()
         return self.results.pop(0) if self.results else True
@@ -442,7 +442,7 @@ async def test_both_pollers_crossing_during_one_send_alert_once(tmp_path):
     await _fail(ladder, "array", 2)
     await _fail(ladder, "system", 2)
 
-    assert alert.calls == ["Unraid API Unavailable"]
+    assert alert.calls == ["Unraid API unavailable"]
 
 
 async def test_second_success_during_the_restored_send_sends_one(tmp_path):
@@ -451,7 +451,7 @@ async def test_second_success_during_the_restored_send_sends_one(tmp_path):
     alert.gate.set()
     await _fail(ladder, "system", 3)
     await _fail(ladder, "array", 3)
-    assert alert.calls == ["Unraid API Unavailable"]
+    assert alert.calls == ["Unraid API unavailable"]
     alert.gate.clear()
 
     await ladder.record_success("system")  # array still failing: nothing yet
@@ -463,7 +463,7 @@ async def test_second_success_during_the_restored_send_sends_one(tmp_path):
     await restored
     await ladder.record_success("array")
 
-    assert alert.calls == ["Unraid API Unavailable", "Unraid API Restored"]
+    assert alert.calls == ["Unraid API unavailable", "Unraid API restored"]
 
 
 async def test_an_outage_skipped_during_a_recovery_send_is_announced_next_poll(tmp_path):
@@ -478,11 +478,11 @@ async def test_an_outage_skipped_during_a_recovery_send_is_announced_next_poll(t
     await _fail(ladder, "system", 3)  # crosses while "Restored" is going out
     alert.gate.set()
     await restored
-    assert alert.calls == ["Unraid API Unavailable", "Unraid API Restored"]
+    assert alert.calls == ["Unraid API unavailable", "Unraid API restored"]
 
     await ladder.record_failure("system", "refused")
     assert alert.calls == [
-        "Unraid API Unavailable", "Unraid API Restored", "Unraid API Unavailable",
+        "Unraid API unavailable", "Unraid API restored", "Unraid API unavailable",
     ]
     assert ladder.available is False
 
@@ -496,7 +496,7 @@ async def test_an_outage_send_that_failed_is_retried_by_either_poller(tmp_path):
     await _fail(ladder, "array", 3)
     await _fail(ladder, "array", 2)
 
-    assert alert.calls == ["Unraid API Unavailable", "Unraid API Unavailable"]
+    assert alert.calls == ["Unraid API unavailable", "Unraid API unavailable"]
 
 
 async def test_no_recovery_before_the_outage_is_delivered(tmp_path):
@@ -511,8 +511,8 @@ async def test_no_recovery_before_the_outage_is_delivered(tmp_path):
     alert.gate.set()
     await outage
     await ladder.record_success("system")
-    assert alert.calls == ["Unraid API Unavailable", "Unraid API Restored"]
+    assert alert.calls == ["Unraid API unavailable", "Unraid API restored"]
 
     mute.mute_server(timedelta(hours=1))
     await _fail(ladder, "array", 5)
-    assert alert.calls == ["Unraid API Unavailable", "Unraid API Restored"]
+    assert alert.calls == ["Unraid API unavailable", "Unraid API restored"]
