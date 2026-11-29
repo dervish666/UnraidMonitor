@@ -7,7 +7,7 @@ import docker
 
 from src.models import ContainerInfo
 from src.state import ContainerStateManager
-from src.utils.formatting import format_bytes, format_uptime, escape_markdown, safe_reply, safe_edit, truncate_callback_data
+from src.utils.formatting import fit_callback, format_bytes, format_uptime, escape_markdown, safe_reply, safe_edit
 from src.utils.sanitize import sanitize_logs_for_display
 from src.bot.control_commands import resolve_container
 from src.bot.resources_command import format_progress_bar
@@ -246,9 +246,9 @@ def status_command(
                 keyboard = InlineKeyboardMarkup(
                     inline_keyboard=[
                         [
-                            InlineKeyboardButton(text="📋 Logs", callback_data=truncate_callback_data("logs:", f"{name}:50")),
-                            InlineKeyboardButton(text="🔍 Diagnose", callback_data=truncate_callback_data("diagnose:", name)),
-                            InlineKeyboardButton(text="🔄 Restart", callback_data=truncate_callback_data("restart:", name)),
+                            InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", name, ":50")),
+                            InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", name)),
+                            InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", name)),
                         ],
                     ]
                 )

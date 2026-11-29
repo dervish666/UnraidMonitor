@@ -121,12 +121,42 @@ def stop_command(
     return _control_command("stop", state, controller)
 
 
+WELCOME_TEXT = (
+    "👋 *Unraid Monitor is running.*\n\n"
+    "Alerts will arrive in this chat.\n"
+    "/help lists the commands. /manage opens the dashboard.\n\n"
+    "_To start a stopped container: /start <name>_"
+)
+
+WELCOME_GROUP_TEXT = (
+    "👋 *Unraid Monitor is running.*\n\n"
+    "Alerts go to private chats only. Message me directly to receive them.\n"
+    "/help lists the commands."
+)
+
+
 def start_command(
     state: ContainerStateManager,
     controller: ContainerController,
 ) -> Callable[[Message], Awaitable[None]]:
-    """Factory for /start command handler."""
-    return _control_command("start", state, controller)
+    """Factory for /start: a welcome when bare, a container start with a name.
+
+    Bare /start is the first thing a new user sends (Telegram's Start button
+    sends it), and it is what registers their chat for alerts. It used to
+    answer with the container usage error.
+    """
+    container_start = _control_command("start", state, controller)
+
+    async def handler(message: Message) -> None:
+        if len((message.text or "").split()) >= 2:
+            await container_start(message)
+            return
+        # AuthMiddleware stores private chats only, so only there is the
+        # "alerts will arrive here" promise true.
+        private = message.chat.type == "private"
+        await safe_reply(message, WELCOME_TEXT if private else WELCOME_GROUP_TEXT)
+
+    return handler
 
 
 def pull_command(
@@ -179,10 +209,16 @@ def create_ctrl_confirm_callback(
         # Update the message to show we're executing
         emoji = ACTION_EMOJI.get(action, "⚠️")
         if isinstance(callback.message, Message):
-            await safe_edit(
-                callback.message,
-                f"{emoji} Executing {action} on *{escape_markdown(container_name)}*...",
-            )
+            if action == "pull":
+                # A pull now waits for the new container to prove it stays up,
+                # so say what the wait is for.
+                progress = (
+                    f"{emoji} Updating *{escape_markdown(container_name)}*: pulling the image, "
+                    f"then checking the new container stays up. This can take a few minutes."
+                )
+            else:
+                progress = f"{emoji} Executing {action} on *{escape_markdown(container_name)}*..."
+            await safe_edit(callback.message, progress)
             if callback.message.bot:
                 await callback.message.bot.send_chat_action(chat_id=callback.message.chat.id, action=ChatAction.TYPING)
 

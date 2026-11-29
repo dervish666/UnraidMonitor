@@ -128,7 +128,7 @@ async def test_real_unhealthy_event_reaches_auto_heal(tmp_path):
 
     await _pump(monitor)
 
-    healer.heal.assert_awaited_once_with("sonarr")
+    healer.heal.assert_awaited_once_with("sonarr", notify=True)
 
 
 async def test_unhealthy_during_mute_alerts_after_mute_if_still_unhealthy(tmp_path):

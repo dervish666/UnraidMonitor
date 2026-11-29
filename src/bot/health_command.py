@@ -8,7 +8,8 @@ from typing import Any, Callable, Awaitable, TYPE_CHECKING
 from aiogram.types import Message
 
 from src import __version__ as _FALLBACK_VERSION
-from src.utils.formatting import escape_markdown, safe_reply
+from src.alerts.regex_worker import regex_ignores_skipped_until
+from src.utils.formatting import escape_markdown, format_mute_expiry, safe_reply
 from src.unraid.monitors.availability import UnraidAvailability
 from src.utils.poll_health import PollHealth
 
@@ -143,6 +144,9 @@ def collect_status(
         items.append(StatusItem(
             "logs", OFF, ["  Log Watcher: ⚪ Not configured"], fix=_CONFIG_FIX,
         ))
+    regex_item = _regex_ignores_status()
+    if regex_item is not None:
+        items.append(regex_item)
 
     for name, label, mon, broken_detail, fix in (
         ("resources", "Resources", resource_monitor,
@@ -176,6 +180,27 @@ def collect_status(
         unraid_client, unraid_system_monitor, unraid_array_monitor, unraid_notification_monitor,
     ))
     return items
+
+
+def _regex_ignores_status() -> StatusItem | None:
+    """The fail-open window after the regex worker failed to start twice, or None.
+
+    Lines a regex ignore would hide are let through until it ends, so an
+    error the user silenced can alert again; without this the only trace
+    was a log line.
+    """
+    until = regex_ignores_skipped_until()
+    if until is None:
+        return None
+    when = format_mute_expiry(datetime.fromtimestamp(until, tz=timezone.utc))
+    return StatusItem(
+        "regex ignores", BROKEN,
+        [f"  Regex ignores: ⚠️ Off {when} (worker failed to start)"],
+        detail=(
+            f"off {when}. The worker that runs them failed to start, so errors they "
+            "hide can alert until then. Check the container log."
+        ),
+    )
 
 
 def _ups_status(ups_monitor: Any) -> StatusItem:
@@ -248,6 +273,9 @@ def _unraid_status(client: Any, system: Any, array: Any, notifications: Any) -> 
     failing = ladder.failing() if ladder else []
     for label, mon in subs:
         poll = ladder.pollers.get(label.lower()) if ladder else None
+        own = getattr(mon, "poll_health", None)
+        if poll is None and isinstance(own, PollHealth):
+            poll = own  # the notification relay keeps its own streak, outside the ladder
         ok = mon.is_running and not (poll and poll.consecutive_failures)
         note = f" ({escape_markdown(poll.describe())})" if poll else ""
         health.append(f"    {label}: {'✅' if ok else '🔴'}{note}")

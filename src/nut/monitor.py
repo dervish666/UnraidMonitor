@@ -143,6 +143,9 @@ class UpsMonitor:
         # High-load episode: last delivered alert, and when it began.
         self._load_alerted_at: float | None = None
         self._load_started: float | None = None
+        # Set by clear_alert_state(): the next checked poll reports every
+        # present flag and an ongoing high load, as if nothing were known.
+        self._rearm = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -255,6 +258,7 @@ class UpsMonitor:
 
         await self._check_status(variables)
         await self._check_thresholds(variables)
+        self._rearm = False
         self._prune_cooldowns()
         return variables
 
@@ -335,7 +339,7 @@ class UpsMonitor:
         """Alert on flags that have just appeared, and on the return to mains."""
         flags = parse_status(variables.get("ups.status"))
         previous = self._known_flags
-        appeared = flags - previous
+        appeared = set(flags) if self._rearm else flags - previous
 
         # Back on mains after a run on battery.
         if "OB" in previous and "OB" not in flags:
@@ -399,7 +403,11 @@ class UpsMonitor:
             # One alert per episode, a reminder every ALERT_REMINDER_SECONDS,
             # then one "normal" message. It used to repeat every 5 minutes.
             now = time.monotonic()
-            if self._load_alerted_at is not None and now - self._load_alerted_at < ALERT_REMINDER_SECONDS:
+            if (
+                self._load_alerted_at is not None
+                and not self._rearm
+                and now - self._load_alerted_at < ALERT_REMINDER_SECONDS
+            ):
                 return
             nominal = variables.get("ups.realpower.nominal")
             watts = ""
@@ -537,8 +545,13 @@ class UpsMonitor:
             del self._last_alert_times[key]
 
     def clear_alert_state(self) -> None:
-        """Forget cooldowns and known flags, so an unmute re-reports reality."""
+        """Re-arm after an early unmute, so the next poll re-reports reality.
+
+        Checks are skipped while muted, so a power cut that ended and began
+        again under the mute looks like one that never ended. Every present
+        flag and a high load alert again. The known flags and the load episode
+        are kept, not wiped: a run on battery that ended during the mute still
+        gets its "back on mains", and a load that settled still gets "normal".
+        """
         self._last_alert_times.clear()
-        self._known_flags = set()
-        self._load_alerted_at = None
-        self._load_started = None
+        self._rearm = True

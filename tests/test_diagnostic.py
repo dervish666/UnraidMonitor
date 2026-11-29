@@ -339,3 +339,44 @@ async def test_gather_context_degrades_when_logs_unavailable():
     assert context is not None
     assert context.logs == "(logs unavailable)"
     assert context.container_name == "overseerr"
+
+
+@pytest.mark.asyncio
+async def test_details_prompt_redacts_credentials_the_env_name_filter_misses():
+    """DATABASE_URL is not a secret-looking name, so it passes _filter_env_vars
+    with the password in its value. The brief prompt sanitised it; the details
+    step sent it to the model raw. Both prompts are built from the same
+    gathered context here, in the order a user drives them."""
+    from src.services.diagnostic import DiagnosticService
+
+    container = MagicMock()
+    container.logs.return_value = b"FATAL: password authentication failed"
+    container.attrs = {
+        "State": {"ExitCode": 1, "Status": "exited", "Running": False,
+                  "StartedAt": "2025-01-25T10:00:00Z"},
+        "RestartCount": 0,
+        "Config": {
+            "Image": "ghcr.io/example/app:latest",
+            "Env": ["TZ=Europe/London", "DATABASE_URL=postgres://user:hunter22@db:5432/app"],
+        },
+        "HostConfig": {"PortBindings": {}, "RestartPolicy": {"Name": "no"}},
+        "Mounts": [{"Source": "/mnt/user/appdata/app", "Destination": "/config", "Mode": "rw"}],
+    }
+    client = MagicMock()
+    client.containers.get.return_value = container
+    provider = make_mock_provider("Analysis.")
+    service = DiagnosticService(docker_client=client, provider=provider)
+
+    context = await service.gather_context("app", lines=50)
+    assert any("hunter22" in e for e in context.env_vars)  # the dangerous state
+
+    await service.analyze(context)
+    service.store_context(user_id=1, context=context)
+    await service.get_details(1)
+
+    assert provider.chat.await_count == 2
+    for call in provider.chat.await_args_list:
+        prompt = call.kwargs["messages"][0]["content"]
+        assert "hunter22" not in prompt
+        assert "DATABASE_URL=postgres://***REDACTED***" in prompt
+        assert "TZ=Europe/London" in prompt

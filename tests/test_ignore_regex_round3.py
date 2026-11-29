@@ -220,7 +220,7 @@ def test_worker_starts_without_the_bot_imports():
     (".*.*foo", "foo"),
     (".*", ".*"),            # nothing left to search for: unchanged
     (".*+foo", ".*+foo"),    # possessive: not the same pattern without it
-    ("(?i).*foo", "(?i).*foo"),
+    ("(?i).*foo", "(?i)foo"),  # flags kept, the .* after them dropped (0.23.1)
     (".*|x", ".*|x"),        # top-level alternation
     ("^.*error.*$", "^.*error.*$"),
 ])

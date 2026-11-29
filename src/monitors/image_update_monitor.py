@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from typing import TYPE_CHECKING
+from src.services.container_control import container_pull_target
 from src.utils.json_store import atomic_write_json, load_json, log_rejected
 
 if TYPE_CHECKING:
@@ -122,11 +123,16 @@ class ImageUpdateMonitor:
             if not name or name in self._ignored:
                 continue
             try:
-                image = getattr(container, "image", None)
-                tags = image.tags if image is not None else []
-                image_ref = tags[0] if tags else None
-                if not image_ref:
+                # The reference the container was run with, as /pull uses it.
+                # The image's first local tag could name another channel
+                # (app:edge for a container on app:stable).
+                target = container_pull_target(container)
+                if target.refusal:
+                    # Digest-pinned, or run by an image ID with no single tag:
+                    # there is no newer image this container would follow.
+                    logger.debug(f"Image-update check skipped for {name}: {target.refusal}")
                     continue
+                image_ref = target.reference
                 local_digests = extract_local_digests(container)
                 if not local_digests:
                     continue

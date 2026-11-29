@@ -276,3 +276,13 @@ WHATS_NEW: dict[str, list[str]] = {
         "Tests now run in CI on every change",
     ],
 }
+
+# A2: /pull keeps the old container until the new one proves it stays up.
+# A replacement with a healthcheck must report healthy within this long; one
+# still "starting" at the deadline is left running and the old one is kept.
+PULL_HEALTHY_TIMEOUT_SECONDS = 90
+# A replacement without a healthcheck must stay running, unrestarted, this long.
+PULL_STABLE_SECONDS = 10
+PULL_READY_POLL_SECONDS = 1.0
+# Output kept in the bot log from a replacement that failed, before it is removed.
+PULL_FAILED_LOG_TAIL_LINES = 20

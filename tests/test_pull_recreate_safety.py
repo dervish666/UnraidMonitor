@@ -22,14 +22,16 @@ from src.services.container_control import (
 class FakeContainer:
     def __init__(
         self, docker_: "FakeDocker", name: str, attrs: dict[str, Any], image: str, cid: str,
+        tags: list[str] | None = None,
     ) -> None:
         self._docker = docker_
         self.name = name
         self.id = cid
         self.attrs = attrs
-        self.image = MagicMock(tags=[image], id=f"sha256:{image}")
+        self.image = MagicMock(tags=[image] if tags is None else tags, id="sha256:" + "e" * 64)
         self.status = "created"
         self.removed = False
+        self.inspected_after_start = 0
 
     def stop(self, **_: Any) -> None:
         self.status = "exited"
@@ -41,6 +43,45 @@ class FakeContainer:
         if self._docker.start_error and self.attrs.get("_replacement"):
             raise docker.errors.APIError("port is already allocated")
         self.status = "running"
+
+    def inspect(self) -> dict[str, Any]:
+        """GET /containers/{id}/json, with the replacement following its script.
+
+        start() only means the process was launched. What it does next is the
+        daemon's report on each later inspect, so the script is indexed by
+        how many times the bot has looked.
+        """
+        running = self.status == "running"
+        state: dict[str, Any] = {
+            "Status": self.status, "Running": running, "Restarting": False,
+            "ExitCode": 0, "OOMKilled": False, "StartedAt": "2026-11-29T10:00:00Z",
+        }
+        restart_count = 0
+        if self.attrs.get("_replacement") and running:
+            self.inspected_after_start += 1
+            n = self.inspected_after_start
+            script = self._docker.replacement_script
+            if script == "exits" and n >= 2:
+                self.status = "exited"
+                state.update(Status="exited", Running=False, ExitCode=1)
+            elif script == "oom" and n >= 2:
+                self.status = "exited"
+                state.update(Status="exited", Running=False, ExitCode=137, OOMKilled=True)
+            elif script == "restarting" and n >= 2:
+                state.update(Status="restarting", Running=True, Restarting=True, ExitCode=1)
+            elif script == "restarted_between_polls" and n >= 2:
+                # --restart unless-stopped brought it straight back: running
+                # again on the next look, with a new start time.
+                state.update(StartedAt="2026-11-29T10:00:03Z")
+                restart_count = 1
+            elif script in ("healthy", "unhealthy", "starting"):
+                status = "starting"
+                if script == "healthy" and n > self._docker.healthy_after:
+                    status = "healthy"
+                if script == "unhealthy" and n >= 3:
+                    status = "unhealthy"
+                state["Health"] = {"Status": status, "FailingStreak": 0, "Log": []}
+        return {"Id": self.id, "State": state, "RestartCount": restart_count}
 
     def rename(self, new_name: str) -> None:
         if self.removed:
@@ -68,12 +109,25 @@ class FakeApi:
     def create_container(self, image: str, name: str, **kwargs: Any) -> dict[str, str]:
         return self._docker.create(image, name, kwargs)
 
-    def remove_container(self, cid: str, force: bool = False) -> None:
-        # DELETE /containers/{id} needs no inspect, so it works when inspect does not.
+    def _by_id(self, cid: str) -> FakeContainer:
         match = [c for c in self._docker.by_name.values() if c.id == cid]
         if not match:
             raise docker.errors.NotFound(cid)
-        match[0].remove(force=force)
+        return match[0]
+
+    def remove_container(self, cid: str, force: bool = False) -> None:
+        # DELETE /containers/{id} needs no inspect, so it works when inspect does not.
+        self._by_id(cid).remove(force=force)
+
+    def inspect_container(self, cid: str) -> dict[str, Any]:
+        if self._docker.unreadable_after_start:
+            raise docker.errors.APIError("500 Server Error: context deadline exceeded")
+        return self._by_id(cid).inspect()
+
+    def logs(self, cid: str, tail: int | str = "all", **_: Any) -> bytes:
+        self._by_id(cid)
+        self._docker.logs_read.append(cid)
+        return b"Error: config.xml is not valid\nAPI_KEY=abcdef0123456789abcdef0123456789\n"
 
 
 class FakeNetwork:
@@ -97,6 +151,13 @@ class FakeDocker:
         self.connected: list[tuple[str, str]] = []
         # What the daemon fills into a new container's MaskedPaths.
         self.default_masked_paths: list[str] | None = None
+        # What the replacement does after start(): "stays_up", "exits", "oom",
+        # "restarting", "restarted_between_polls", "healthy" (after
+        # healthy_after looks), "unhealthy", "starting" (never finishes).
+        self.replacement_script = "stays_up"
+        self.healthy_after = 3
+        self.unreadable_after_start = False
+        self.logs_read: list[str] = []
         self.created: list[dict[str, Any]] = []
         self._next_id = 0
         self.containers = MagicMock()
@@ -110,8 +171,11 @@ class FakeDocker:
         self._next_id += 1
         return f"{self._next_id:064x}"
 
-    def add(self, name: str, attrs: dict[str, Any], image: str = "app:latest") -> FakeContainer:
-        c = FakeContainer(self, name, attrs, image, attrs.get("Id") or self._new_id())
+    def add(
+        self, name: str, attrs: dict[str, Any], image: str = "app:latest",
+        tags: list[str] | None = None,
+    ) -> FakeContainer:
+        c = FakeContainer(self, name, attrs, image, attrs.get("Id") or self._new_id(), tags)
         c.status = "running"
         self.by_name[name] = c
         return c
@@ -142,6 +206,14 @@ class FakeDocker:
         return {"Id": c.id}
 
 
+def _controller(fake: FakeDocker, healthy_timeout: float = 5.0) -> ContainerController:
+    """Real readiness logic on a short clock: ~10ms between looks, 50ms stable window."""
+    return ContainerController(
+        fake, [],  # type: ignore[arg-type]
+        healthy_timeout=healthy_timeout, stable_seconds=0.05, ready_poll_seconds=0.01,
+    )
+
+
 def _attrs(**host_config: Any) -> dict[str, Any]:
     return {
         "Id": "abcdef0123456789" + "0" * 48,
@@ -157,7 +229,7 @@ async def test_success_replaces_the_original():
     fake = FakeDocker()
     original = fake.add("radarr", _attrs(Binds=["/mnt/user/appdata/radarr:/config"]))
 
-    result = await ContainerController(fake, []).pull_and_recreate("radarr")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("radarr")
 
     assert result.startswith("✅ radarr updated")
     assert original.removed
@@ -173,7 +245,7 @@ async def test_start_failure_removes_only_the_replacement_and_restores_the_origi
     fake.start_error = True
     original = fake.add("radarr", _attrs())
 
-    result = await ContainerController(fake, []).pull_and_recreate("radarr")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("radarr")
 
     assert "restored unchanged" in result
     assert fake.by_name["radarr"] is original
@@ -187,7 +259,7 @@ async def test_create_failure_restores_the_original():
     fake.create_error = True
     original = fake.add("radarr", _attrs())
 
-    result = await ContainerController(fake, []).pull_and_recreate("radarr")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("radarr")
 
     assert "restored unchanged" in result
     assert fake.by_name["radarr"] is original and original.status == "running"
@@ -201,7 +273,7 @@ async def test_a_stopped_container_stays_stopped_on_rollback():
     original = fake.add("radarr", attrs)
     original.status = "exited"
 
-    await ContainerController(fake, []).pull_and_recreate("radarr")  # type: ignore[arg-type]
+    await _controller(fake).pull_and_recreate("radarr")
 
     assert original.status == "exited"
 
@@ -219,7 +291,7 @@ async def test_primary_network_static_ip_and_alias_set_at_create():
     }
     fake.add("pihole", attrs)
 
-    await ContainerController(fake, []).pull_and_recreate("pihole")  # type: ignore[arg-type]
+    await _controller(fake).pull_and_recreate("pihole")
 
     kwargs = fake.created[0]
     assert kwargs["host_config"]["NetworkMode"] == "br0"
@@ -259,7 +331,7 @@ async def test_anonymous_volume_is_carried_by_name():
     ]
     fake.add("db", attrs)
 
-    await ContainerController(fake, []).pull_and_recreate("db")  # type: ignore[arg-type]
+    await _controller(fake).pull_and_recreate("db")
 
     kwargs = fake.created[0]
     assert kwargs["host_config"]["Binds"] == [
@@ -278,7 +350,7 @@ async def test_structured_mounts_and_readonly_rootfs_are_kept():
     attrs["Mounts"] = [{"Type": "volume", "Name": "anonvol", "Destination": "/cache", "RW": True}]
     fake.add("app", attrs)
 
-    await ContainerController(fake, []).pull_and_recreate("app")  # type: ignore[arg-type]
+    await _controller(fake).pull_and_recreate("app")
 
     host = fake.created[0]["host_config"]
     assert host["ReadonlyRootfs"] is True
@@ -292,7 +364,7 @@ async def test_unknown_host_setting_is_refused_before_anything_stops():
     fake = FakeDocker()
     original = fake.add("app", _attrs(Annotations={"io.example/owner": "me"}))
 
-    result = await ContainerController(fake, []).pull_and_recreate("app")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("app")
 
     assert "Not updating app" in result and "Annotations" in result
     assert original.status == "running"
@@ -327,7 +399,7 @@ async def test_auto_remove_container_is_refused_before_anything_stops():
     fake = FakeDocker()
     original = fake.add("app", _attrs(AutoRemove=True))
 
-    result = await ContainerController(fake, []).pull_and_recreate("app")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("app")
 
     assert "Not updating app" in result and "--rm" in result
     assert original.status == "running" and not original.removed
@@ -340,7 +412,7 @@ async def test_inspect_failing_after_create_removes_that_replacement_by_id():
     fake.inspect_error_after_create = True
     original = fake.add("radarr", _attrs())
 
-    result = await ContainerController(fake, []).pull_and_recreate("radarr")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("radarr")
 
     assert "restored unchanged" in result
     assert fake.by_name == {"radarr": original}
@@ -354,7 +426,7 @@ async def test_failed_secondary_network_keeps_the_original():
     attrs["NetworkSettings"]["Networks"] = {"bridge": {}, "proxynet": {"Aliases": ["radarr"]}}
     original = fake.add("radarr", attrs)
 
-    result = await ContainerController(fake, []).pull_and_recreate("radarr")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("radarr")
 
     assert "restored unchanged" in result and "proxynet" in result
     assert fake.by_name == {"radarr": original}
@@ -366,7 +438,7 @@ async def test_custom_masked_paths_the_daemon_would_not_reproduce_keep_the_origi
     fake.default_masked_paths = ["/proc/kcore"]
     original = fake.add("app", _attrs(MaskedPaths=["/proc/kcore", "/proc/custom"]))
 
-    result = await ContainerController(fake, []).pull_and_recreate("app")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("app")
 
     assert "MaskedPaths" in result and "restored unchanged" in result
     assert fake.by_name == {"app": original}
@@ -377,7 +449,7 @@ async def test_daemon_default_masked_paths_do_not_block_an_update():
     fake.default_masked_paths = ["/proc/kcore"]
     fake.add("app", _attrs(MaskedPaths=["/proc/kcore"], CgroupnsMode="host"))
 
-    result = await ContainerController(fake, []).pull_and_recreate("app")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("app")
 
     assert result.startswith("✅ app updated")
     assert fake.created[0]["host_config"]["CgroupnsMode"] == "host"
@@ -393,6 +465,279 @@ async def test_container_from_an_older_docker_release_still_updates():
     fake.default_masked_paths = ["/proc/kcore", "/proc/sys/firmware"]
     fake.add("app", _attrs(MaskedPaths=["/proc/kcore"]))
 
-    result = await ContainerController(fake, []).pull_and_recreate("app")  # type: ignore[arg-type]
+    result = await _controller(fake).pull_and_recreate("app")
 
     assert result.startswith("✅ app updated")
+
+
+# -- The replacement has to stay up before the original is deleted ----------
+#
+# start() returning only means dockerd launched the process. Removing the
+# original right then left a user whose new container exited a second later
+# with a dead service, no rollback and a success message.
+
+
+def _assert_rolled_back(fake: FakeDocker, original: FakeContainer, result: str) -> None:
+    assert "restored unchanged" in result, result
+    assert fake.by_name == {"radarr": original}  # replacement removed, original back
+    assert original.status == "running" and not original.removed
+
+
+async def test_replacement_that_exits_right_after_start_rolls_back():
+    fake = FakeDocker()
+    fake.replacement_script = "exits"
+    original = fake.add("radarr", _attrs())
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
+    assert "stopped right after starting, exit code 1" in result
+    assert len(fake.logs_read) == 1  # its output was kept before it was removed
+
+
+async def test_failed_replacement_output_is_logged_with_secrets_redacted(caplog):
+    fake = FakeDocker()
+    fake.replacement_script = "exits"
+    fake.add("radarr", _attrs())
+
+    await _controller(fake).pull_and_recreate("radarr")
+
+    assert "config.xml is not valid" in caplog.text
+    assert "abcdef0123456789abcdef0123456789" not in caplog.text
+
+
+async def test_replacement_killed_for_memory_says_so():
+    fake = FakeDocker()
+    fake.replacement_script = "oom"
+    original = fake.add("radarr", _attrs())
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
+    assert "out of memory" in result
+
+
+async def test_replacement_that_goes_unhealthy_rolls_back():
+    fake = FakeDocker()
+    fake.replacement_script = "unhealthy"
+    original = fake.add("radarr", _attrs())
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
+    assert "health check failed" in result
+
+
+async def test_replacement_stuck_restarting_rolls_back():
+    fake = FakeDocker()
+    fake.replacement_script = "restarting"
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "unless-stopped"}))
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
+    assert "kept restarting" in result
+
+
+async def test_replacement_restarted_between_two_looks_rolls_back():
+    """A restart policy can bring a crashed container back before the next poll.
+
+    Both looks see "running"; only the new StartedAt and RestartCount give the
+    crash away.
+    """
+    fake = FakeDocker()
+    fake.replacement_script = "restarted_between_polls"
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "unless-stopped"}))
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
+    assert "crashed and was restarted" in result
+
+
+async def test_replacement_without_healthcheck_must_stay_up_for_the_window():
+    fake = FakeDocker()
+    original = fake.add("radarr", _attrs())
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert result.startswith("✅ radarr updated")
+    assert original.removed
+    # Looked more than once: a single look right after start proves nothing.
+    assert fake.by_name["radarr"].inspected_after_start >= 2
+
+
+async def test_replacement_healthy_after_a_delay_succeeds_and_removes_the_original():
+    fake = FakeDocker()
+    fake.replacement_script = "healthy"
+    fake.healthy_after = 4
+    original = fake.add("radarr", _attrs())
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert result.startswith("✅ radarr updated")
+    assert original.removed
+    assert fake.by_name["radarr"].inspected_after_start == 5
+
+
+async def test_replacement_still_starting_at_the_deadline_keeps_both():
+    fake = FakeDocker()
+    fake.replacement_script = "starting"
+    original = fake.add("radarr", _attrs())
+    backup = f"radarr-pre-update-{original.id[:8]}"
+
+    result = await _controller(fake, healthy_timeout=0.05).pull_and_recreate("radarr")
+
+    assert result.startswith("⏳ radarr was recreated")
+    assert "still said starting" in result
+    assert f"The old container is still there as `{backup}`; remove it when happy." in result
+    # The new one keeps running under the name; the old one is kept, stopped.
+    assert fake.by_name["radarr"] is not original
+    assert fake.by_name["radarr"].status == "running"
+    assert fake.by_name[backup] is original
+    assert original.status == "exited" and not original.removed
+
+
+async def test_unreadable_replacement_state_keeps_both():
+    """I looked and I cannot see is not "it stayed up"; never delete the rollback on it."""
+    fake = FakeDocker()
+    fake.unreadable_after_start = True
+    original = fake.add("radarr", _attrs())
+
+    result = await _controller(fake, healthy_timeout=0.05).pull_and_recreate("radarr")
+
+    assert "could not read the new container's state" in result
+    assert not original.removed
+    assert fake.by_name[f"radarr-pre-update-{original.id[:8]}"] is original
+
+
+async def test_a_second_pull_of_the_same_container_is_refused_while_the_first_runs():
+    import asyncio
+
+    fake = FakeDocker()
+    fake.replacement_script = "healthy"
+    fake.healthy_after = 10
+    fake.add("radarr", _attrs())
+    fake.add("sonarr", _attrs() | {"Id": "f" * 64})
+    controller = _controller(fake)
+
+    first = asyncio.create_task(controller.pull_and_recreate("radarr"))
+    await asyncio.sleep(0.03)  # the first is now watching its replacement
+    second = await controller.pull_and_recreate("radarr")
+    other = await controller.pull_and_recreate("sonarr")  # a different container is not held up
+
+    assert second.startswith("⏳ radarr is already being updated")
+    assert other.startswith("✅ sonarr updated")
+    assert (await first).startswith("✅ radarr updated")
+    assert len([c for c in fake.created if c["image"] == "app:latest"]) == 2  # radarr once, sonarr once
+    # Once the first has finished, the next pull runs.
+    assert (await controller.pull_and_recreate("radarr")).startswith("✅ radarr updated")
+
+
+# -- /pull follows the reference the container was run with ------------------
+
+
+async def test_pulls_the_configured_tag_not_the_images_first_tag():
+    """Config.Image app:stable, local tags [app:edge, app:stable]: tags[0] switched channel."""
+    fake = FakeDocker()
+    attrs = _attrs()
+    attrs["Config"]["Image"] = "app:stable"
+    fake.add("radarr", attrs, tags=["app:edge", "app:stable"])
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    fake.images.pull.assert_called_once_with("app", tag="stable")
+    assert fake.created[0]["image"] == "app:stable"
+    assert "pulled app:stable" in result
+
+
+async def test_untagged_reference_pulls_latest_and_keeps_the_reference():
+    fake = FakeDocker()
+    attrs = _attrs()
+    attrs["Config"]["Image"] = "lscr.io/linuxserver/radarr"
+    fake.add("radarr", attrs, tags=["lscr.io/linuxserver/radarr:latest", "radarr:mine"])
+
+    await _controller(fake).pull_and_recreate("radarr")
+
+    fake.images.pull.assert_called_once_with("lscr.io/linuxserver/radarr", tag="latest")
+    assert fake.created[0]["image"] == "lscr.io/linuxserver/radarr"
+
+
+def test_docker_py_pulls_one_tag_for_the_call_pull_makes():
+    """Drive the installed docker-py: an explicit tag must never become all_tags."""
+    client = docker.DockerClient(base_url="tcp://127.0.0.1:9", version="1.44")
+    client.api.pull = MagicMock(return_value=iter([]))  # type: ignore[method-assign]
+    client.api.inspect_image = MagicMock(return_value={"Id": "sha256:" + "1" * 64})  # type: ignore[method-assign]
+
+    client.images.pull("lscr.io/linuxserver/radarr", tag="latest")
+
+    args, kwargs = client.api.pull.call_args
+    assert args == ("lscr.io/linuxserver/radarr",)
+    assert kwargs["tag"] == "latest" and kwargs["all_tags"] is False
+
+
+async def test_digest_pinned_container_is_not_recreated():
+    fake = FakeDocker()
+    attrs = _attrs()
+    pinned = "app@sha256:" + "a" * 64
+    attrs["Config"]["Image"] = pinned
+    original = fake.add("radarr", attrs, tags=["app:latest"])
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert result.startswith("📌 Not updating radarr: it is pinned to a digest")
+    assert pinned in result and "Container unchanged" in result
+    fake.images.pull.assert_not_called()
+    assert original.status == "running" and fake.created == []
+
+
+@pytest.mark.parametrize("tags,expected", [
+    (["app:stable"], "app:stable"),
+    (["app:edge", "app:stable"], None),
+    ([], None),
+])
+async def test_container_run_by_image_id_falls_back_to_a_single_tag(tags, expected):
+    fake = FakeDocker()
+    attrs = _attrs()
+    attrs["Config"]["Image"] = "sha256:" + "e" * 64
+    original = fake.add("radarr", attrs, tags=tags)
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    if expected:
+        assert fake.created[0]["image"] == expected
+        assert result.startswith("✅ radarr updated")
+    else:
+        assert result.startswith("❌ Not updating radarr: it runs from an image ID")
+        fake.images.pull.assert_not_called()
+        assert original.status == "running"
+
+
+@pytest.mark.parametrize("configured,tags,image_id,expected", [
+    ("app:stable", ["app:edge", "app:stable"], None, ("app", "stable", "app:stable")),
+    ("app", ["app:latest"], None, ("app", "latest", "app")),
+    ("registry.lan:5000/team/app", [], None, ("registry.lan:5000/team/app", "latest",
+                                               "registry.lan:5000/team/app")),
+    ("registry.lan:5000/app:2.1", [], None, ("registry.lan:5000/app", "2.1",
+                                             "registry.lan:5000/app:2.1")),
+    # docker run 3f57d9401f8d: a short ID of the image in use is an ID.
+    ("3f57d9401f8d", ["app:2"], "sha256:3f57d9401f8d" + "0" * 52, ("app", "2", "app:2")),
+    # An all-hex name that is not the image's ID is a name.
+    ("cafe1234", ["other:1"], "sha256:" + "9" * 64, ("cafe1234", "latest", "cafe1234")),
+    (None, ["app:3"], None, ("app", "3", "app:3")),
+])
+def test_pull_target(configured, tags, image_id, expected):
+    from src.services.container_control import pull_target
+
+    target = pull_target(configured, tags, image_id)
+
+    assert not target.refusal
+    assert (target.repository, target.tag, target.configured) == expected
+
+
+def test_pull_target_with_tag_and_digest_is_pinned():
+    from src.services.container_control import pull_target
+
+    target = pull_target("app:1.2@sha256:" + "b" * 64, ["app:1.2"], None)
+
+    assert target.pinned and "pinned to a digest" in target.refusal

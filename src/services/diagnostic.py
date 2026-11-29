@@ -58,6 +58,32 @@ def _filter_env_vars(env_list: list[str]) -> list[str]:
     return filtered
 
 
+def _config_block(context: "DiagnosticContext") -> str:
+    """The Docker configuration section of a diagnose prompt.
+
+    Volume paths, env values and port mappings come from the container's own
+    config, so each goes through sanitize_for_prompt like every other prompt
+    input. The name filter in _filter_env_vars misses a credential in a value
+    such as DATABASE_URL=postgres://user:pass@host; the redaction inside
+    sanitize_for_prompt catches it. Shared by the brief and the detailed
+    prompt, which used to build this twice and sanitize only once.
+    """
+    config_parts = []
+    if context.volumes:
+        vol_list = "\n".join(f"  {sanitize_for_prompt(v, max_length=200)}" for v in context.volumes)
+        config_parts.append(f"Volume mounts:\n{vol_list}")
+    if context.env_vars:
+        env_list = "\n".join(
+            f"  {sanitize_for_prompt(e, max_length=200)}" for e in context.env_vars[:30]
+        )
+        config_parts.append(f"Environment (non-secret):\n{env_list}")
+    if context.ports:
+        config_parts.append(
+            f"Ports: {', '.join(sanitize_for_prompt(p, max_length=100) for p in context.ports)}"
+        )
+    return "\n".join(config_parts)
+
+
 @dataclass
 class DiagnosticContext:
     """Context for a diagnostic request."""
@@ -274,22 +300,7 @@ class DiagnosticService:
         if context.alert_context:
             alert_block = f"\nTriggered by: {sanitize_for_prompt(context.alert_context, max_length=200)}\n"
 
-        # Docker configuration — volume paths, env values, and port mappings come
-        # from the container's own config; sanitize like every other prompt input.
-        config_parts = []
-        if context.volumes:
-            vol_list = "\n".join(f"  {sanitize_for_prompt(v, max_length=200)}" for v in context.volumes)
-            config_parts.append(f"Volume mounts:\n{vol_list}")
-        if context.env_vars:
-            env_list = "\n".join(
-                f"  {sanitize_for_prompt(e, max_length=200)}" for e in context.env_vars[:30]
-            )
-            config_parts.append(f"Environment (non-secret):\n{env_list}")
-        if context.ports:
-            config_parts.append(
-                f"Ports: {', '.join(sanitize_for_prompt(p, max_length=100) for p in context.ports)}"
-            )
-        config_block = "\n".join(config_parts)
+        config_block = _config_block(context)
 
         prompt = f"""You are a Docker container diagnostics expert for a home server (Unraid). Analyze this issue precisely.
 
@@ -407,17 +418,7 @@ class DiagnosticService:
         safe_logs = sanitize_logs(context.logs)
         safe_summary = sanitize_logs(context.brief_summary or "", max_length=2000)
 
-        # Docker configuration for detailed analysis
-        config_parts = []
-        if context.volumes:
-            vol_list = "\n".join(f"  {v}" for v in context.volumes)
-            config_parts.append(f"Volume mounts:\n{vol_list}")
-        if context.env_vars:
-            env_list = "\n".join(f"  {e}" for e in context.env_vars[:30])
-            config_parts.append(f"Environment (non-secret):\n{env_list}")
-        if context.ports:
-            config_parts.append(f"Ports: {', '.join(context.ports)}")
-        config_block = "\n".join(config_parts)
+        config_block = _config_block(context)
 
         prompt = f"""Provide detailed diagnostic help for this container issue.
 

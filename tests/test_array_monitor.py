@@ -290,3 +290,62 @@ async def test_disk_temp_flapping_at_threshold_alerts_once():
     await monitor.check_once()  # 47: re-armed
     await monitor.check_once()  # 51: alerts again
     assert len(alerts) == 2
+
+
+async def test_array_loop_crash_is_visible_to_background_tasks():
+    """The loop used to run in an untracked task while start() returned at
+    boot, so the tracked 'unraid-array' task finished cleanly and a crash of
+    the real loop never reached any_monitor_alive(). A bad poll interval (the
+    sleep raises) is a crash the loop's own except does not catch."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from src.background import _BackgroundTasks
+    from src.unraid.monitors.array_monitor import ArrayMonitor
+
+    client = MagicMock()
+    client.get_array_status = AsyncMock(return_value={"state": "STARTED", "disks": []})
+    config = MagicMock()
+    config.poll_array_seconds = None  # asyncio.sleep(None) raises TypeError
+    monitor = ArrayMonitor(client, config, on_alert=AsyncMock(return_value=True),
+                           mute_manager=MagicMock(is_array_muted=MagicMock(return_value=False)))
+
+    bg = _BackgroundTasks()
+    task = asyncio.create_task(monitor.start(), name="unraid-array")
+    bg.add_task(task)
+    assert bg.any_monitor_alive() is True
+
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert isinstance(task.exception(), TypeError)
+    assert bg.dead_tasks == ["unraid-array"]
+    assert bg.any_monitor_alive() is False
+    assert monitor.is_running is False
+
+
+async def test_array_stop_ends_a_sleeping_loop_and_shutdown_completes():
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from src.background import _BackgroundTasks
+    from src.unraid.monitors.array_monitor import ArrayMonitor
+
+    client = MagicMock()
+    client.get_array_status = AsyncMock(return_value={"state": "STARTED", "disks": []})
+    config = MagicMock()
+    config.poll_array_seconds = 3600
+    monitor = ArrayMonitor(client, config, on_alert=AsyncMock(return_value=True),
+                           mute_manager=MagicMock(is_array_muted=MagicMock(return_value=False)))
+
+    bg = _BackgroundTasks()
+    bg.unraid_array_monitor = monitor
+    task = asyncio.create_task(monitor.start(), name="unraid-array")
+    bg.add_task(task)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert client.get_array_status.await_count == 1
+    assert not task.done()  # asleep between polls, still tracked
+
+    await asyncio.wait_for(bg.shutdown(), timeout=2)
+
+    assert task.done()
+    assert monitor.is_running is False
+    assert bg.dead_tasks == []

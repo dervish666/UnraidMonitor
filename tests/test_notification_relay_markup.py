@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 from aiogram.exceptions import TelegramBadRequest
 
 from src.monitor_callbacks import make_server_alert_handler
-from src.unraid.monitors.notification_monitor import UnraidNotificationMonitor
+from src.unraid.monitors.notification_monitor import NOTIFICATION_ALERT_TYPE, UnraidNotificationMonitor
 from src.utils.formatting import escape_markdown
 from src.utils.telegram_retry import markdown_to_plain, send_with_retry
 
@@ -59,7 +59,7 @@ async def test_relayed_notification_with_underscores_is_delivered():
     assert await handler(
         UnraidNotificationMonitor._format_title(n),
         UnraidNotificationMonitor._format_message(n),
-        "server",
+        NOTIFICATION_ALERT_TYPE,
     ) is True
 
     assert bot.send_message.call_count == 2
@@ -67,7 +67,23 @@ async def test_relayed_notification_with_underscores_is_delivered():
     assert "parse_mode" not in delivered
     assert "WDC_WD80EFAX_68KNBN0_VAJ4" in delivered["text"]
     assert "*" not in delivered["text"]
-    assert delivered["reply_markup"] is not None  # mute buttons survive
+    # No Mute buttons: a system mute does not hold the relay, so they lied.
+    assert delivered["reply_markup"] is None
+
+
+async def test_buttons_survive_the_plain_text_fallback():
+    bot = MagicMock()
+    bot.send_message = _telegram_like_send()
+    chat_store = MagicMock()
+    chat_store.get_all_chat_ids.return_value = [9903160]
+    handler = make_server_alert_handler(
+        chat_store, bot, MagicMock(), escape_markdown, [None], server_mute_manager=MagicMock(),
+    )
+
+    assert await handler("High CPU Usage", "Busy on Unraid_Disk_4_util", "server") is True
+
+    assert bot.send_message.call_count == 2
+    assert bot.send_message.call_args_list[-1].kwargs["reply_markup"] is not None
 
 
 async def test_fallback_keeps_names_and_unescapes():

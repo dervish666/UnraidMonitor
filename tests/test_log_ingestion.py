@@ -66,21 +66,32 @@ async def test_storm_wakes_the_loop_per_batch_not_per_line():
     assert calls["n"] < 2_000, calls["n"]
 
 
-async def test_slow_ignore_checks_do_not_hold_the_loop_for_a_whole_batch():
+async def test_slow_ignore_checks_do_not_hold_the_loop_for_a_whole_batch(tmp_path, monkeypatch):
     """Round 7 review: a regex ignore under its own limit still cost ~74ms per
-    long line, and 500 lines in one batch froze the event loop for 37s."""
+    long line, and 500 lines in one batch froze the event loop for 37s. The
+    in-batch yield bounded that; since 0.23.1 the search waits off the loop."""
+    import json
     import time
+
+    import src.alerts.ignore_manager as im
+    from src.alerts.ignore_manager import IgnoreManager
 
     lines = [b"ERROR: upstream timeout " + b"x" * 200 + b"\n"] * 60
     watcher = _watcher(lines, [])
-    ignores = MagicMock()
+    path = tmp_path / "ignored_errors.json"
+    path.write_text(json.dumps({"c": [
+        {"pattern": r"upstream \w+", "match_type": "regex", "explanation": None, "added": None},
+    ]}))
+    watcher.ignore_manager = IgnoreManager({}, str(path))
+    searches = {"n": 0}
 
-    def slow_is_ignored(container, line):
-        time.sleep(0.02)  # stands in for a regex search in the worker
-        return True
+    class SlowWorker:
+        def search(self, pattern, texts):
+            searches["n"] += 1
+            time.sleep(0.02)  # blocks like a search in the worker
+            return True
 
-    ignores.is_ignored.side_effect = slow_is_ignored
-    watcher.ignore_manager = ignores
+    monkeypatch.setattr(im, "regex_worker", lambda: SlowWorker())
 
     gaps: list[float] = []
 
@@ -97,5 +108,5 @@ async def test_slow_ignore_checks_do_not_hold_the_loop_for_a_whole_batch():
         await asyncio.wait_for(watcher._stream_logs("c"), timeout=10)
     finally:
         beat.cancel()
-    assert ignores.is_ignored.call_count == 60
-    assert max(gaps) < 0.4  # 60 x 20ms = 1.2s without the in-batch yield
+    assert searches["n"] == 60
+    assert max(gaps) < 0.1  # 60 x 20ms = 1.2s with the searches on the loop

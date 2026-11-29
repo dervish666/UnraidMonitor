@@ -189,7 +189,7 @@ async def test_ignore_similar_with_truncated_preview_uses_full_line(tmp_path):
     from src.alerts.ignore_manager import IgnoreManager
     from src.alerts.recent_errors import RecentErrorsBuffer
     from src.bot.ignore_command import ignore_similar_callback
-    from src.utils.formatting import truncate_callback_data
+    from src.utils.formatting import fit_name_and_text
 
     line = "ERROR: failed to connect to database at postgres:5432 after 3 retries"
     buffer = RecentErrorsBuffer()
@@ -197,7 +197,7 @@ async def test_ignore_similar_with_truncated_preview_uses_full_line(tmp_path):
     manager = IgnoreManager(config_ignores={}, json_path=str(tmp_path / "ignores.json"))
 
     callback = MagicMock()
-    callback.data = truncate_callback_data("ignore_similar:sonarr:", line)
+    callback.data = fit_name_and_text("ignore_similar:", "sonarr", line)
     assert callback.data.endswith("…")
     callback.answer = AsyncMock()
     callback.message.answer = AsyncMock()

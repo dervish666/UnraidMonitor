@@ -1,11 +1,16 @@
 import logging
 import time
-from typing import Callable, Awaitable, TYPE_CHECKING
+from typing import Callable, Awaitable, Iterable, TYPE_CHECKING, cast
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MaybeInaccessibleMessage, Message,
+)
 
-from src.utils.formatting import extract_container_from_alert, truncate_message, safe_edit, strip_log_timestamps
+from src.utils.formatting import (
+    escape_markdown, extract_container_from_alert, format_uptime, safe_edit, safe_reply,
+    strip_log_timestamps, truncate_message, resolve_cut_name,
+)
 from src.utils.sanitize import redact_secrets
 
 if TYPE_CHECKING:
@@ -94,6 +99,15 @@ class IgnoreSelectionState:
             del self.pending_selections[uid]
 
 
+def _answerable(message: "MaybeInaccessibleMessage") -> Message:
+    """The button's message, typed for safe_reply.
+
+    An alert over 48 hours old arrives as InaccessibleMessage, which still has
+    answer() (all safe_reply calls), so a reply to an old alert keeps working.
+    """
+    return cast(Message, message)
+
+
 def _build_ignore_keyboard(errors: list[str], selected: set[int]) -> InlineKeyboardMarkup:
     """Build inline keyboard with toggle buttons for error selection.
 
@@ -161,21 +175,25 @@ def ignore_command(
             await message.answer(f"No recent errors found for {container}.")
             return
 
-        # Build numbered list
-        lines = [f"\U0001f507 *Recent errors in {container}* (last 15 min):\n"]
+        # The buffer keeps lines raw so a chosen one still matches the log.
+        # What the chat sees is redacted, as the log-error alert is, and
+        # escaped: a traceback underscore or backtick broke the parse and the
+        # command failed with nothing shown.
+        window = format_uptime(recent_buffer.max_age_seconds)
+        lines = [f"\U0001f507 *Recent errors in {escape_markdown(container)}* (last {window}):\n"]
         for i, error in enumerate(recent_errors, 1):
-            # Truncate long errors
-            display = error[:80] + "..." if len(error) > 80 else error
-            lines.append(f"`{i}.` {display}")
+            shown = redact_secrets(error)
+            display = shown[:80] + "..." if len(shown) > 80 else shown
+            lines.append(f"`{i}.` {escape_markdown(display)}")
 
         # Store pending selection (with empty selected set)
         selection_state.set_pending(user_id, container, recent_errors)
 
         keyboard = _build_ignore_keyboard(recent_errors, set())
 
-        await message.answer(
-            "\n".join(lines),
-            parse_mode="Markdown",
+        await safe_reply(
+            message,
+            truncate_message("\n".join(lines)),
             reply_markup=keyboard,
         )
 
@@ -331,7 +349,7 @@ def ignore_done_callback(
                 display = shown[:60] + "..." if len(shown) > 60 else shown
                 lines.append(f"  \u2022 `{display}`")
                 if explanation:
-                    lines.append(f"    _{explanation}_")
+                    lines.append(f"    _{escape_markdown(explanation)}_")
             text = "\n".join(lines)
         else:
             text = "Those errors are already ignored."
@@ -403,8 +421,13 @@ def ignore_similar_callback(
     ignore_manager: "IgnoreManager",
     pattern_analyzer: "PatternAnalyzer | None",
     recent_errors_buffer: "RecentErrorsBuffer",
+    known_names: "Callable[[], Iterable[str]] | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for ignore similar button callback handler."""
+    """Factory for ignore similar button callback handler.
+
+    *known_names* is the pool a container name cut to fit the button
+    (``fit_name_and_text``) resolves against.
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         data = callback.data or ""
@@ -414,8 +437,14 @@ def ignore_similar_callback(
             return
 
         _, container, error_preview = parts
-        # truncate_callback_data marks a cut preview with "…", which appears in
-        # no log line: drop it or neither the lookup nor the fallback matches.
+        if container.endswith("…"):
+            resolved = resolve_cut_name(container, known_names() if known_names else [])
+            if resolved is None:
+                await callback.answer("Name too long for this button; use /ignore with the full name")
+                return
+            container = resolved
+        # A cut preview ends with "…", which appears in no log line: drop it
+        # or neither the lookup nor the fallback matches.
         error_preview = error_preview.removesuffix("…")
 
         # Get full error from recent buffer
@@ -449,10 +478,14 @@ def ignore_similar_callback(
                 )
                 if success:
                     if callback.message:
-                        await callback.message.answer(
-                            f"\u2705 Ignoring: {result['explanation']}\n"
-                            f"Pattern: `{result['pattern']}`",
-                            parse_mode="Markdown",
+                        # The pattern is a literal cut from the log line, so it
+                        # can carry the same credential the alert redacted.
+                        shown = redact_secrets(result["pattern"])
+                        display = shown[:60] + "..." if len(shown) > 60 else shown
+                        await safe_reply(
+                            _answerable(callback.message),
+                            f"\u2705 Ignoring: {escape_markdown(result['explanation'])}\n"
+                            f"Pattern: `{display}`",
                         )
                     await callback.answer("Pattern added")
                 else:
@@ -468,10 +501,7 @@ def ignore_similar_callback(
         shown = redact_secrets(pattern)
         display = shown[:60] + "..." if len(shown) > 60 else shown
         if callback.message:
-            await callback.message.answer(
-                f"\u2705 Ignoring: `{display}`",
-                parse_mode="Markdown",
-            )
+            await safe_reply(_answerable(callback.message), f"\u2705 Ignoring: `{display}`")
         await callback.answer("Added to ignore list")
 
     return handler

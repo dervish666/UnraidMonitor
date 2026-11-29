@@ -1,14 +1,137 @@
 import asyncio
 import inspect
 import logging
+import re
+import time
+from dataclasses import dataclass
 from typing import Any
 
 import docker
 import docker.api.network
-from src.services.docker_client import DockerClientLike
 from docker.types import DeviceRequest
+from docker.utils import parse_repository_tag
+
+from src.constants import (
+    PULL_FAILED_LOG_TAIL_LINES,
+    PULL_HEALTHY_TIMEOUT_SECONDS,
+    PULL_READY_POLL_SECONDS,
+    PULL_STABLE_SECONDS,
+)
+from src.services.docker_client import DockerClientLike
+from src.utils.sanitize import redact_secrets
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PullTarget:
+    """The image a container follows, worked out from the reference it was run with.
+
+    ``configured`` is what the replacement is created from (the container's own
+    ``Config.Image`` when that is a name); ``repository`` and ``tag`` are what
+    gets pulled, with the tag always explicit so docker-py can never be asked
+    for every tag of a repository. ``refusal`` is set when there is nothing to
+    pull, and says why in words a user can act on.
+    """
+
+    repository: str = ""
+    tag: str = ""
+    configured: str = ""
+    refusal: str = ""
+    pinned: bool = False
+
+    @property
+    def reference(self) -> str:
+        return f"{self.repository}:{self.tag}"
+
+
+_FULL_IMAGE_ID = re.compile(r"[0-9a-f]{64}")
+_SHORT_IMAGE_ID = re.compile(r"[0-9a-f]{1,63}")
+
+
+def _is_image_id(ref: str, image_id: str | None) -> bool:
+    """True when a container was run by image ID rather than by name."""
+    if ref.startswith("sha256:"):
+        return True
+    if _FULL_IMAGE_ID.fullmatch(ref):
+        return True
+    # A short ID (docker run 3f57d9401f8d) only counts when it is a prefix of
+    # the image actually in use, so a short all-hex repo name still works.
+    return bool(
+        image_id
+        and _SHORT_IMAGE_ID.fullmatch(ref)
+        and image_id.removeprefix("sha256:").startswith(ref)
+    )
+
+
+def pull_target(configured: object, tags: object, image_id: object) -> PullTarget:
+    """What /pull and the image-update check follow for one container.
+
+    The container's ``Config.Image`` is the reference the user chose. Local
+    tags are only a fallback for a container run by image ID: an image can
+    carry several (``app:edge`` and ``app:stable``), and following the first
+    one moved containers onto a different release channel.
+    """
+    ref = configured.strip() if isinstance(configured, str) else ""
+    own_id = image_id if isinstance(image_id, str) else None
+    if ref and not _is_image_id(ref, own_id):
+        if "@" in ref:
+            return PullTarget(
+                configured=ref,
+                pinned=True,
+                refusal=(
+                    f"it is pinned to a digest ({ref}), so there is never a newer image "
+                    f"at that reference. Point it at a tag to follow updates"
+                ),
+            )
+        repository, tag = parse_repository_tag(ref)
+        return PullTarget(repository=repository, tag=tag or "latest", configured=ref)
+
+    tag_list = sorted(
+        {t for t in tags if isinstance(t, str) and t}
+    ) if isinstance(tags, (list, tuple)) else []
+    if len(tag_list) == 1:
+        repository, tag = parse_repository_tag(tag_list[0])
+        return PullTarget(repository=repository, tag=tag or "latest", configured=tag_list[0])
+    if not tag_list:
+        return PullTarget(refusal=(
+            "it runs from an image ID with no tag, so there is no name to pull a newer image from"
+        ))
+    return PullTarget(refusal=(
+        f"it runs from an image ID tagged {', '.join(tag_list)}, so the bot can't tell "
+        f"which tag it should follow"
+    ))
+
+
+def container_pull_target(container: Any) -> PullTarget:
+    """``pull_target`` for a docker-py container model."""
+    attrs = getattr(container, "attrs", None)
+    config = attrs.get("Config") if isinstance(attrs, dict) else None
+    configured = config.get("Image") if isinstance(config, dict) else None
+    try:
+        image = getattr(container, "image", None)
+    except docker.errors.ImageNotFound:
+        image = None
+    tags = getattr(image, "tags", None) if image is not None else None
+    image_id = getattr(image, "id", None) if image is not None else None
+    return pull_target(configured, tags, image_id)
+
+
+def _replacement_failure(state: dict[str, Any]) -> str | None:
+    """Why a just-started replacement is not running properly, or None if it is."""
+    status = state.get("Status")
+    if state.get("Restarting") or status == "restarting":
+        return "the new container kept restarting"
+    if state.get("Running") is not True or status in ("exited", "dead", "removing"):
+        code = state.get("ExitCode")
+        detail = f", exit code {code}" if isinstance(code, int) else ""
+        if state.get("OOMKilled"):
+            detail += ", out of memory"
+        return f"the new container stopped right after starting{detail}"
+    health = state.get("Health")
+    if isinstance(health, dict) and health.get("Status") == "unhealthy":
+        return "the new container's health check failed"
+    return None
 
 # Keyword arguments the installed docker-py accepts when connecting a container
 # to a network. Network.connect() forwards **kwargs to this method, which
@@ -288,9 +411,19 @@ class ContainerController:
         self,
         docker_client: DockerClientLike,
         protected_containers: list[str],
+        *,
+        healthy_timeout: float = PULL_HEALTHY_TIMEOUT_SECONDS,
+        stable_seconds: float = PULL_STABLE_SECONDS,
+        ready_poll_seconds: float = PULL_READY_POLL_SECONDS,
     ) -> None:
         self.docker_client = docker_client
         self.protected_containers = set(protected_containers)
+        self._healthy_timeout = healthy_timeout
+        self._stable_seconds = stable_seconds
+        self._ready_poll_seconds = ready_poll_seconds
+        # One /pull per container at a time. A second tap on Confirm while the
+        # first is still waiting for the new container would recreate it again.
+        self._pull_locks: dict[str, asyncio.Lock] = {}
 
     def is_protected(self, container_name: str) -> bool:
         """Check if container is protected from control commands."""
@@ -357,40 +490,115 @@ class ContainerController:
     async def pull_and_recreate(self, container_name: str) -> str:
         """Pull latest image and recreate container. Returns a status message.
 
-        The original is never deleted until its replacement is running:
-        1. Refuse, before touching anything, if inspect shows settings the
-           extractor cannot carry (a silent drop is worse than no update) or
-           AutoRemove (stopping a --rm container deletes the rollback).
-        2. Pull the new image (no changes to the running container).
+        The original is never deleted until its replacement has stayed up:
+        1. Refuse, before touching anything, if the container follows no tag
+           (digest-pinned, or run by an untagged or ambiguous image ID), if
+           inspect shows settings the extractor cannot carry (a silent drop
+           is worse than no update) or AutoRemove (stopping a --rm container
+           deletes the rollback).
+        2. Pull the configured reference (no changes to the running container).
         3. Stop the original and rename it aside.
         4. Create the replacement by low-level ID (primary network endpoint
            included), check it kept the daemon-filled paths, join every
            secondary network, then start it. Each step that fails leaves a
            known container ID to remove, never a half-made one holding the name.
-        5. On any failure, a missed network included: remove only the
-           replacement this call created, by ID, rename the original back and
-           start it. Its networks, volumes and anonymous volumes were never
-           detached.
-        6. On success, remove the original.
+        5. Watch it: healthy if it has a healthcheck, otherwise running with
+           the same StartedAt and restart count for a stable window.
+        6. On any failure, a missed network or a replacement that exits,
+           restarts or goes unhealthy included: remove only the replacement
+           this call created, by ID, rename the original back and start it.
+           Its networks, volumes and anonymous volumes were never detached.
+        7. On success, remove the original. A replacement still starting at
+           the deadline is left running and the original is kept, stopped.
         """
-        try:
-            def _get_container_info() -> tuple[Any, str, str | None]:
-                container = self.docker_client.containers.get(container_name)
-                try:
-                    img = container.image
-                    if img is not None:
-                        image_name = img.tags[0] if img.tags else (img.id or "unknown")
-                        old_image_id: str | None = img.id
-                    else:
-                        image_name = container.attrs.get("Config", {}).get("Image", "unknown")
-                        old_image_id = None
-                except docker.errors.ImageNotFound:
-                    image_name = container.attrs.get("Config", {}).get("Image", "unknown")
-                    old_image_id = None
-                return container, image_name, old_image_id
+        lock = self._pull_locks.setdefault(container_name, asyncio.Lock())
+        if lock.locked():
+            return (
+                f"⏳ {container_name} is already being updated. "
+                f"Wait for that to finish before pulling again."
+            )
+        async with lock:
+            return await self._pull_and_recreate(container_name)
 
-            container, image_name, _old_image_id = await asyncio.to_thread(_get_container_info)
+    async def _await_replacement(self, api: Any, new_id: str) -> tuple[str, str]:
+        """Watch a just-started replacement until it proves itself or fails.
+
+        Returns ``(verdict, detail)``: "ready", "failed" (detail says why),
+        "starting" (healthcheck still starting at the deadline) or "unknown"
+        (its state could not be read, so neither outcome is safe to assume).
+        """
+        began = time.monotonic()
+        health_deadline = began + self._healthy_timeout
+        stable_deadline = began + self._stable_seconds
+        baseline: tuple[Any, Any] | None = None
+        good_reads = 0
+        last_error = "no state reported"
+        while True:
+            try:
+                info = await asyncio.to_thread(api.inspect_container, new_id)
+            except Exception as e:
+                info = None
+                last_error = str(e)
+                logger.warning(f"Could not inspect the new container {new_id[:12]}: {e}")
+            state = info.get("State") if isinstance(info, dict) else None
+            now = time.monotonic()
+            if not isinstance(state, dict) or not isinstance(info, dict):
+                if now >= health_deadline:
+                    return "unknown", last_error
+                await asyncio.sleep(self._ready_poll_seconds)
+                continue
+
+            failure = _replacement_failure(state)
+            if failure:
+                return "failed", failure
+            # A restart policy brings a crashed container straight back, so
+            # "running" alone can hide a crash between two polls.
+            started = (state.get("StartedAt"), info.get("RestartCount"))
+            if baseline is None:
+                baseline = started
+            elif started != baseline:
+                return "failed", "the new container crashed and was restarted"
+            good_reads += 1
+
+            health = state.get("Health")
+            health_status = health.get("Status") if isinstance(health, dict) else None
+            if health_status and health_status != "none":
+                if health_status == "healthy":
+                    return "ready", ""
+                if now >= health_deadline:
+                    return "starting", ""
+            elif good_reads >= 2 and now >= stable_deadline:
+                return "ready", ""
+            await asyncio.sleep(self._ready_poll_seconds)
+
+    @staticmethod
+    async def _log_failed_replacement(api: Any, new_id: str, container_name: str) -> None:
+        """Keep the failed replacement's last output; removing it deletes its logs."""
+        try:
+            raw = await asyncio.to_thread(api.logs, new_id, tail=PULL_FAILED_LOG_TAIL_LINES)
+        except Exception as e:
+            logger.warning(f"Could not read the failed new {container_name}'s output: {e}")
+            return
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        logger.error(
+            f"Last output of the new {container_name} before it was removed:\n"
+            f"{redact_secrets(text.strip()) or '(no output)'}"
+        )
+
+    async def _pull_and_recreate(self, container_name: str) -> str:
+        try:
+            def _get_container_info() -> tuple[Any, PullTarget]:
+                container = self.docker_client.containers.get(container_name)
+                return container, container_pull_target(container)
+
+            container, target = await asyncio.to_thread(_get_container_info)
             attrs = container.attrs
+
+            if target.refusal:
+                logger.warning(f"Not pulling {container_name}: {target.refusal}")
+                emoji = "📌" if target.pinned else "❌"
+                return f"{emoji} Not updating {container_name}: {target.refusal}. Container unchanged."
+            image_name = target.reference
 
             if (attrs.get("HostConfig") or {}).get("AutoRemove"):
                 # Stopping a --rm container deletes it, so the original this
@@ -415,8 +623,12 @@ class ContainerController:
             # Step 2: Pull latest image BEFORE touching the running container
             logger.info(f"Pulling image for {container_name}: {image_name}")
             try:
+                # The tag is passed on its own and never empty: docker-py
+                # pulls every tag of a repository when asked to (all_tags).
                 await asyncio.wait_for(
-                    asyncio.to_thread(self.docker_client.images.pull, image_name),
+                    asyncio.to_thread(
+                        self.docker_client.images.pull, target.repository, tag=target.tag,
+                    ),
                     timeout=300,  # 5 minute timeout for image pulls
                 )
             except asyncio.TimeoutError:
@@ -473,8 +685,11 @@ class ContainerController:
 
             # Step 4: create the replacement.
             try:
+                # Created from the container's own reference ("app" stays "app",
+                # not "app:latest"), which the pull above just refreshed.
                 new_id = await asyncio.to_thread(
-                    _create_container_id, containers, image_name, container_name, run_config,
+                    _create_container_id, containers, target.configured, container_name,
+                    run_config,
                 )
             except Exception as create_err:
                 logger.error(f"Failed to create {container_name}: {create_err}", exc_info=True)
@@ -517,13 +732,42 @@ class ContainerController:
                 logger.error(f"New {container_name} failed to start: {start_err}", exc_info=True)
                 return await _discard_and_restore(new_id, "the new container would not start")
 
-            # Step 6: the replacement is running; drop the original.
+            # Step 5: start() returning only means the process was launched.
+            # One that exits a second later must not cost the user the rollback.
+            kept = f"\n⚠️ The old container is still there as `{backup_name}`; remove it when happy."
+            verdict, detail = await self._await_replacement(containers.client.api, new_id)
+            if verdict == "failed":
+                logger.error(f"New {container_name} did not stay up: {detail}")
+                await self._log_failed_replacement(containers.client.api, new_id, container_name)
+                return await _discard_and_restore(new_id, detail)
+            if verdict == "starting":
+                logger.warning(
+                    f"New {container_name} still starting after {self._healthy_timeout:.0f}s; "
+                    f"keeping {backup_name}"
+                )
+                return (
+                    f"⏳ {container_name} was recreated from {image_name} and is running, but its "
+                    f"health check still said starting after {self._healthy_timeout:.0f}s, "
+                    f"so the old container was not deleted." + kept
+                )
+            if verdict == "unknown":
+                logger.warning(
+                    f"Could not confirm the new {container_name} stays up ({detail}); "
+                    f"keeping {backup_name}"
+                )
+                return (
+                    f"⚠️ {container_name} was recreated from {image_name}, but the bot could not "
+                    f"read the new container's state to confirm it stays up, so the old "
+                    f"container was not deleted." + kept
+                )
+
+            # Step 7: the replacement stayed up; drop the original.
             leftover = ""
             try:
                 await asyncio.to_thread(container.remove)
             except Exception as rm_err:
                 logger.warning(f"Could not remove old {container_name} ({backup_name}): {rm_err}")
-                leftover = f"\n⚠️ The old container is still there as `{backup_name}`; remove it when happy."
+                leftover = kept
 
             logger.info(f"Recreated container: {container_name}")
             return f"✅ {container_name} updated (pulled {image_name} and recreated)" + leftover

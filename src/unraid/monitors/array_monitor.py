@@ -95,21 +95,34 @@ class ArrayMonitor:
         return self._availability
 
     async def start(self) -> None:
-        """Start the monitoring loop."""
+        """Run the monitoring loop until stop(). Wrap in a task from startup.
+
+        The loop runs in the caller's task, like every other monitor. It used
+        to run in a task of its own while start() returned at once, so the
+        task _BackgroundTasks tracked finished at boot and a crashed loop was
+        invisible to any_monitor_alive().
+        """
         if self._running:
             return
 
         self._running = True
-        self._task = asyncio.create_task(self._monitor_loop())
+        self._task = asyncio.current_task()
         logger.info("Array monitor started")
+        try:
+            await self._monitor_loop()
+        finally:
+            # A crashed loop reads as stopped, not as running with no polls.
+            self._running = False
+            self._task = None
 
     async def stop(self) -> None:
-        """Stop the monitoring loop."""
+        """Stop the monitoring loop, waking it if it is asleep between polls."""
         self._running = False
-        if self._task:
-            self._task.cancel()
+        task = self._task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
         logger.info("Array monitor stopped")

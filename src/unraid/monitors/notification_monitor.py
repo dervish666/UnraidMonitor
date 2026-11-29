@@ -21,6 +21,7 @@ from src.constants import (
     NOTIFICATION_MAX_PER_POLL,
 )
 from src.utils.json_store import atomic_write_json, load_json, log_rejected
+from src.utils.poll_health import PollHealth
 
 if TYPE_CHECKING:
     from src.alerts.server_mute_manager import ServerMuteManager
@@ -30,6 +31,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _IMPORTANCE_EMOJI = {"ALERT": "🔴", "WARNING": "⚠️", "INFO": "ℹ️"}
+
+# Not "server": that type carries the system Mute buttons, and a system mute
+# does not stop the relay (it holds only while system and array are both
+# muted), so those buttons silenced CPU alerts and left the relay talking.
+NOTIFICATION_ALERT_TYPE = "notification"
 
 
 def _importance_rank(importance: str) -> int:
@@ -99,6 +105,11 @@ class UnraidNotificationMonitor:
         # non-empty list re-primed on every restart when the feed was empty,
         # silently marking anything that arrived meanwhile as seen.
         self._primed = bool(self._seen) or bool(state_path and os.path.exists(state_path))
+        # Shown on /health. Kept out of the shared Unraid outage ladder on
+        # purpose: the relay is opt-in, and a feed that fails on its own
+        # (an API key without notification access) must not page "Unraid API
+        # unavailable, array state unknown" or hold back the ladder's recovery.
+        self.poll_health = PollHealth()
 
     @property
     def is_running(self) -> bool:
@@ -135,7 +146,9 @@ class UnraidNotificationMonitor:
             notifications = await self._client.get_notifications()
         except Exception as e:
             logger.error(f"Failed to fetch Unraid notifications: {e}")
+            self.poll_health.failed(e)
             return 0
+        self.poll_health.ok()
 
         # First run on a fresh install: record what's already there rather than
         # replaying a backlog of old notifications into the chat.
@@ -183,7 +196,7 @@ class UnraidNotificationMonitor:
                 sent = await self._on_alert(
                     title=self._format_title(notification),
                     message=self._format_message(notification),
-                    alert_type="server",
+                    alert_type=NOTIFICATION_ALERT_TYPE,
                 )
             except Exception as e:
                 logger.error(f"Failed to relay notification {notification.get('id')}: {e}")
@@ -205,7 +218,7 @@ class UnraidNotificationMonitor:
                         f"{overflow} further notification(s) are queued and will follow "
                         f"over the next few polls. The Unraid web UI has them all now."
                     ),
-                    alert_type="server",
+                    alert_type=NOTIFICATION_ALERT_TYPE,
                 )
             except Exception as e:
                 logger.error(f"Failed to send notification overflow notice: {e}")

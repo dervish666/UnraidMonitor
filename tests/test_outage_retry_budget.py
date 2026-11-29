@@ -122,7 +122,7 @@ async def test_unhealthy_retry_pass_stops_at_first_failed_send(tmp_path):
     """Round 4 review: the sibling pass still spent one Telegram ladder per held container."""
     monitor, bot = _docker_monitor(tmp_path)
     monitor.state_manager.get = MagicMock(  # type: ignore[method-assign]
-        return_value=MagicMock(health="unhealthy"),
+        return_value=MagicMock(health="unhealthy", status="running"),
     )
     bot.down = True
     for i in range(4):
@@ -169,7 +169,7 @@ async def test_one_failed_send_ends_the_whole_retry_pass(tmp_path):
     bot.down = True
     await _pump(monitor, [_die_event("app")])
     monitor.state_manager.get = MagicMock(  # type: ignore[method-assign]
-        return_value=MagicMock(health="unhealthy"),
+        return_value=MagicMock(health="unhealthy", status="running"),
     )
     await monitor._handle_health_event({"Actor": {"Attributes": {"name": "web"}}})
     await on_error("sonarr", "ERROR connection refused")

@@ -277,6 +277,16 @@ def parse_int(text: str) -> int | None:
 
 
 _CUT_MARK = "…"
+CALLBACK_DATA_LIMIT = 64  # bytes of UTF-8; Telegram rejects the whole message above it
+
+
+def _cut_bytes(text: str, limit: int) -> str:
+    """The longest prefix of *text* within *limit* UTF-8 bytes (never splits a character)."""
+    return text.encode("utf-8")[:max(limit, 0)].decode("utf-8", errors="ignore")
+
+
+def _nbytes(text: str) -> int:
+    return len(text.encode("utf-8"))
 
 
 def fit_callback(prefix: str, name: str, suffix: str = "") -> str:
@@ -289,43 +299,54 @@ def fit_callback(prefix: str, name: str, suffix: str = "") -> str:
     to make an alert or picker fail to send at all.
     """
     full = f"{prefix}{name}{suffix}"
-    if len(full.encode("utf-8")) <= 64:
+    if _nbytes(full) <= CALLBACK_DATA_LIMIT:
         return full
-    room = 64 - len(prefix.encode()) - len(suffix.encode()) - len(_CUT_MARK.encode())
-    cut = name.encode("utf-8")[:max(room, 0)].decode("utf-8", errors="ignore")
-    return f"{prefix}{cut}{_CUT_MARK}{suffix}"
+    room = CALLBACK_DATA_LIMIT - _nbytes(prefix) - _nbytes(suffix) - _nbytes(_CUT_MARK)
+    data = f"{prefix}{_cut_bytes(name, room)}{_CUT_MARK}{suffix}"
+    # Only a fixed part over 64 bytes on its own gets here: a coding error,
+    # but a cut button still beats an alert Telegram refuses to deliver.
+    return _cut_bytes(data, CALLBACK_DATA_LIMIT)
+
+
+# What an Ignore Similar button keeps of the error preview before it starts
+# cutting the container name instead. After the recent-error buffer ages out
+# the preview is the ignore pattern itself, so a few bytes would ignore far
+# more than the user picked.
+_MIN_PREVIEW_BYTES = 24
+
+
+def fit_name_and_text(prefix: str, name: str, text: str) -> str:
+    """``prefix + name + ":" + text`` within 64 bytes, for the Ignore Similar button.
+
+    The text is cut first, down to ``_MIN_PREVIEW_BYTES``; past that the name
+    is cut too (marked with "…" for ``resolve_cut_name()``). Each cut part ends
+    in "…". The handler splits on the first colon after the prefix, so the
+    name must not contain one; Docker names cannot.
+    """
+    full = f"{prefix}{name}:{text}"
+    if _nbytes(full) <= CALLBACK_DATA_LIMIT:
+        return full
+    budget = CALLBACK_DATA_LIMIT - _nbytes(prefix) - 1  # the separating colon
+    keep_text = min(_nbytes(text), _MIN_PREVIEW_BYTES)
+    if _nbytes(name) > budget - keep_text:
+        name = _cut_bytes(name, budget - keep_text - _nbytes(_CUT_MARK)) + _CUT_MARK
+    room = budget - _nbytes(name)
+    if _nbytes(text) > room:
+        text = _cut_bytes(text, room - _nbytes(_CUT_MARK)) + _CUT_MARK
+    return _cut_bytes(f"{prefix}{name}:{text}", CALLBACK_DATA_LIMIT)
 
 
 def resolve_cut_name(value: str, candidates: Iterable[str]) -> str | None:
     """The candidate a (possibly cut) callback name refers to, or None.
 
     An exact name must be a candidate. A cut name ("abc…") resolves only when
-    exactly one candidate starts with it.
+    exactly one candidate starts with it. A candidate equal to the stem is not
+    one: a name that short would have fit uncut, so "sonarr…" can only mean a
+    longer name such as "sonarr-4k-anime", never "sonarr" itself.
     """
     names = list(candidates)
     if not value.endswith(_CUT_MARK):
         return value if value in names else None
     stem = value[: -len(_CUT_MARK)]
-    matches = [n for n in names if n.startswith(stem)]
+    matches = [n for n in names if n.startswith(stem) and n != stem]
     return matches[0] if len(matches) == 1 else None
-
-
-def truncate_callback_data(prefix: str, data: str) -> str:
-    """Build callback_data that fits within Telegram's 64-byte UTF-8 limit.
-
-    Args:
-        prefix: The callback prefix including trailing separator (e.g. "restart:").
-        data: The data portion (e.g. container name).
-
-    Returns:
-        Combined string truncated to fit 64 UTF-8 bytes.
-    """
-    combined = f"{prefix}{data}"
-    encoded = combined.encode("utf-8")
-    if len(encoded) <= 64:
-        return combined
-    # Truncate data to fit, leaving room for ellipsis
-    suffix = "…"
-    max_data_bytes = 64 - len(prefix.encode("utf-8")) - len(suffix.encode("utf-8"))
-    truncated = data.encode("utf-8")[:max_data_bytes].decode("utf-8", errors="ignore")
-    return f"{prefix}{truncated}{suffix}"

@@ -3,14 +3,14 @@ import logging
 import signal
 import sys
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import anthropic
 import docker
 from aiogram import Dispatcher
 
 from src.config import AppConfig, Settings, describe_settings_error, unknown_env_file_keys
-from src.constants import DEFAULT_HAIKU_MODEL
+from src.constants import DEFAULT_HAIKU_MODEL, LLM_REQUEST_TIMEOUT_SECONDS
 from src.alerts.manager import ChatIdStore
 from src.bot.telegram_bot import create_bot, create_dispatcher, register_setup_wizard
 from src.bot.setup_wizard import SetupWizard
@@ -19,12 +19,50 @@ from src.restart import restart_after_monitors_died, restart_bot
 from src.startup import start_monitoring
 from src.utils.heartbeat import heartbeat_loop
 
+if TYPE_CHECKING:
+    from src.services.llm.provider import LLMProvider
+
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+def build_wizard_provider(settings: Settings, data_dir: str = "data") -> "LLMProvider | None":
+    """The provider the setup wizard classifies containers with, or None.
+
+    Built through ProviderRegistry so the family name "haiku" resolves to a
+    real model id. The wizard used to hand "haiku" itself to AnthropicProvider;
+    the Messages API refused it on every run and classification quietly fell
+    back to name patterns. The registry also brings OpenAI-only setups in, and
+    honours a model the user already picked with /model.
+    """
+    import openai
+
+    from src.services.llm.registry import ProviderRegistry
+
+    anthropic_client = None
+    openai_client = None
+    if settings.anthropic_api_key:
+        anthropic_client = anthropic.AsyncAnthropic(
+            api_key=settings.anthropic_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+        )
+    if settings.openai_api_key:
+        openai_client = openai.AsyncOpenAI(
+            api_key=settings.openai_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+        )
+    if anthropic_client is None and openai_client is None:
+        return None
+    registry = ProviderRegistry(
+        anthropic_client=anthropic_client,
+        openai_client=openai_client,
+        default_model=DEFAULT_HAIKU_MODEL,
+        data_dir=data_dir,
+    )
+    # Classification is the same kind of cheap one-shot job as pattern analysis.
+    return registry.get_provider("pattern_analyzer")
 
 
 _shutting_down = False
@@ -73,13 +111,7 @@ async def main() -> None:
         monitor=False,
     )
 
-    wizard_provider = None
-    if settings.anthropic_api_key:
-        from src.services.llm.anthropic_provider import AnthropicProvider
-        _wizard_anthropic_client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
-        wizard_provider = AnthropicProvider(
-            client=_wizard_anthropic_client, model=DEFAULT_HAIKU_MODEL
-        )
+    wizard_provider = build_wizard_provider(settings)
 
     if first_run:
         logger.info("No config.yaml found -- starting setup wizard")

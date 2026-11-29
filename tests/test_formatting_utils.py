@@ -14,7 +14,9 @@ from src.utils.formatting import (
     truncate_message,
     format_mute_expiry,
     extract_container_from_alert,
-    truncate_callback_data,
+    fit_callback,
+    fit_name_and_text,
+    resolve_cut_name,
     format_bytes,
     format_uptime,
     _strip_markdown,
@@ -343,44 +345,64 @@ class TestExtractContainerFromAlert:
         assert extract_container_from_alert("🖥️ SERVER ALERT: Memory Critical\n\nAt 96%") is None
 
 
-class TestTruncateCallbackData:
-    """Tests for truncate_callback_data (F1)."""
+class TestFitCallback:
+    """fit_callback keeps every button within Telegram's 64-byte limit."""
 
     def test_short_data_unchanged(self):
-        result = truncate_callback_data("restart:", "plex")
-        assert result == "restart:plex"
+        assert fit_callback("restart:", "plex") == "restart:plex"
 
-    def test_within_64_bytes(self):
-        result = truncate_callback_data("mute:", "container:3600")
-        assert result == "mute:container:3600"
+    def test_suffix_kept_when_the_name_is_cut(self):
+        result = fit_callback("res_limit:", "a" * 100, ":memory:85")
         assert len(result.encode("utf-8")) <= 64
+        assert result.endswith("…:memory:85")
 
-    def test_long_name_truncated(self):
-        long_name = "a" * 100
-        result = truncate_callback_data("restart:", long_name)
+    def test_unicode_name_cut_on_a_character_boundary(self):
+        result = fit_callback("r:", "\U0001f600" * 20)  # 80 bytes of emoji
         assert len(result.encode("utf-8")) <= 64
-        assert result.endswith("…")
-
-    def test_unicode_name_truncated_safely(self):
-        # Multi-byte chars should not be broken mid-character
-        unicode_name = "\U0001f600" * 20  # 80 bytes of emoji
-        result = truncate_callback_data("r:", unicode_name)
-        assert len(result.encode("utf-8")) <= 64
-        # Should be valid UTF-8
         result.encode("utf-8").decode("utf-8")
 
     def test_exact_64_bytes(self):
-        # prefix "x:" is 2 bytes, so data can be 62 bytes
         data = "a" * 62
-        result = truncate_callback_data("x:", data)
-        assert result == "x:" + data
-        assert len(result.encode("utf-8")) == 64
+        assert fit_callback("x:", data) == "x:" + data
 
     def test_one_over_64_bytes(self):
-        data = "a" * 63
-        result = truncate_callback_data("x:", data)
+        result = fit_callback("x:", "a" * 63)
         assert len(result.encode("utf-8")) <= 64
         assert result.endswith("…")
+
+    def test_oversized_fixed_part_still_fits(self):
+        """The old helper let the slice go negative and kept most of the data."""
+        result = fit_callback("p" * 70 + ":", "plex")
+        assert len(result.encode("utf-8")) <= 64
+
+
+class TestFitNameAndText:
+    """The Ignore Similar layout: the preview is cut before the name."""
+
+    PREFIX = "ignore_similar:"
+
+    def test_fits_whole(self):
+        assert fit_name_and_text(self.PREFIX, "plex", "boom") == "ignore_similar:plex:boom"
+
+    def test_short_name_keeps_whole_name(self):
+        result = fit_name_and_text(self.PREFIX, "sonarr", "E" * 200)
+        assert result.startswith("ignore_similar:sonarr:")
+        assert result.endswith("…")
+        assert len(result.encode("utf-8")) <= 64
+
+    def test_long_name_is_cut_and_still_resolves(self):
+        name = "n" * 60
+        result = fit_name_and_text(self.PREFIX, name, "ERROR: disk on fire, please help")
+        assert len(result.encode("utf-8")) <= 64
+        _, cut_name, preview = result.split(":", 2)
+        assert resolve_cut_name(cut_name, [name, "plex"]) == name
+        # The preview keeps enough to mean something.
+        assert len(preview.removesuffix("…").encode("utf-8")) >= 20
+
+    def test_multibyte_text_cut_on_a_character_boundary(self):
+        result = fit_name_and_text(self.PREFIX, "n" * 40, "é" * 60)
+        assert len(result.encode("utf-8")) <= 64
+        result.encode("utf-8").decode("utf-8")
 
 
 class TestFormatBytes:

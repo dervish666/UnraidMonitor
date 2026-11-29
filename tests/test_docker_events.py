@@ -367,7 +367,7 @@ async def test_unhealthy_opted_in_calls_healer_and_skips_alert():
     healer = MagicMock(); healer.is_enabled.return_value = True; healer.heal = AsyncMock()
     mon.set_auto_healer(healer)
     await mon._handle_health_event({"Actor": {"Attributes": {"name": "radarr"}}, "_alert_type": "health"})
-    healer.heal.assert_awaited_once_with("radarr")
+    healer.heal.assert_awaited_once_with("radarr", notify=True)
     alert.send_health_alert.assert_not_awaited()
 
 

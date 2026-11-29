@@ -15,6 +15,8 @@ from typing import Callable, Awaitable, Iterable, TYPE_CHECKING
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.exceptions import TelegramBadRequest
 
+from src.utils.formatting import escape_markdown, safe_reply
+
 if TYPE_CHECKING:
     from src.services.llm.registry import ProviderRegistry
 
@@ -43,6 +45,22 @@ def _resolve_model(value: str, model_ids: Iterable[str]) -> str | None:
     if value.startswith("#"):
         return next((m for m in ids if _model_key(m) == value), None)
     return value if value in ids else None
+
+
+def _canonical_model(registry: "ProviderRegistry", value: str) -> str:
+    """The model id as its provider spells it, else *value* as typed.
+
+    Ollama tags are case-sensitive (hf.co/org/model-GGUF:Q4_K_M); lowercasing
+    every argument broke the lookup that says whether a model supports tools.
+    Family names and Anthropic/OpenAI ids are lowercase and are listed by the
+    registry, so a typed "Sonnet" still lands on "sonnet".
+    """
+    models = [m.id for p in registry.get_available_providers() for m in p.available_models]
+    if value in models:
+        return value
+    lowered = value.lower()
+    matches = [m for m in models if m.lower() == lowered]
+    return matches[0] if len(matches) == 1 else value
 
 
 # Maps user-facing feature names to internal registry keys
@@ -100,10 +118,10 @@ def model_command(registry: "ProviderRegistry") -> Callable[[Message], Awaitable
         # /model <feature> <model|default>
         if len(args) >= 2 and args[0].lower() in _FEATURE_ALIASES:
             feature_key = _FEATURE_ALIASES[args[0].lower()]
-            model_arg = args[1].lower()
+            model_arg = _canonical_model(registry, args[1])
             label = _FEATURE_DISPLAY[feature_key]
 
-            if model_arg == "default":
+            if model_arg.lower() == "default":
                 removed = registry.clear_feature_model(feature_key)
                 if removed:
                     msg = f"↩️ *{label}* reset to global default"
@@ -125,12 +143,12 @@ def model_command(registry: "ProviderRegistry") -> Callable[[Message], Awaitable
 
         # /model <model> — set global default directly
         if len(args) == 1 and args[0].lower() not in _FEATURE_ALIASES:
-            model_arg = args[0]
+            model_arg = _canonical_model(registry, args[0])
             providers = registry.get_available_providers()
             # Try to detect which provider serves this model
             for p in providers:
                 model_ids = {m.id for m in p.available_models}
-                if model_arg.lower() in model_ids or model_arg in model_ids:
+                if model_arg in model_ids:
                     registry.set_model(p.name, model_arg)
                     current = registry.get_current_model()
                     resolved = current[1] if current else model_arg
@@ -147,10 +165,13 @@ def model_command(registry: "ProviderRegistry") -> Callable[[Message], Awaitable
             elif model_arg.startswith("gpt-") or model_arg.startswith("o1") or model_arg.startswith("o3"):
                 registry.set_model("openai", model_arg)
             else:
-                await message.answer(
-                    f"Unknown model `{model_arg}`\\. Use a family name "
-                    f"\\(sonnet, haiku, opus\\) or a full model ID\\.",
-                    parse_mode="MarkdownV2",
+                # Markdown V1 like the rest of the bot. This was the one
+                # MarkdownV2 reply, and with no fallback a model name holding
+                # a backtick or backslash failed the parse and the reply.
+                await safe_reply(
+                    message,
+                    f"Unknown model {escape_markdown(model_arg)}. Use a family name "
+                    "(sonnet, haiku, opus) or a full model ID.",
                 )
                 return
 

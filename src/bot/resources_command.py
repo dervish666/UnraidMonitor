@@ -3,10 +3,12 @@ from typing import Callable, Awaitable, TYPE_CHECKING
 from aiogram.types import Message
 from aiogram.enums import ChatAction
 
-from src.utils.formatting import truncate_message, safe_reply
+from src.bot.control_commands import resolve_container
+from src.utils.formatting import escape_markdown, truncate_message, safe_reply
 
 if TYPE_CHECKING:
     from src.monitors.resource_monitor import ResourceMonitor
+    from src.state import ContainerStateManager
 
 
 def format_progress_bar(percent: float, width: int = 16, max_percent: float = 100) -> str:
@@ -73,8 +75,14 @@ async def format_resources_summary(resource_monitor: "ResourceMonitor") -> str |
 
 def resources_command(
     resource_monitor: "ResourceMonitor",
+    state: "ContainerStateManager | None" = None,
 ) -> Callable[[Message], Awaitable[None]]:
-    """Factory for /resources command handler."""
+    """Factory for /resources command handler.
+
+    With *state*, a partial name resolves the way every other container
+    command does (/resources rad -> radarr). Without it the name went to
+    Docker as typed and anything short of the full name was "not found".
+    """
 
     async def handler(message: Message) -> None:
         text = message.text or ""
@@ -94,6 +102,12 @@ def resources_command(
         else:
             # Detailed view for specific container
             container_name = parts[1].strip()
+            if state is not None:
+                container, error = resolve_container(state, container_name)
+                if error or container is None:
+                    await safe_reply(message, error or "❌ No container found")
+                    return
+                container_name = container.name
             stats = await resource_monitor.get_container_stats(container_name)
 
             if stats is None:
@@ -110,7 +124,7 @@ def resources_command(
             cpu_bar = format_progress_bar(stats.cpu_percent, max_percent=cpu_max)
             mem_bar = format_progress_bar(stats.memory_percent)
 
-            response = f"""📊 *Resources: {stats.name}*
+            response = f"""📊 *Resources: {escape_markdown(stats.name)}*
 
 CPU:    {stats.cpu_percent:5.1f}% `{cpu_bar}` of {cpu_max}% ({stats.cpu_cores} cores, threshold: {cpu_threshold}%)
 Memory: {stats.memory_percent:5.1f}% `{mem_bar}` (threshold: {mem_threshold}%)

@@ -192,8 +192,14 @@ def make_server_alert_handler(
                     )])
             keyboard = InlineKeyboardMarkup(inline_keyboard=arr_buttons)
 
-        # Add mute and threshold buttons to CPU server alerts
-        if alert_type == "server" and title != "Memory Critical" and keyboard is None:
+        # Add mute and threshold buttons to CPU server alerts. srv_mute is only
+        # registered with a server mute manager, so without one the buttons
+        # would do nothing. Relayed Unraid notifications arrive as
+        # "notification" and get none: Unraid's feed is not muted by a system mute.
+        if (
+            alert_type == "server" and server_mute_manager is not None
+            and title != "Memory Critical" and keyboard is None
+        ):
             srv_buttons: list[list[InlineKeyboardButton]] = [
                 [
                     InlineKeyboardButton(text="🔇 Mute 1h", callback_data="srv_mute:60"),
@@ -337,14 +343,16 @@ def _remute_keyboard(
         prefix = _SERVER_MUTE_PREFIX.get(key)
         if prefix is None:
             return None
-    else:
-        # Minutes, not seconds -- mute_callback clamps rather than rejects, so
-        # 3600 here silently meant a 60-hour mute.
-        prefix = f"mute:{key}"
+        return InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔇 Re-mute 1h", callback_data=f"{prefix}:60"),
+            InlineKeyboardButton(text="🔇 Re-mute 24h", callback_data=f"{prefix}:1440"),
+        ]])
 
+    # Minutes, not seconds -- mute_callback clamps rather than rejects, so
+    # 3600 here silently meant a 60-hour mute.
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🔇 Re-mute 1h", callback_data=f"{prefix}:60"),
-        InlineKeyboardButton(text="🔇 Re-mute 24h", callback_data=f"{prefix}:1440"),
+        InlineKeyboardButton(text="🔇 Re-mute 1h", callback_data=fit_callback("mute:", key, ":60")),
+        InlineKeyboardButton(text="🔇 Re-mute 24h", callback_data=fit_callback("mute:", key, ":1440")),
     ]])
 
 

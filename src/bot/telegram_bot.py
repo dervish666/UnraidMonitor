@@ -253,6 +253,7 @@ def _register_ignore_commands(
     ignore_manager: "IgnoreManager",
     recent_errors_buffer: "RecentErrorsBuffer",
     pattern_analyzer: "PatternAnalyzer | None",
+    state: ContainerStateManager | None = None,
 ) -> None:
     """Register /ignore and /ignores commands with selection callbacks."""
     selection_state = IgnoreSelectionState()
@@ -268,7 +269,10 @@ def _register_ignore_commands(
     )
     dp.callback_query.register(ignore_cancel_callback(selection_state), F.data == "ign_cancel")
     dp.callback_query.register(
-        ignore_similar_callback(ignore_manager, pattern_analyzer, recent_errors_buffer),
+        ignore_similar_callback(
+            ignore_manager, pattern_analyzer, recent_errors_buffer,
+            state.get_all_names if state else None,
+        ),
         F.data.startswith("ignore_similar:"),
     )
 
@@ -294,7 +298,9 @@ def _register_unraid_commands(
     if server_mute_manager is not None:
         dp.callback_query.register(ups_mute_callback(server_mute_manager), F.data.startswith("ups_mute:"))
         dp.message.register(mute_server_command(server_mute_manager), Command("mute-server"))
-        dp.message.register(unmute_server_command(server_mute_manager), Command("unmute-server"))
+        dp.message.register(
+            unmute_server_command(server_mute_manager, array_monitor, ups_monitor), Command("unmute-server"),
+        )
         dp.callback_query.register(server_mute_callback(server_mute_manager), F.data.startswith("srv_mute:"))
 
     if server_mute_manager is not None and unraid_config is not None:
@@ -367,6 +373,7 @@ def _register_manage_commands(
     unraid_config: "UnraidConfig | None" = None,
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    array_monitor: "ArrayMonitor | None" = None,
 ) -> None:
     """Register /manage dashboard command and all its sub-callbacks."""
     dp.message.register(manage_command(unraid_system_monitor), Command("manage"))
@@ -382,7 +389,9 @@ def _register_manage_commands(
     )
     dp.callback_query.register(manage_delete_ignore_callback(ignore_manager), F.data.startswith("mdi:"))
     dp.callback_query.register(
-        manage_delete_mute_callback(mute_manager, server_mute_manager, array_mute_manager),
+        manage_delete_mute_callback(
+            mute_manager, server_mute_manager, array_mute_manager, array_monitor, ups_monitor,
+        ),
         F.data.startswith("mdm:"),
     )
 
@@ -508,10 +517,10 @@ def register_commands(
         dp.callback_query.register(diag_details_callback(diagnostic_service), F.data.startswith("diag_details:"))
 
         if resource_monitor is not None:
-            dp.message.register(resources_command(resource_monitor), Command("resources"))
+            dp.message.register(resources_command(resource_monitor, state), Command("resources"))
 
         if ignore_manager is not None and recent_errors_buffer is not None:
-            _register_ignore_commands(dp, ignore_manager, recent_errors_buffer, pattern_analyzer)
+            _register_ignore_commands(dp, ignore_manager, recent_errors_buffer, pattern_analyzer, state)
 
         # Alert action button callbacks
         dp.callback_query.register(restart_callback(state, controller), F.data.startswith("restart:"))
@@ -526,8 +535,8 @@ def register_commands(
 
         if resource_config is not None:
             cpu_cores = host_cpu_cores(docker_client)
-            dp.callback_query.register(raise_limit_callback(resource_config, cpu_cores), F.data.startswith("res_limit:"))
-            dp.callback_query.register(set_limit_callback(resource_config), F.data.startswith("res_set:"))
+            dp.callback_query.register(raise_limit_callback(resource_config, cpu_cores, state), F.data.startswith("res_limit:"))
+            dp.callback_query.register(set_limit_callback(resource_config, state), F.data.startswith("res_set:"))
 
         if mute_manager is not None:
             dp.message.register(mute_command(state, mute_manager), Command("mute"))
@@ -553,6 +562,7 @@ def register_commands(
                 unraid_config=unraid_config,
                 nut_config=nut_config,
                 ups_monitor=ups_monitor,
+                array_monitor=array_monitor,
             )
 
         if registry is not None:

@@ -271,8 +271,11 @@ class TestPullAndRecreate:
         assert "not found" in result.lower()
 
     @pytest.mark.asyncio
-    async def test_uses_image_id_when_no_tags(self):
-        """When image has no tags, use image.id as the image name."""
+    async def test_refuses_when_no_tags(self):
+        """No Config.Image and no tag: there is no name to pull, so nothing is touched.
+
+        Pulling the image ID asked the registry for a repository called "sha256".
+        """
         from src.services.container_control import ContainerController
 
         mock_image = MagicMock()
@@ -293,7 +296,9 @@ class TestPullAndRecreate:
 
         result = await controller.pull_and_recreate("myapp")
 
-        mock_client.images.pull.assert_called_once_with("sha256:abc123")
+        assert "no name to pull" in result and "Container unchanged" in result
+        mock_client.images.pull.assert_not_called()
+        mock_container.stop.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +338,7 @@ class TestAlertManagerProxy:
             )
 
             MockAlertManager.assert_called_with(
-                mock_bot, 12345, error_display_max_chars=200
+                mock_bot, 12345, error_display_max_chars=200, cooldown_seconds=900
             )
             mock_mgr_instance.send_crash_alert.assert_called_once_with(
                 container_name="radarr",

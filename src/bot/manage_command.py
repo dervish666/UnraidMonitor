@@ -12,7 +12,9 @@ from src.constants import (
 from src.utils.formatting import escape_markdown, fit_callback, format_mute_expiry, resolve_cut_name, safe_edit
 from src.bot.commands import format_status_summary
 from src.bot.resources_command import format_resources_summary
-from src.bot.unraid_commands import format_server_brief, format_server_detailed, format_disks
+from src.bot.unraid_commands import (
+    format_disks, format_server_brief, format_server_detailed, rearm_unmuted,
+)
 
 from src.alerts.base_mute_manager import save_note_of
 from src.alerts.ignore_manager import ignore_key
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
     )
     from src.monitors.image_update_monitor import ImageUpdateMonitor
     from src.nut.monitor import UpsMonitor
+    from src.unraid.monitors.array_monitor import ArrayMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,15 @@ def _build_manage_keyboard() -> InlineKeyboardMarkup:
 def _back_button() -> list[InlineKeyboardButton]:
     """Return a row with a Back button pointing to manage dashboard."""
     return [InlineKeyboardButton(text="⬅️ Back", callback_data="manage:back")]
+
+
+def _back_only() -> InlineKeyboardMarkup:
+    """A lone Back button, for a panel that has nothing else to offer.
+
+    Editing without reply_markup drops the dashboard's keyboard, so an empty
+    list used to leave the user on a message with no way back.
+    """
+    return InlineKeyboardMarkup(inline_keyboard=[_back_button()])
 
 
 def _panel_keyboard(section: str) -> InlineKeyboardMarkup:
@@ -233,6 +245,7 @@ def manage_ignores_callback(
                     callback.message,
                     "No runtime ignores configured.\n\n"
                     "Use the 🔇 Ignore Similar button on alerts or /ignore to add some.",
+                    reply_markup=_back_only(),
                 )
             return
 
@@ -310,7 +323,11 @@ def manage_ignores_container_callback(
         if not ignores:
             await callback.answer("No ignores found")
             if callback.message:
-                await safe_edit(callback.message, f"No runtime ignores for {escape_markdown(container)}.")
+                await safe_edit(
+                    callback.message,
+                    f"No runtime ignores for {escape_markdown(container)}.",
+                    reply_markup=_back_only(),
+                )
             return
 
         text, keyboard = _build_ignore_detail_keyboard(container, ignores)
@@ -348,11 +365,10 @@ def manage_delete_ignore_callback(
 
             if callback.message:
                 if not ignores:
-                    keyboard = InlineKeyboardMarkup(inline_keyboard=[_back_button()])
                     await safe_edit(
                         callback.message,
                         f"All ignores cleared for {escape_markdown(container)}.",
-                        reply_markup=keyboard,
+                        reply_markup=_back_only(),
                     )
                 else:
                     text, keyboard = _build_ignore_detail_keyboard(container, ignores)
@@ -375,7 +391,7 @@ def _build_mutes_keyboard(
         buttons.append([
             InlineKeyboardButton(
                 text=f"❌ {display[:40]}",
-                callback_data=f"mdm:{mute_type}:{key}",
+                callback_data=fit_callback(f"mdm:{mute_type}:", key),
             )
         ])
 
@@ -422,7 +438,7 @@ def manage_mutes_callback(
         if not mutes:
             await callback.answer("No active mutes")
             if callback.message:
-                await safe_edit(callback.message, "No active mutes to manage.")
+                await safe_edit(callback.message, "No active mutes to manage.", reply_markup=_back_only())
             return
 
         text, keyboard = _build_mutes_keyboard(mutes)
@@ -438,8 +454,15 @@ def manage_delete_mute_callback(
     mute_manager: "MuteManager",
     server_mute_manager: "ServerMuteManager | None",
     array_mute_manager: "ServerMuteManager | None",
+    array_monitor: "ArrayMonitor | None" = None,
+    ups_monitor: "UpsMonitor | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for delete mute button callback (mdm:{mute_type}:{key})."""
+    """Factory for delete mute button callback (mdm:{mute_type}:{key}).
+
+    A container key may be cut to fit the button; it resolves against the
+    active container mutes. Lifting an array or UPS mute re-arms its monitor,
+    exactly like /unmute-array and /unmute-server.
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         data = callback.data or ""
@@ -456,21 +479,24 @@ def manage_delete_mute_callback(
         label = ""
         owner: object = None
 
+        store = server_mute_manager or array_mute_manager
         if mute_type == "container":
-            success = mute_manager.remove_mute(key)
-            label, owner = key, mute_manager
+            container = resolve_cut_name(key, [name for name, _ in mute_manager.get_active_mutes()])
+            if container is not None:
+                success = mute_manager.remove_mute(container)
+                label, owner = container, mute_manager
         elif mute_type == "server" and server_mute_manager:
             success = server_mute_manager.unmute_system()
             label, owner = "System alerts", server_mute_manager
-        elif mute_type == "array" and (server_mute_manager or array_mute_manager):
-            owner = server_mute_manager or array_mute_manager
-            success = owner.unmute_array()  # type: ignore[union-attr]
-            label = "Array alerts"
+        elif mute_type == "array" and store is not None:
+            success = store.unmute_array()
+            label, owner = "Array alerts", store
         elif mute_type == "ups" and server_mute_manager:
             success = server_mute_manager.unmute_ups()
             label, owner = "UPS alerts", server_mute_manager
 
         if success:
+            rearm_unmuted((mute_type,), array_monitor, ups_monitor)
             note = save_note_of(owner).strip()
             if note:
                 await callback.answer(f"Unmuted {label}. {note}", show_alert=True)
@@ -482,17 +508,12 @@ def manage_delete_mute_callback(
 
             if callback.message:
                 if not mutes:
-                    keyboard = InlineKeyboardMarkup(inline_keyboard=[_back_button()])
-                    await safe_edit(
-                        callback.message,
-                        "All mutes cleared.",
-                        reply_markup=keyboard,
-                    )
+                    await safe_edit(callback.message, "All mutes cleared.", reply_markup=_back_only())
                 else:
                     text, keyboard = _build_mutes_keyboard(mutes)
                     await safe_edit(callback.message, text, reply_markup=keyboard)
         else:
-            await callback.answer("Failed to unmute")
+            await callback.answer("That mute is already gone. Reopen /manage for the current list.")
 
     return handler
 
@@ -943,8 +964,9 @@ def _toggle_in_picker(
         if isinstance(callback.message, Message):
             try:
                 await callback.message.edit_reply_markup(reply_markup=keyboard)
-            except Exception:
-                pass
+            except Exception as e:
+                # The toggle is held either way; the user just sees the old ticks.
+                logger.debug(f"Could not redraw the {list_label} picker: {e}")
 
     return handler
 

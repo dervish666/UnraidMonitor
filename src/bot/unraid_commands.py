@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any, Callable, Awaitable, TYPE_CHECKING
+from typing import Any, Callable, Awaitable, Iterable, TYPE_CHECKING
 
 from aiogram.types import Message
 from aiogram.enums import ChatAction
@@ -17,8 +17,29 @@ if TYPE_CHECKING:
     from src.unraid.monitors.system_monitor import UnraidSystemMonitor
     from src.unraid.monitors.array_monitor import ArrayMonitor
     from src.alerts.server_mute_manager import ServerMuteManager
+    from src.nut.monitor import UpsMonitor
 
 logger = logging.getLogger(__name__)
+
+
+def rearm_unmuted(
+    categories: Iterable[str],
+    array_monitor: "ArrayMonitor | None" = None,
+    ups_monitor: "UpsMonitor | None" = None,
+) -> None:
+    """Re-arm the monitors of mute categories that were just lifted early.
+
+    The array and UPS monitors skip their checks while muted, so what they
+    remember is from before the mute: a disk that cooled and overheated
+    again, or a second power cut, during the mute matched the remembered
+    state and was never announced. Re-arming makes the next poll report
+    what is true now. Every early-unmute path calls this.
+    """
+    lifted = set(categories)
+    if "array" in lifted and array_monitor is not None:
+        array_monitor.clear_alert_state()
+    if "ups" in lifted and ups_monitor is not None:
+        ups_monitor.clear_alert_state()
 
 
 def format_boot_uptime(uptime_str: str) -> str:
@@ -234,11 +255,14 @@ def mute_server_command(
 
 def unmute_server_command(
     mute_manager: "ServerMuteManager",
+    array_monitor: "ArrayMonitor | None" = None,
+    ups_monitor: "UpsMonitor | None" = None,
 ) -> Callable[[Message], Awaitable[None]]:
     """Factory for /unmute-server command handler."""
 
     async def handler(message: Message) -> None:
         if mute_manager.unmute_server():
+            rearm_unmuted(("server", "array", "ups"), array_monitor, ups_monitor)
             await safe_reply(
                 message,
                 "🔔 *Unmuted all server alerts*\n\n"
@@ -299,8 +323,7 @@ def unmute_array_command(
 
     async def handler(message: Message) -> None:
         if mute_manager.unmute_array():
-            if array_monitor is not None:
-                array_monitor.clear_alert_state()
+            rearm_unmuted(("array",), array_monitor)
             await safe_reply(
                 message,
                 "🔔 *Unmuted array alerts*\n\n"

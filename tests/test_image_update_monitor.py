@@ -149,3 +149,78 @@ async def test_no_prune_when_container_list_fails(tmp_path):
 
     import json
     assert json.loads(state.read_text(encoding="utf-8")) == {"radarr": "sha256:new"}
+
+
+# -- The check follows the reference the container was run with ------------
+
+
+def _configured(name, image_ref, tags, repo_digests):
+    """A container whose inspect data names the reference it was run with."""
+    c = MagicMock()
+    c.name = name
+    c.attrs = {"Config": {"Image": image_ref}}
+    c.image.tags = tags
+    c.image.id = "sha256:" + "e" * 64
+    c.image.attrs = {"RepoDigests": repo_digests}
+    return c
+
+
+async def test_checks_the_configured_tag_not_the_images_first_tag():
+    """app:stable with local tags [app:edge, app:stable] was checked (and announced) as app:edge."""
+    client = MagicMock()
+    client.containers.list.return_value = [
+        _configured("app", "example/app:stable", ["example/app:edge", "example/app:stable"],
+                    ["example/app@sha256:old"]),
+    ]
+    client.images.get_registry_data.return_value = MagicMock(id="sha256:new")
+    mon, alert = _monitor(client)
+
+    await mon.check_once()
+
+    client.images.get_registry_data.assert_called_once_with("example/app:stable")
+    alert.send_update_alert.assert_awaited_once_with([("app", "example/app:stable")])
+
+
+async def test_untagged_reference_is_checked_as_latest():
+    client = MagicMock()
+    client.containers.list.return_value = [
+        _configured("radarr", "linuxserver/radarr", ["linuxserver/radarr:latest"],
+                    ["linuxserver/radarr@sha256:old"]),
+    ]
+    client.images.get_registry_data.return_value = MagicMock(id="sha256:new")
+    mon, alert = _monitor(client)
+
+    await mon.check_once()
+
+    client.images.get_registry_data.assert_called_once_with("linuxserver/radarr:latest")
+
+
+async def test_digest_pinned_container_is_never_announced():
+    """Pinned means no update; announcing one offered a Pull that would break the pin."""
+    client = MagicMock()
+    client.containers.list.return_value = [
+        _configured("db", "postgres@sha256:" + "a" * 64, ["postgres:16"],
+                    ["postgres@sha256:" + "a" * 64]),
+    ]
+    client.images.get_registry_data.return_value = MagicMock(id="sha256:newer")
+    mon, alert = _monitor(client)
+
+    await mon.check_once()
+
+    client.images.get_registry_data.assert_not_called()
+    alert.send_update_alert.assert_not_awaited()
+
+
+async def test_container_run_by_image_id_with_several_tags_is_skipped():
+    client = MagicMock()
+    client.containers.list.return_value = [
+        _configured("app", "sha256:" + "e" * 64, ["example/app:edge", "example/app:stable"],
+                    ["example/app@sha256:old"]),
+    ]
+    client.images.get_registry_data.return_value = MagicMock(id="sha256:new")
+    mon, alert = _monitor(client)
+
+    await mon.check_once()
+
+    client.images.get_registry_data.assert_not_called()
+    alert.send_update_alert.assert_not_awaited()

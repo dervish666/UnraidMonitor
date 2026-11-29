@@ -4,7 +4,6 @@ import asyncio
 import html
 import logging
 import os
-import re
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Awaitable, Any, Iterable, TYPE_CHECKING
 
@@ -28,7 +27,8 @@ from src.state import ContainerStateManager
 from src.services.container_control import ContainerController
 from src.bot.control_commands import build_confirmation
 from src.services.diagnostic import DiagnosticService
-from src.utils.formatting import validate_container_name, escape_markdown, truncate_callback_data, format_duration_minutes, format_bytes, safe_reply, resolve_cut_name
+from src.utils.formatting import validate_container_name, escape_markdown, extract_alert_container, fit_callback, format_duration_minutes, format_bytes, safe_reply, resolve_cut_name
+from src.bot.diagnose_command import diagnosis_keyboard
 from src.utils.sanitize import sanitize_logs_for_display
 from src.utils.telegram_format import markdown_to_telegram_html
 from src.services.docker_client import DockerClientLike
@@ -132,11 +132,13 @@ async def _parse_valued_callback(
 async def _parse_metric_callback(
     callback: CallbackQuery,
     default: int | None = None,
+    candidates: Callable[[], Iterable[str]] | None = None,
 ) -> tuple[str, str, int] | None:
     """Parse ``prefix:container_name:metric:value`` (metric: cpu|memory).
 
     A non-numeric value falls back to *default*, or answers "Invalid threshold
-    value" when *default* is None. Returns (name, metric, value) or None.
+    value" when *default* is None. A name cut to fit the button resolves
+    against *candidates*. Returns (name, metric, value) or None.
     """
     if not callback.data:
         return None
@@ -159,7 +161,7 @@ async def _parse_metric_callback(
     if len(prefix_parts) < 2:
         await callback.answer("Invalid callback data")
         return None
-    name = await _validate_and_resolve(callback, prefix_parts[1], None)
+    name = await _validate_and_resolve(callback, prefix_parts[1], None, candidates)
     if name is None:
         return None
     return name, metric, value
@@ -273,23 +275,16 @@ def logs_callback(
     return handler
 
 
-_ALERT_TYPE_PATTERNS = [
-    (re.compile(r"CONTAINER CRASHED", re.IGNORECASE), "Container crash alert"),
-    (re.compile(r"ERRORS IN", re.IGNORECASE), "Error alert (container still running with errors)"),
-    (re.compile(r"RESTART LOOP", re.IGNORECASE), "Restart loop alert"),
-    (re.compile(r"HIGH .+ USAGE", re.IGNORECASE), "High resource usage alert"),
-]
-
-
 def _extract_alert_context(message: Message | None) -> str:
-    """Extract what kind of alert triggered this diagnosis."""
+    """What kind of alert the Diagnose button sat under, for the prompt.
+
+    Uses the one shared alert pattern list. A private copy here missed the
+    unhealthy and auto-heal alerts, so a diagnosis started from those had no
+    "Triggered by" line.
+    """
     if not message or not message.text:
         return ""
-    text = message.text
-    for pattern, description in _ALERT_TYPE_PATTERNS:
-        if pattern.search(text):
-            return description
-    return ""
+    return extract_alert_container(message.text)[1]
 
 
 def diagnose_callback(
@@ -340,16 +335,14 @@ def diagnose_callback(
         # analysis is LLM Markdown; render the whole reply as Telegram HTML.
         response = (
             f"<b>Diagnosis: {html.escape(actual_name)}</b>\n\n"
-            f"{markdown_to_telegram_html(analysis)}\n\n"
-            f"<i>Want more details?</i>"
+            f"{markdown_to_telegram_html(analysis)}"
         )
 
-        if callback.message:
-            try:
-                await callback.message.answer(response, parse_mode="HTML")
-            except TelegramBadRequest:
-                plain_response = f"Diagnosis: {actual_name}\n\n{analysis}\n\nWant more details?"
-                await callback.message.answer(plain_response)
+        if isinstance(callback.message, Message):
+            await safe_reply(
+                callback.message, response, parse_mode="HTML",
+                reply_markup=diagnosis_keyboard(actual_name),
+            )
 
     return handler
 
@@ -720,6 +713,7 @@ async def _apply_threshold(
 def raise_limit_callback(
     resource_config: ResourceConfig,
     cpu_cores: int | None = None,
+    state: ContainerStateManager | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for 'Raise Limit' button — shows threshold options.
 
@@ -727,12 +721,14 @@ def raise_limit_callback(
         resource_config: Config the chosen threshold is written to.
         cpu_cores: Host core count, which sets the top of the CPU ladder
             (8 cores -> 800%). Falls back to this process's view of the host.
+        state: The names a cut container name resolves against.
     """
     cores = cpu_cores if cpu_cores and cpu_cores > 0 else (os.cpu_count() or 1)
+    known = state.get_all_names if state else None
 
     async def handler(callback: CallbackQuery) -> None:
         # Format: res_limit:container_name:metric:current_threshold
-        parsed = await _parse_metric_callback(callback, default=80)
+        parsed = await _parse_metric_callback(callback, default=80, candidates=known)
         if parsed is None:
             return
         container_name, metric, current_threshold = parsed
@@ -754,7 +750,7 @@ def raise_limit_callback(
             buttons.append([
                 InlineKeyboardButton(
                     text=f"{value}%",
-                    callback_data=truncate_callback_data("res_set:", f"{container_name}:{metric}:{value}"),
+                    callback_data=fit_callback("res_set:", container_name, f":{metric}:{value}"),
                 )
                 for value in options[i:i + 4]
             ])
@@ -762,7 +758,7 @@ def raise_limit_callback(
         # Reset to default option
         buttons.append([InlineKeyboardButton(
             text="↩️ Reset to default",
-            callback_data=truncate_callback_data("res_set:", f"{container_name}:{metric}:0"),
+            callback_data=fit_callback("res_set:", container_name, f":{metric}:0"),
         )])
 
         safe_name = escape_markdown(container_name)
@@ -787,12 +783,17 @@ def raise_limit_callback(
 
 def set_limit_callback(
     resource_config: ResourceConfig,
+    state: ContainerStateManager | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for applying a selected threshold."""
+    """Factory for applying a selected threshold.
+
+    *state* is the pool a cut container name resolves against.
+    """
+    known = state.get_all_names if state else None
 
     async def handler(callback: CallbackQuery) -> None:
         # Format: res_set:container_name:metric:value
-        parsed = await _parse_metric_callback(callback)
+        parsed = await _parse_metric_callback(callback, candidates=known)
         if parsed is None:
             return
         container_name, metric, value = parsed

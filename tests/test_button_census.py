@@ -1,0 +1,553 @@
+"""Census of every inline keyboard the bot renders, short name and long.
+
+For each button: callback_data fits Telegram's 64 bytes (one oversized button
+makes Telegram refuse the whole message, so the alert is lost), a real
+handler registered by register_commands() claims it (not the catch-all), and,
+when the button carries a container name, the real handler acts on the full
+name. A 60-character name used to break all three: ignore_similar: went to 92
+bytes, res_limit: lost its ":memory:85" suffix, and mdm: was never cut.
+"""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any, Awaitable, Callable
+from unittest.mock import AsyncMock, MagicMock
+
+import docker
+import pytest
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+
+from src.alerts.ignore_manager import IgnoreManager
+from src.alerts.manager import AlertManager, ChatIdStore
+from src.alerts.mute_manager import MuteManager
+from src.alerts.recent_errors import RecentErrorsBuffer
+from src.alerts.server_mute_manager import ServerMuteManager
+from src.bot.alert_callbacks import (
+    diagnose_callback,
+    logs_callback,
+    mem_kill_callback,
+    mem_restart_callback,
+    mem_restart_no_callback,
+    mem_restart_yes_callback,
+    mute_callback,
+    pull_callback,
+    raise_limit_callback,
+    restart_callback,
+    set_limit_callback,
+)
+from src.bot.commands import status_command
+from src.bot.control_commands import build_confirmation, create_ctrl_confirm_callback
+from src.bot.ignore_command import ignore_similar_callback
+from src.bot.manage_command import (
+    ContainerSelectionState,
+    feat_heal_open_callback,
+    feat_heal_toggle_callback,
+    feat_memres_open_callback,
+    feat_memres_toggle_callback,
+    manage_back_callback,
+    manage_command,
+    manage_delete_ignore_callback,
+    manage_delete_mute_callback,
+    manage_disks_callback,
+    manage_features_callback,
+    manage_ignores_callback,
+    manage_ignores_container_callback,
+    manage_mutes_callback,
+    manage_resources_callback,
+    manage_server_callback,
+    manage_status_callback,
+)
+from src.bot.telegram_bot import create_dispatcher, register_commands
+from src.config import (
+    AutoHealConfig,
+    ImageUpdatesConfig,
+    MemoryConfig,
+    NutConfig,
+    ResourceConfig,
+    UnraidConfig,
+)
+from src.models import ContainerInfo
+from src.monitor_callbacks import (
+    _expiry_notices,
+    make_ask_restart_handler,
+    make_memory_alert_handler,
+    make_server_alert_handler,
+)
+from src.state import ContainerStateManager
+from src.unraid.monitors.notification_monitor import NOTIFICATION_ALERT_TYPE
+from src.utils.formatting import escape_markdown
+
+SHORT = "sonarr"
+LONG = "binhex-qbittorrentvpn-wireguard-media-stack-primary-0001-xyz"
+# Shares a prefix with LONG, so a cut name has to be unique to resolve.
+NEIGHBOUR = "binhex-qbittorrentvpn"
+assert len(LONG) == 60
+
+Keyboard = InlineKeyboardMarkup | None
+
+
+# ---------------------------------------------------------------------------
+# The world: real state and managers, recording mocks for side effects
+# ---------------------------------------------------------------------------
+
+
+class World:
+    def __init__(self, tmp_path: Any, name: str) -> None:
+        self.name = name
+        self.state = ContainerStateManager()
+        for n in (name, NEIGHBOUR, "plex"):
+            self.state.update(ContainerInfo(n, "running", None, "img:latest", None))
+        self.mute_manager = MuteManager(json_path=str(tmp_path / f"mutes-{len(name)}.json"))
+        self.server_mutes = ServerMuteManager(json_path=str(tmp_path / f"srv-{len(name)}.json"))
+        self.ignore_manager = IgnoreManager({}, str(tmp_path / f"ignores-{len(name)}.json"))
+        self.recent_errors = RecentErrorsBuffer()
+        self.unraid_config = UnraidConfig(enabled=True, notifications_enabled=True)
+        self.resource_config = ResourceConfig()
+        self.memory_config = MemoryConfig(
+            enabled=True, warning_threshold=90, critical_threshold=95, safe_threshold=80,
+            kill_delay_seconds=60, stabilization_wait=180, priority_containers=[],
+            killable_containers=[name], restart_containers=[name],
+        )
+        self.auto_heal_config = AutoHealConfig(containers=[name])
+        self.nut_config = NutConfig()
+        self.image_updates_config = ImageUpdatesConfig()
+        self.memory_monitor = MagicMock()
+        self.memory_monitor.killed_containers = [name, "plex"]
+        self.controller = MagicMock()
+        self.controller.is_protected = MagicMock(return_value=True)
+
+    def dispatcher(self) -> Any:
+        dp = create_dispatcher(allowed_users=[1])
+        register_commands(
+            dp, self.state,
+            docker_client=MagicMock(),
+            protected_containers=[],
+            resource_monitor=MagicMock(),
+            resource_config=self.resource_config,
+            ignore_manager=self.ignore_manager,
+            recent_errors_buffer=self.recent_errors,
+            mute_manager=self.mute_manager,
+            unraid_system_monitor=MagicMock(),
+            server_mute_manager=self.server_mutes,
+            array_mute_manager=self.server_mutes,
+            array_monitor=MagicMock(),
+            unraid_config=self.unraid_config,
+            memory_monitor=self.memory_monitor,
+            memory_config=self.memory_config,
+            image_updates_config=self.image_updates_config,
+            auto_heal_config=self.auto_heal_config,
+            nut_config=self.nut_config,
+            ups_monitor=MagicMock(),
+        )
+        return dp
+
+
+def _callback(data: str, message: Any = None) -> Any:
+    cb = MagicMock(spec=CallbackQuery)
+    cb.data = data
+    cb.answer = AsyncMock()
+    cb.message = message
+    cb.from_user = SimpleNamespace(id=1)
+    return cb
+
+
+def _message(text: str = "") -> Any:
+    msg = MagicMock(spec=Message)
+    msg.text = text
+    msg.answer = AsyncMock()
+    msg.edit_text = AsyncMock()
+    msg.edit_reply_markup = AsyncMock()
+    msg.date = datetime.now(timezone.utc)
+    msg.bot = None
+    msg.from_user = SimpleNamespace(id=1)
+    return msg
+
+
+def _markups(mock: Any) -> list[Keyboard]:
+    return [c.kwargs.get("reply_markup") for c in mock.call_args_list]
+
+
+# ---------------------------------------------------------------------------
+# Rendering every keyboard
+# ---------------------------------------------------------------------------
+
+
+async def _alert_manager_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    am = AlertManager(bot, chat_id=1)
+    n = world.name
+    error = "2026-11-29T10:00:00Z ERROR: database connection refused at postgres:5432, retrying " * 2
+    await am.send_crash_alert(n, 1, "img:latest", uptime_seconds=60)
+    await am.send_crash_alert(n, 137, "img:latest", restart_loop_count=4)
+    await am.send_log_error_alert(n, error)
+    await am.send_resource_alert(n, "cpu", 350.0, 300, 120, 1, 2, 3.0, 350.0)
+    await am.send_resource_alert(n, "memory", 95.0, 85, 120, 1, 2, 95.0, 4.0)
+    await am.send_health_alert(n, "unhealthy")
+    await am.send_autoheal_alert(n, 1, 3, gave_up=False)
+    await am.send_autoheal_alert(n, 2, 3, gave_up=False, failed=True)
+    await am.send_autoheal_alert(n, 3, 3, gave_up=True)
+    await am.send_update_alert([(n, "img:latest"), ("plex", "plexinc/pms:latest")])
+    labels = [
+        "crash", "restart loop", "log error", "resource cpu", "resource memory",
+        "health", "autoheal", "autoheal failed", "autoheal gave up", "update digest",
+    ]
+    return list(zip(labels, _markups(bot.send_message)))
+
+
+async def _server_alert_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    store = ChatIdStore()
+    store.set_chat_id(1)
+    resource_monitor = MagicMock()
+    resource_monitor.get_all_stats = AsyncMock(return_value=[
+        SimpleNamespace(name=world.name, memory_display="9.0GB", memory_bytes=9 << 30),
+        SimpleNamespace(name="plex", memory_display="2.0GB", memory_bytes=2 << 30),
+    ])
+    config = SimpleNamespace(protected_containers=[])
+    handler = make_server_alert_handler(
+        store, bot, config, escape_markdown, [resource_monitor],
+        array_mute_manager=world.server_mutes,
+        server_mute_manager=world.server_mutes,
+        unraid_config=world.unraid_config,
+    )
+    cases = [
+        ("High CPU Temperature", "server"),
+        ("High CPU Usage", "server"),
+        ("Memory Critical", "server"),
+        ("Unraid API Unavailable", "server"),
+        ("💾 Array Capacity Warning", "array"),
+        ("💾 Data Disk High Temperature", "array"),
+        ("💾 Data Disk Problem", "array"),
+        ("🔄 Parity Operation Running", "array"),
+        ("UPS On Battery", "ups"),
+        ("CPU Load Normal", "recovery"),
+        ("⚠️ Disk High Temperature", NOTIFICATION_ALERT_TYPE),
+    ]
+    for title, alert_type in cases:
+        assert await handler(title, "body", alert_type)
+    labels = [f"server alert {t!r} ({a})" for t, a in cases]
+    return list(zip(labels, _markups(bot.send_message)))
+
+
+async def _memory_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    store = ChatIdStore()
+    store.set_chat_id(1)
+    on_memory = make_memory_alert_handler(store, bot, escape_markdown)
+    killable = [(world.name, 9 << 30), ("plex", 1 << 30)]
+    restartable = [(world.name, 9 << 30)]
+    await on_memory("Memory Warning", "body", "warning", killable, restartable)
+    await on_memory("Memory Critical", "body", "critical", killable, restartable)
+    await make_ask_restart_handler(store, bot, escape_markdown)(world.name)
+    labels = ["memory warning", "memory critical", "memory ask restart"]
+    return list(zip(labels, _markups(bot.send_message)))
+
+
+def _expiry_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    out = [(f"mute expired {n}", kb) for n, kb in _expiry_notices(world.mute_manager, [world.name])]
+    for category in ("server", "array", "ups"):
+        out += [(f"mute expired {category}", kb) for _, kb in _expiry_notices(world.server_mutes, [category])]
+    return out
+
+
+async def _status_keyboard(world: World) -> list[tuple[str, Keyboard]]:
+    msg = _message(f"/status {world.name}")
+    await status_command(world.state)(msg)
+    return [("/status", kb) for kb in _markups(msg.answer)]
+
+
+def _confirmation_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    return [
+        (f"confirm {action}", build_confirmation(action, world.name, "running")[1])
+        for action in ("restart", "stop", "start", "pull")
+    ]
+
+
+async def _edit(handler: Callable[[Any], Awaitable[None]], data: str) -> list[Keyboard]:
+    msg = _message()
+    await handler(_callback(data, msg))
+    return _markups(msg.edit_text) + _markups(msg.answer)
+
+
+async def _manage_keyboards(world: World, tmp_path: Any) -> list[tuple[str, Keyboard]]:
+    n = world.name
+    world.ignore_manager.add_ignore(n, "ERROR: database connection refused")
+    world.ignore_manager.add_ignore("plex", "WARN: transcoder slow")
+    world.mute_manager.add_mute(n, timedelta(hours=1))
+    world.server_mutes.mute_server(timedelta(hours=1))
+    out: list[tuple[str, Keyboard]] = []
+
+    msg = _message("/manage")
+    await manage_command()(msg)
+    out += [("/manage", kb) for kb in _markups(msg.answer)]
+
+    selection = ContainerSelectionState()
+    panels: list[tuple[str, Callable[[Any], Awaitable[None]], str]] = [
+        ("manage back", manage_back_callback(), "manage:back"),
+        ("manage status", manage_status_callback(world.state), "manage:status"),
+        ("manage resources", manage_resources_callback(None), "manage:resources"),
+        ("manage server", manage_server_callback(None), "manage:server"),
+        ("manage disks", manage_disks_callback(None), "manage:disks"),
+        ("manage ignores", manage_ignores_callback(world.ignore_manager), "manage:ignores"),
+        ("manage mutes", manage_mutes_callback(world.mute_manager, world.server_mutes, None), "manage:mutes"),
+        ("manage features", manage_features_callback(
+            None, world.auto_heal_config, world.memory_config, world.unraid_config, world.nut_config, None,
+        ), "manage:features"),
+        ("heal picker", feat_heal_open_callback(world.state, world.auto_heal_config, selection), "feat:heal"),
+        ("memres picker", feat_memres_open_callback(world.state, world.memory_config, selection), "feat:memres"),
+    ]
+    for label, handler, data in panels:
+        out += [(label, kb) for kb in await _edit(handler, data)]
+
+    # The per-container ignore list, reached through its own (maybe cut) button.
+    listing = [kb for label, kb in out if label == "manage ignores"][0]
+    assert listing is not None
+    own = [b.callback_data for row in listing.inline_keyboard for b in row
+           if b.callback_data and b.callback_data.startswith("manage:ignores:") and n[:6] in b.callback_data]
+    assert own, "no ignore-list button for the container"
+    out += [("ignore detail", kb) for kb in await _edit(manage_ignores_container_callback(world.ignore_manager), own[0])]
+
+    # Empty lists still need a way back.
+    empty_ignores = IgnoreManager({}, str(tmp_path / f"empty-ignores-{len(n)}.json"))
+    empty_mutes = MuteManager(json_path=str(tmp_path / f"empty-mutes-{len(n)}.json"))
+    out += [("empty ignores", kb) for kb in await _edit(manage_ignores_callback(empty_ignores), "manage:ignores")]
+    out += [("empty mutes", kb) for kb in await _edit(manage_mutes_callback(empty_mutes, None, None), "manage:mutes")]
+    return out
+
+
+async def _second_level_keyboards(world: World, buttons: list[str]) -> list[tuple[str, Keyboard]]:
+    """Keyboards a button's handler renders: the threshold picker behind res_limit:."""
+    out: list[tuple[str, Keyboard]] = []
+    for data in buttons:
+        if data.startswith("res_limit:"):
+            msg = _message()
+            await raise_limit_callback(world.resource_config, 8, world.state)(_callback(data, msg))
+            out += [(f"threshold picker from {data}", kb) for kb in _markups(msg.answer)]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Probes: run the real handler, report the container it acted on
+# ---------------------------------------------------------------------------
+
+
+async def _probe(world: World, data: str) -> str | None:
+    """Run the handler for *data* and return the container name it acted on."""
+    prefix = data.split(":", 1)[0] + ":"
+    cb = _callback(data)
+    state = world.state
+
+    if prefix in ("restart:", "pull:"):
+        controller = MagicMock()
+        controller.is_protected = MagicMock(return_value=True)
+        factory = restart_callback if prefix == "restart:" else pull_callback
+        await factory(state, controller)(cb)
+        return controller.is_protected.call_args[0][0] if controller.is_protected.called else None
+
+    if prefix == "ctrl_confirm:":
+        controller = MagicMock()
+        controller.is_protected = MagicMock(return_value=True)
+        await create_ctrl_confirm_callback(state, controller)(cb)
+        return controller.is_protected.call_args[0][0] if controller.is_protected.called else None
+
+    if prefix == "logs:":
+        client = MagicMock()
+        client.containers.get = MagicMock(side_effect=docker.errors.NotFound("gone"))
+        await logs_callback(state, client)(cb)
+        return client.containers.get.call_args[0][0] if client.containers.get.called else None
+
+    if prefix == "diagnose:":
+        service = MagicMock()
+        service.gather_context = AsyncMock(return_value=None)
+        await diagnose_callback(state, service)(cb)
+        return service.gather_context.call_args[0][0] if service.gather_context.called else None
+
+    if prefix == "mute:":
+        mutes = MagicMock()
+        await mute_callback(state, mutes)(cb)
+        return mutes.add_mute.call_args[0][0] if mutes.add_mute.called else None
+
+    if prefix == "ignore_similar:":
+        ignores = MagicMock()
+        ignores.add_ignore = MagicMock(return_value=True)
+        await ignore_similar_callback(ignores, None, world.recent_errors, state.get_all_names)(cb)
+        return ignores.add_ignore.call_args[0][0] if ignores.add_ignore.called else None
+
+    if prefix == "res_limit:":
+        msg = _message()
+        await raise_limit_callback(world.resource_config, 8, state)(_callback(data, msg))
+        texts = [c.args[0] for c in msg.answer.call_args_list]
+        return world.name if any(escape_markdown(world.name) in t for t in texts) else None
+
+    if prefix == "res_set:":
+        config = MagicMock()
+        config.get_thresholds = MagicMock(return_value=(80, 85))
+        await set_limit_callback(config, state)(cb)
+        return config.set_threshold.call_args[0][0] if config.set_threshold.called else None
+
+    if prefix in ("mem_kill:", "mem_restart:"):
+        monitor = MagicMock()
+        monitor.pressure_active = True
+        result = SimpleNamespace(success=False)
+        monitor.kill_container = AsyncMock(return_value=result)
+        monitor.restart_container = AsyncMock(return_value=result)
+        live = _callback(data, _message())
+        if prefix == "mem_kill:":
+            await mem_kill_callback(monitor, [], state)(live)
+            acted = monitor.kill_container
+        else:
+            await mem_restart_callback(monitor, world.memory_config, [])(live)
+            acted = monitor.restart_container
+        return acted.call_args[0][0] if acted.called else None
+
+    if prefix in ("mem_restart_yes:", "mem_restart_no:"):
+        monitor = MagicMock()
+        monitor.killed_containers = world.memory_monitor.killed_containers
+        monitor.confirm_restart = AsyncMock(return_value=False)
+        monitor.decline_restart = AsyncMock()
+        if prefix == "mem_restart_yes:":
+            await mem_restart_yes_callback(monitor)(cb)
+            acted = monitor.confirm_restart
+        else:
+            await mem_restart_no_callback(monitor)(cb)
+            acted = monitor.decline_restart
+        return acted.call_args[0][0] if acted.called else None
+
+    if prefix == "mdi:":
+        original = world.ignore_manager.remove_runtime_ignore_by_key
+        world.ignore_manager.remove_runtime_ignore_by_key = MagicMock(return_value=False)  # type: ignore[method-assign]
+        try:
+            await manage_delete_ignore_callback(world.ignore_manager)(cb)
+            acted = world.ignore_manager.remove_runtime_ignore_by_key
+            return acted.call_args[0][0] if acted.called else None
+        finally:
+            world.ignore_manager.remove_runtime_ignore_by_key = original  # type: ignore[method-assign]
+
+    if prefix == "manage:" and data.startswith("manage:ignores:"):
+        seen: list[str] = []
+        real = world.ignore_manager.get_runtime_ignores
+
+        def spy(container: str) -> Any:
+            seen.append(container)
+            return real(container)
+
+        world.ignore_manager.get_runtime_ignores = spy  # type: ignore[method-assign]
+        try:
+            await manage_ignores_container_callback(world.ignore_manager)(_callback(data, _message()))
+        finally:
+            world.ignore_manager.get_runtime_ignores = real  # type: ignore[method-assign]
+        return seen[0] if seen else None
+
+    if prefix == "mdm:":
+        original_remove = world.mute_manager.remove_mute
+        world.mute_manager.remove_mute = MagicMock(return_value=False)  # type: ignore[method-assign]
+        try:
+            await manage_delete_mute_callback(world.mute_manager, world.server_mutes, None)(cb)
+            acted = world.mute_manager.remove_mute
+            return acted.call_args[0][0] if acted.called else None
+        finally:
+            world.mute_manager.remove_mute = original_remove  # type: ignore[method-assign]
+
+    if prefix in ("fh_tog:", "mr_tog:"):
+        selection = ContainerSelectionState()
+        factory = feat_heal_toggle_callback if prefix == "fh_tog:" else feat_memres_toggle_callback
+        await factory(state, selection)(_callback(data, _message()))
+        picked = selection.get(1)
+        return next(iter(picked)) if len(picked) == 1 else None
+
+    raise AssertionError(f"button {data!r} carries a container name but the census has no probe for it")
+
+
+def _carries(data: str, name: str) -> bool:
+    """Whether *data* names this container, whole or cut ("abc…")."""
+    for field in data.split(":"):
+        if field == name:
+            return True
+        if field.endswith("…") and len(field) > 6 and name.startswith(field[:-1]):
+            return True
+    return False
+
+
+def _has_handler_for(dp: Any, data: str) -> bool:
+    """Whether a registered callback handler other than the catch-all accepts *data*."""
+    event = SimpleNamespace(data=data)
+    for handler in dp.callback_query.handlers:
+        filters = handler.filters or []
+        if not filters:
+            continue  # the unfiltered catch-all matches everything
+        if all(bool(flt.callback(event)) for flt in filters):
+            return True
+    return False
+
+
+async def _census(world: World, tmp_path: Any) -> list[tuple[str, Keyboard]]:
+    keyboards: list[tuple[str, Keyboard]] = []
+    keyboards += await _alert_manager_keyboards(world)
+    keyboards += await _server_alert_keyboards(world)
+    keyboards += await _memory_keyboards(world)
+    keyboards += _expiry_keyboards(world)
+    keyboards += await _status_keyboard(world)
+    keyboards += _confirmation_keyboards(world)
+    keyboards += await _manage_keyboards(world, tmp_path)
+    first_level = [b.callback_data for _, kb in keyboards if kb
+                   for row in kb.inline_keyboard for b in row if b.callback_data]
+    keyboards += await _second_level_keyboards(world, first_level)
+    return keyboards
+
+
+@pytest.mark.parametrize("name", [SHORT, LONG], ids=["short-name", "60-char-name"])
+async def test_every_button_fits_reaches_a_handler_and_names_the_full_container(tmp_path, name):
+    world = World(tmp_path, name)
+    dp = world.dispatcher()
+    keyboards = await _census(world, tmp_path)
+
+    problems: list[str] = []
+    seen = 0
+    for label, kb in keyboards:
+        if kb is None:
+            continue
+        for row in kb.inline_keyboard:
+            for button in row:
+                data = button.callback_data
+                if data is None:
+                    continue
+                seen += 1
+                size = len(data.encode("utf-8"))
+                if size > 64:
+                    problems.append(f"{label}: {data!r} is {size} bytes")
+                    continue
+                if not _has_handler_for(dp, data):
+                    problems.append(f"{label}: no handler registered for {data!r}")
+                    continue
+                if _carries(data, name):
+                    try:
+                        acted = await _probe(world, data)
+                    except Exception as e:  # one broken handler must not hide the rest
+                        problems.append(f"{label}: handler for {data!r} raised {e!r}")
+                        continue
+                    if acted != name:
+                        problems.append(f"{label}: {data!r} acted on {acted!r}, not {name!r}")
+
+    assert seen > 80, f"census rendered only {seen} buttons; a renderer stopped producing keyboards"
+    assert not problems, "\n".join(problems)
+
+
+async def test_relayed_notification_gets_no_system_mute_buttons(tmp_path):
+    """A system mute does not hold the relay, so a Mute button there silenced
+    CPU alerts and left the relay talking."""
+    world = World(tmp_path, SHORT)
+    labelled = dict(await _server_alert_keyboards(world))
+    relayed = labelled[f"server alert {'⚠️ Disk High Temperature'!r} ({NOTIFICATION_ALERT_TYPE})"]
+    assert relayed is None
+
+
+async def test_empty_manage_panels_keep_a_back_button(tmp_path):
+    world = World(tmp_path, SHORT)
+    labelled = dict(await _manage_keyboards(world, tmp_path))
+    for label in ("empty ignores", "empty mutes"):
+        kb = labelled[label]
+        assert kb is not None, f"{label} left the user with no buttons"
+        assert any(b.callback_data == "manage:back" for row in kb.inline_keyboard for b in row)

@@ -855,3 +855,59 @@ class TestCpuThresholdLadder:
 
         assert "800%" in mock_callback.message.answer.call_args.args[0]
         assert "8 cores" in mock_callback.message.answer.call_args.args[0]
+
+
+class TestDiagnoseFromRealAlerts:
+    """The Diagnose button pressed on alerts AlertManager really sends, with the
+    alert's text rendered the way Telegram hands it back."""
+
+    @staticmethod
+    async def _press_diagnose(send, state):
+        from src.alerts.manager import AlertManager
+        from tests.test_alert_reply_extraction import render_like_telegram
+
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        await send(AlertManager(bot=bot, chat_id=1))
+        sent = bot.send_message.call_args.kwargs
+        button = next(b for row in sent["reply_markup"].inline_keyboard for b in row
+                      if b.callback_data.startswith("diagnose:"))
+
+        callback = MagicMock()
+        callback.data = button.callback_data
+        callback.answer = AsyncMock()
+        callback.from_user.id = 7
+        callback.message = MagicMock(spec=Message)
+        callback.message.text = render_like_telegram(sent["text"])
+        callback.message.answer = AsyncMock()
+        callback.message.chat = MagicMock(id=1)
+        callback.message.bot = MagicMock()
+        callback.message.bot.send_chat_action = AsyncMock()
+
+        diagnostic = MagicMock()
+        diagnostic.gather_context = AsyncMock(return_value=MagicMock())
+        diagnostic.analyze = AsyncMock(return_value="It **failed** its check.")
+        await diagnose_callback(state, diagnostic)(callback)
+        return diagnostic, callback
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("send, expected", [
+        (lambda m: m.send_health_alert("plex", "unhealthy"), "Failing health check alert"),
+        (lambda m: m.send_autoheal_alert("plex", 3, 3, gave_up=True), "Auto-heal gave up alert"),
+        (lambda m: m.send_autoheal_alert("plex", 1, 3, gave_up=False, failed=True), "Auto-heal failed alert"),
+        (lambda m: m.send_autoheal_alert("plex", 1, 3, gave_up=False), "Auto-heal restart alert"),
+        (lambda m: m.send_crash_alert("plex", 137, "img", restart_loop_count=4), "Restart loop alert"),
+    ])
+    async def test_alert_kind_reaches_the_prompt(self, state, send, expected):
+        diagnostic, _ = await self._press_diagnose(send, state)
+        diagnostic.gather_context.assert_awaited_once_with("plex", lines=50, alert_context=expected)
+
+    @pytest.mark.asyncio
+    async def test_reply_offers_more_details_as_a_button(self, state):
+        _, callback = await self._press_diagnose(lambda m: m.send_health_alert("plex", "unhealthy"), state)
+
+        reply = callback.message.answer.call_args_list[-1]
+        assert "Want more details?" not in reply.args[0]
+        assert reply.kwargs["parse_mode"] == "HTML"
+        buttons = [b.callback_data for row in reply.kwargs["reply_markup"].inline_keyboard for b in row]
+        assert buttons == ["diag_details:plex", "restart:plex", "logs:plex:50"]

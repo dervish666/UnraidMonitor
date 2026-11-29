@@ -286,3 +286,80 @@ def test_resolve_container_escapes_ambiguous_names():
     assert container is None
     assert error is not None
     assert "media\\_plex" in error and "media\\_sonarr" in error
+
+
+def _real_message(text: str, chat_type: str = "private"):
+    from datetime import datetime, timezone
+    from aiogram.types import Chat, Message, User
+
+    return Message(
+        message_id=1,
+        date=datetime.now(timezone.utc),
+        # A private chat's id is the user's id; a group's is negative.
+        chat=Chat(id=42 if chat_type == "private" else -1001, type=chat_type),
+        from_user=User(id=42, is_bot=False, first_name="Sam"),
+        text=text,
+    )
+
+
+async def test_first_bare_start_welcomes_and_registers_the_chat(tmp_path):
+    """A new user's first message is bare /start, through the auth middleware
+    that stores their chat for alerts. It used to get the container usage
+    error back."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.types import Message
+    from src.alerts.manager import ChatIdStore
+    from src.bot.control_commands import start_command
+    from src.bot.telegram_bot import AuthMiddleware
+
+    store = ChatIdStore(json_path=str(tmp_path / "chat_ids.json"), allowed_users=[42])
+    middleware = AuthMiddleware([42], chat_id_store=store)
+    state = MagicMock()
+    controller = MagicMock()
+    handler = start_command(state, controller)
+
+    with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+        await middleware(lambda event, data: handler(event), _real_message("/start"), {})
+
+    assert store.get_all_chat_ids() == {42}
+    text = answer.await_args.args[0]
+    assert "Usage" not in text
+    assert "Alerts will arrive in this chat" in text
+    assert "/help" in text and "/manage" in text
+    state.find_by_name.assert_not_called()
+
+
+async def test_bare_start_in_a_group_does_not_promise_alerts():
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.types import Message
+    from src.bot.control_commands import start_command
+
+    handler = start_command(MagicMock(), MagicMock())
+    with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+        await handler(_real_message("/start", chat_type="group"))
+
+    text = answer.await_args.args[0]
+    assert "this chat" not in text
+    assert "private" in text
+
+
+async def test_start_with_a_name_still_asks_for_confirmation():
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.types import Message
+    from src.bot.control_commands import start_command
+    from src.models import ContainerInfo
+    from src.state import ContainerStateManager
+
+    state = ContainerStateManager()
+    state.update(ContainerInfo("radarr", "exited", None, "linuxserver/radarr", None))
+    controller = MagicMock()
+    controller.is_protected.return_value = False
+    handler = start_command(state, controller)
+
+    with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+        await handler(_real_message("/start rad"))
+
+    text = answer.await_args.args[0]
+    markup = answer.await_args.kwargs["reply_markup"]
+    assert "Start radarr?" in text
+    assert markup.inline_keyboard[0][0].callback_data == "ctrl_confirm:start:radarr"

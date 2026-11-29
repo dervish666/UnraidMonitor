@@ -343,6 +343,7 @@ def _init_alert_infrastructure(
     mute_manager = MuteManager(json_path="data/mutes.json")
     alert_manager = AlertManagerProxy(
         bot, chat_id_store, error_display_max_chars=bot_config.error_display_max_chars,
+        cooldown_seconds=log_watching_config["cooldown_seconds"],
     )
     return rate_limiter, ignore_manager, recent_errors_buffer, mute_manager, alert_manager
 

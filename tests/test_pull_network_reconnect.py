@@ -113,6 +113,19 @@ def test_old_inspect_style_kwargs_are_rejected_by_docker_py():
         network.connect("newcontainer", Aliases=["sonarr"])
 
 
+# What dockerd reports for a replacement that came up and stayed up.
+RUNNING = {"State": {"Status": "running", "Running": True, "StartedAt": "2026-11-29T10:00:00Z"},
+           "RestartCount": 0}
+
+
+def _controller(raw: MagicMock) -> ContainerController:
+    raw.containers.client.api.inspect_container.return_value = RUNNING
+    return ContainerController(
+        SharedDockerClient(raw), [],  # type: ignore[arg-type]
+        stable_seconds=0, ready_poll_seconds=0,
+    )
+
+
 def _old_container(networks: dict[str, Any]) -> MagicMock:
     container = MagicMock()
     container.image.tags = ["lscr.io/linuxserver/sonarr:latest"]
@@ -146,7 +159,7 @@ async def test_pull_reconnects_each_secondary_network_with_its_settings():
         {"Id": f"id-{name}", "Name": name}
     )
 
-    controller = ContainerController(SharedDockerClient(raw), [])  # type: ignore[arg-type]
+    controller = _controller(raw)
     result = await controller.pull_and_recreate("sonarr")
 
     assert result == "✅ sonarr updated (pulled lscr.io/linuxserver/sonarr:latest and recreated)"
@@ -177,7 +190,7 @@ async def test_pull_skips_a_network_the_new_container_already_joined():
         {"Id": f"id-{name}", "Name": name}
     )
 
-    controller = ContainerController(SharedDockerClient(raw), [])  # type: ignore[arg-type]
+    controller = _controller(raw)
     result = await controller.pull_and_recreate("sonarr")
 
     assert "Failed to reconnect" not in result

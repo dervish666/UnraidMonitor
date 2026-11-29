@@ -7,6 +7,13 @@ nothing is indistinguishable from one watching a healthy server.
 Each poller keeps its own streak. A single shared counter let the 30-second
 system poll reset it, so an array query failing every time (a GraphQL error
 on that query alone) never alerted and /health read fresh.
+
+The pollers are separate tasks, and an announcement is committed only after
+its send returns, which can take seconds of Telegram retries. Two pollers
+deciding inside that window both sent: two outage alerts when both crossed
+the threshold, or two "Restored" when the second poller succeeded while the
+first's was still going out. One announcement is in flight at a time, and a
+poller that finds one going out leaves the decision to its next poll.
 """
 
 import logging
@@ -37,6 +44,8 @@ class UnraidAvailability:
         # Set only once the outage alert was actually delivered, so a send
         # that failed (or a mute) leaves the next poll to try again.
         self._outage_announced = False
+        # An outage or recovery send is awaiting Telegram.
+        self._announcing = False
 
     def poll(self, poller: str) -> PollHealth:
         return self.pollers.setdefault(poller, PollHealth())
@@ -54,27 +63,42 @@ class UnraidAvailability:
 
     async def record_success(self, poller: str) -> None:
         self.poll(poller).ok()
-        if self._outage_announced and self.available and not self._mute_manager.is_server_muted():
-            if await self._send("Unraid API Restored", "Talking to the Unraid API again."):
-                self._outage_announced = False
+        if self._announcing or not self._outage_announced or not self.available:
+            return
+        if self._mute_manager.is_server_muted():
+            return
+        await self._announce(False, "Unraid API Restored", "Talking to the Unraid API again.")
 
     async def record_failure(self, poller: str, error: Any) -> None:
         health = self.poll(poller)
         health.failed(error)
         if health.consecutive_failures < self._threshold or self._outage_announced:
             return
-        if self._mute_manager.is_server_muted():
+        if self._announcing or self._mute_manager.is_server_muted():
             return
         logger.warning(
             f"Unraid {poller} poll unavailable after {health.consecutive_failures} tries: {error}"
         )
-        if await self._send(
+        await self._announce(
+            True,
             "Unraid API Unavailable",
             f"{health.consecutive_failures} {poller} polls in a row failed.\n"
             f"Last error: {error}\n\n"
             f"Array, disk and system state are unknown, not healthy.",
-        ):
-            self._outage_announced = True
+        )
+
+    async def _announce(self, outage: bool, title: str, message: str) -> None:
+        """Send one outage or recovery message; commit the state only if delivered.
+
+        No await separates a caller's test of _announcing from the set here,
+        so on one event loop a second announcement cannot start.
+        """
+        self._announcing = True
+        try:
+            if await self._send(title, message):
+                self._outage_announced = outage
+        finally:
+            self._announcing = False
 
     async def _send(self, title: str, message: str) -> bool:
         try:

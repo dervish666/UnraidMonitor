@@ -7,7 +7,9 @@ from typing import Any
 from aiogram import Bot
 
 from src.alerts.manager import AlertManager, ChatIdStore
-from src.constants import ALERT_QUEUE_MAX, ALERT_SEND_DELAY, ERROR_DISPLAY_MAX_CHARS
+from src.constants import (
+    ALERT_QUEUE_MAX, ALERT_SEND_DELAY, DEFAULT_COOLDOWN_SECONDS, ERROR_DISPLAY_MAX_CHARS,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -25,10 +27,20 @@ class AlertManagerProxy:
     MAX_QUEUED = ALERT_QUEUE_MAX
     _SEND_DELAY = ALERT_SEND_DELAY
 
-    def __init__(self, bot: Bot, chat_id_store: ChatIdStore, error_display_max_chars: int = ERROR_DISPLAY_MAX_CHARS) -> None:
+    def __init__(
+        self,
+        bot: Bot,
+        chat_id_store: ChatIdStore,
+        error_display_max_chars: int = ERROR_DISPLAY_MAX_CHARS,
+        cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS,
+    ) -> None:
         self.bot = bot
         self.chat_id_store = chat_id_store
         self.error_display_max_chars = error_display_max_chars
+        # log_watching.cooldown_seconds: the window a log alert's "Found N
+        # errors in the last ..." counts over. Never forwarded before, so
+        # every alert said 15m whatever the setting.
+        self.cooldown_seconds = cooldown_seconds
         self._queued_alerts: list[tuple[str, dict[str, Any]]] = []
         # Queued alerts that failed every chat on their first flush get one
         # more attempt on the next flush before being dropped.
@@ -44,7 +56,9 @@ class AlertManagerProxy:
         """Get or create a cached AlertManager for the given chat_id."""
         if chat_id not in self._managers:
             self._managers[chat_id] = AlertManager(
-                self.bot, chat_id, error_display_max_chars=self.error_display_max_chars
+                self.bot, chat_id,
+                error_display_max_chars=self.error_display_max_chars,
+                cooldown_seconds=self.cooldown_seconds,
             )
         return self._managers[chat_id]
 

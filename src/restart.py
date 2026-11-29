@@ -11,6 +11,7 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
+from src.alerts.regex_worker import close_regex_worker, reopen_regex_worker
 from src.constants import (
     DEAD_MONITORS_RESTART_MIN_INTERVAL_SECONDS,
     DEAD_MONITORS_RESTART_STATE,
@@ -27,6 +28,10 @@ logger = logging.getLogger(__name__)
 # finish) interleaving duplicate broadcast notices. execv replaces the whole
 # process, so this never needs resetting.
 _restart_in_progress = False
+
+# Longest the restart waits for a regex search in flight before killing the
+# worker under it: one search's limit plus a little.
+_REGEX_WORKER_CLOSE_TIMEOUT_SECONDS = 1.0
 
 
 async def restart_bot(
@@ -71,11 +76,18 @@ async def restart_bot(
                 await bot.send_message(cid, notice)
             except Exception as e:
                 logger.warning(f"Could not send restart notice to {cid}: {e}")
+    # The regex worker is a child of this PID, and the new image never waits
+    # on it: left running it is a zombie, or a runaway search nobody kills.
+    # Synchronous, so nothing runs between it and the exec; the timeout caps
+    # the wait for a search in flight on the regex thread.
+    close_regex_worker(timeout=_REGEX_WORKER_CLOSE_TIMEOUT_SECONDS)
     try:
         os.execv(sys.executable, [sys.executable, "-m", "src.main"])
     finally:
-        # execv only returns (or raises) on failure — the process was NOT
-        # replaced, so clear the guard to allow a retry.
+        # execv only returns (or raises) on failure; the process was NOT
+        # replaced, so clear the guard to allow a retry, and let regex
+        # ignores start a fresh worker.
+        reopen_regex_worker()
         _restart_in_progress = False
 
 

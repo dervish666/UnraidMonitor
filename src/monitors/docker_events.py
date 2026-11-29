@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from src.alerts.manager import AlertSender
     from src.alerts.rate_limiter import RateLimiter
     from src.alerts.mute_manager import MuteManager
+    from src.services.auto_healer import AutoHealer
 
 logger = logging.getLogger(__name__)
 
@@ -190,7 +191,11 @@ class DockerEventMonitor:
     MAX_BACKOFF_SECONDS = 60
     MAX_QUEUE_SIZE = 1000  # Prevent unbounded memory growth
     RECONCILE_SECONDS = 30  # Re-check unannounced unhealthy containers and lost crash alerts
+    # After a container list shows containers already unhealthy, the next pass
+    # runs this soon instead of up to a full interval later.
+    RESYNC_RECONCILE_DELAY_SECONDS = 5.0
     MAX_PENDING_CRASHES = 20
+    MAX_PENDING_RECOVERIES = 20
     # A die within this long of a kill/stop event for the same container is an
     # intentional stop (docker stop, /restart, /pull, auto-heal, memory kill,
     # the Unraid Stop button, appdata backup), not a crash. docker stop always
@@ -236,14 +241,17 @@ class DockerEventMonitor:
         # Crash alerts a send failed to deliver: name -> (send kwargs, escalation).
         # Retried every reconcile pass; bounded, oldest dropped first.
         self._crash_pending: dict[str, tuple[dict[str, Any], bool]] = {}
+        # Recovery alerts not yet delivered, oldest first (the values are unused).
+        self._recovery_pending: dict[str, None] = {}
         # Other producers' retry passes run on the same cadence (log errors).
         # Each returns False when a send failed, which ends the pass.
         self.reconcile_hooks: list[Callable[[], Awaitable[bool]]] = []
         # monotonic time of the last kill/stop and oom event per container,
-        # written from the events thread, read by the alert task.
+        # written and consumed on the events thread. A die uses them up and a
+        # start clears them, so each one explains at most one die.
         self._stopped_at: dict[str, float] = {}
         self._oom_at: dict[str, float] = {}
-        self._auto_healer: Any | None = None
+        self._auto_healer: "AutoHealer | None" = None
 
     @property
     def is_running(self) -> bool:
@@ -258,7 +266,7 @@ class DockerEventMonitor:
         """Get the shared Docker client wrapper for passing to other components."""
         return self._shared_client
 
-    def set_auto_healer(self, auto_healer: Any) -> None:
+    def set_auto_healer(self, auto_healer: "AutoHealer") -> None:
         """Late-bind the AutoHealer (created after the ContainerController exists)."""
         self._auto_healer = auto_healer
 
@@ -297,12 +305,35 @@ class DockerEventMonitor:
 
         if containers is None:
             containers = self._client.containers.list(all=True)
+        unhealthy: set[str] = set()
         for container in containers:
             if container.name not in self.ignored_containers:
                 info = parse_container(container)
                 self.state_manager.update(info)
+                if info.status == "running" and info.health == "unhealthy":
+                    unhealthy.add(info.name)
 
         logger.info(f"Loaded {len(containers)} containers into state")
+        self._resync_unhealthy(unhealthy)
+
+    def _resync_unhealthy(self, unhealthy: set[str]) -> None:
+        """Match the unhealthy bookkeeping to a fresh container list.
+
+        Docker reports a health change, never a standing state, so a container
+        already unhealthy when the bot connects (at boot, or after a reconnect
+        that missed the event) would never be announced or auto-healed. It goes
+        to the pending set for the reconcile pass. One already announced and
+        still unhealthy stays announced, one alert per episode; one that
+        recovered while the stream was down is forgotten, so its next failure
+        alerts.
+        """
+        self._unhealthy_alerted.intersection_update(unhealthy)
+        fresh = unhealthy - self._unhealthy_alerted - self._unhealthy_pending
+        self._unhealthy_pending.update(unhealthy - self._unhealthy_alerted)
+        if fresh:
+            logger.info(f"Already unhealthy: {', '.join(sorted(fresh))}")
+            soon = time.monotonic() - self.RECONCILE_SECONDS + self.RESYNC_RECONCILE_DELAY_SECONDS
+            self._last_reconcile = min(self._last_reconcile, soon)
 
     async def start(self) -> None:
         """Start monitoring Docker events with automatic reconnection.
@@ -406,8 +437,9 @@ class DockerEventMonitor:
             if name not in current_names:
                 self.state_manager.remove(name)
 
+        # Also resyncs the unhealthy sets: transitions missed while the stream
+        # was down come back through the pending set.
         self.load_initial_state(containers=containers)
-        self._unhealthy_alerted.clear()
         self.poll_health.ok()
         logger.info("Docker reconnection successful")
 
@@ -420,9 +452,13 @@ class DockerEventMonitor:
                     try:
                         # One failed send ends the whole pass: Telegram is
                         # down, and every further try costs another ladder.
+                        # Crashes before recoveries, so a held "recovered"
+                        # never lands ahead of the crash it follows.
                         delivered = (
                             await self._reconcile_unhealthy()
                             and await self._retry_pending_crashes()
+                            and await self._retry_pending_recoveries()
+                            and await self._retry_autoheal_notices()
                         )
                         for hook in self.reconcile_hooks if delivered else []:
                             try:
@@ -510,6 +546,13 @@ class DockerEventMonitor:
                     self._stopped_at[container_name] = time.monotonic()
                 elif action == "oom":
                     self._oom_at[container_name] = time.monotonic()
+                elif action in ("start", "destroy"):
+                    # A new run (or no container): a stop or OOM from the last
+                    # run must not excuse or label a crash in this one. docker
+                    # stop emits its stop event after the die, so without this
+                    # a crash within 30s of /restart read as intentional.
+                    self._stopped_at.pop(container_name, None)
+                    self._oom_at.pop(container_name, None)
 
                 oom_killed = False
                 if action in ("start", "die", "health_status"):
@@ -530,17 +573,19 @@ class DockerEventMonitor:
                         self._unhealthy_alerted.discard(container_name)
                         self._unhealthy_pending.discard(container_name)
 
-                # Queue die events for crash alert processing (thread-safe)
-                if action == "die" and self.alert_manager:
+                # Queue die events for crash alert processing (thread-safe).
+                # The marks are consumed here, so the next die is judged alone.
+                if action == "die":
                     now = time.monotonic()
-                    self._queue_alert({
-                        **event,
-                        "_oom": oom_killed
-                        or now - self._oom_at.get(container_name, float("-inf"))
-                        < self.INTENTIONAL_STOP_WINDOW,
-                        "_intentional": now - self._stopped_at.get(container_name, float("-inf"))
-                        < self.INTENTIONAL_STOP_WINDOW,
-                    }, "crash")
+                    stopped_at = self._stopped_at.pop(container_name, float("-inf"))
+                    oom_at = self._oom_at.pop(container_name, float("-inf"))
+                    if self.alert_manager:
+                        self._queue_alert({
+                            **event,
+                            "_oom": oom_killed
+                            or now - oom_at < self.INTENTIONAL_STOP_WINDOW,
+                            "_intentional": now - stopped_at < self.INTENTIONAL_STOP_WINDOW,
+                        }, "crash")
 
         except docker.errors.APIError as e:
             logger.error(f"Docker API error: {e}")
@@ -604,6 +649,8 @@ class DockerEventMonitor:
 
         # Always track the crash for restart loop detection (even if muted/rate-limited)
         self._crash_tracker.record_crash(container_name)
+        # A held "recovered" for the previous crash is no longer true.
+        self._recovery_pending.pop(container_name, None)
 
         # Check if muted
         if self.mute_manager and self.mute_manager.is_muted(container_name):
@@ -700,48 +747,110 @@ class DockerEventMonitor:
         if not self._crash_tracker.should_send_recovery(container_name):
             return
 
-        self._crash_tracker.record_recovery_alert(container_name)
-        logger.info(f"Container {container_name} recovered after crash")
-
-        await self.alert_manager.send_recovery_alert(container_name)
-
-    async def _handle_health_event(self, event: dict[str, Any]) -> None:
-        """Handle a container health_status event — alert on unhealthy transition."""
-        if not self.alert_manager:
+        if self._is_muted(container_name):
+            logger.debug(f"Suppressed recovery alert for muted container: {container_name}")
             return
+
+        logger.info(f"Container {container_name} recovered after crash")
+        if container_name in self._crash_pending:
+            # The crash alert is still waiting for Telegram. Sent ahead of it,
+            # "recovered" would be followed by "crashed" and read as down.
+            self._hold_recovery(container_name)
+            return
+        await self._deliver_recovery(container_name)
+
+    def _is_muted(self, container_name: str) -> bool:
+        return bool(self.mute_manager and self.mute_manager.is_muted(container_name))
+
+    def _hold_recovery(self, container_name: str) -> None:
+        self._recovery_pending.pop(container_name, None)
+        self._recovery_pending[container_name] = None
+        while len(self._recovery_pending) > self.MAX_PENDING_RECOVERIES:
+            dropped = next(iter(self._recovery_pending))
+            del self._recovery_pending[dropped]
+            logger.error(f"Dropped undelivered recovery alert for {dropped}: too many pending")
+
+    async def _deliver_recovery(self, container_name: str) -> bool:
+        """Send a recovery alert; start its cooldown only once delivered.
+
+        A failed send is held for the reconcile pass: the crash alert is
+        retried until it gets through, and a crash that reaches the chat
+        without its recovery tells the user a running container is down.
+        """
+        assert self.alert_manager is not None
+        if await self.alert_manager.send_recovery_alert(container_name):
+            self._recovery_pending.pop(container_name, None)
+            self._crash_tracker.record_recovery_alert(container_name)
+            return True
+        logger.warning(f"Recovery alert for {container_name} not delivered; will retry")
+        self._hold_recovery(container_name)
+        return False
+
+    async def _retry_pending_recoveries(self) -> bool:
+        """Retry held recovery alerts, stopping at the first that still fails."""
+        for name in list(self._recovery_pending):
+            info = self.state_manager.get(name)
+            if self._is_muted(name) or info is None or info.status != "running":
+                # Muted since, or down again: "recovered" is unwanted or untrue.
+                self._recovery_pending.pop(name, None)
+                continue
+            if name in self._crash_pending:
+                continue  # still behind its crash alert
+            if not await self._deliver_recovery(name):
+                return False
+        return True
+
+    async def _retry_autoheal_notices(self) -> bool:
+        """Resend auto-heal restart notices a Telegram outage swallowed."""
+        if self._auto_healer is None:
+            return True
+        return await self._auto_healer.retry_notices(skip=self._is_muted)
+
+    async def _handle_health_event(self, event: dict[str, Any], notify: bool = True) -> bool:
+        """Handle a container health_status event and alert on an unhealthy transition.
+
+        With ``notify`` False nothing is sent: an auto-heal still restarts and
+        holds its notice, and a plain alert stays pending. Returns False when a
+        message owed to the chat did not go out, so a retry pass can stop.
+        """
+        if not self.alert_manager:
+            return True
 
         container_name = event.get("Actor", {}).get("Attributes", {}).get("name", "")
         if not container_name or container_name in self.ignored_containers:
-            return
+            return True
 
         # Only alert once per unhealthy transition
         if container_name in self._unhealthy_alerted:
-            return
+            return True
 
         # Check mute. Remember it, so the reconcile pass announces it if the
         # container is still unhealthy when the mute ends.
-        if self.mute_manager and self.mute_manager.is_muted(container_name):
+        if self._is_muted(container_name):
             self._unhealthy_pending.add(container_name)
-            return
+            return True
         self._unhealthy_pending.discard(container_name)
         self._unhealthy_alerted.add(container_name)
 
         logger.info(f"Container {container_name} is unhealthy")
-        if self._auto_healer is not None and self._auto_healer.is_enabled(container_name):
-            outcome = await self._auto_healer.heal(container_name)
-            if outcome == "gave_up" and not self._auto_healer.give_up_announced(container_name):
+        healer = self._auto_healer
+        if healer is not None and healer.is_enabled(container_name):
+            outcome = await healer.heal(container_name, notify=notify)
+            if outcome == "gave_up":
+                if healer.give_up_announced(container_name):
+                    # Keep the flag so we stay quiet until a healthy
+                    # transition clears it.
+                    return True
                 # The give-up alert was lost: let the reconcile pass re-enter
                 # heal(), which resends it while the guard is still exhausted.
                 self._unhealthy_alerted.discard(container_name)
                 self._unhealthy_pending.add(container_name)
-            elif outcome != "gave_up":
-                # Let the post-restart unhealthy event re-enter heal(): the
-                # storm guard bounds the retry loop, not this dedup set. Once
-                # the healer gives up, keep the flag so we stay quiet until a
-                # healthy transition clears it.
-                self._unhealthy_alerted.discard(container_name)
-            return
-        sent = await self.alert_manager.send_health_alert(
+                return False
+            # Let the post-restart unhealthy event re-enter heal(): the storm
+            # guard bounds the retry loop, not this dedup set.
+            self._unhealthy_alerted.discard(container_name)
+            return not healer.notice_held(container_name)
+        sent = notify and await self.alert_manager.send_health_alert(
             container_name=container_name,
             health_status="unhealthy",
         )
@@ -749,24 +858,34 @@ class DockerEventMonitor:
             # Lost to a Telegram outage: let the reconcile pass try again.
             self._unhealthy_alerted.discard(container_name)
             self._unhealthy_pending.add(container_name)
+            return False
+        return True
 
     async def _reconcile_unhealthy(self) -> bool:
         """Announce containers still unhealthy whose alert was held back.
 
-        Returns False at the first one whose alert still fails, which ends the
-        whole retry pass: an outage costs one failed send per pass.
+        After the first failed send, the rest of the pass sends nothing, so an
+        outage costs one failed send per pass. Auto-heal containers are still
+        restarted in that pass, their notices held: a restart does not need
+        Telegram. Returns False when anything was left unsent.
         """
+        delivered = True
         for name in list(self._unhealthy_pending):
-            if self.mute_manager and self.mute_manager.is_muted(name):
+            if self._is_muted(name):
                 continue
             info = self.state_manager.get(name)
-            if info is None or info.health != "unhealthy":
+            # A stopped container keeps its last health status. It is not
+            # unhealthy, and auto-heal must never start what the user stopped.
+            if info is None or info.status != "running" or info.health != "unhealthy":
                 self._unhealthy_pending.discard(name)
                 continue
-            await self._handle_health_event({"Actor": {"Attributes": {"name": name}}})
-            if name in self._unhealthy_pending:
-                return False  # not muted, so back in the set means the send failed
-        return True
+            heals = self._auto_healer is not None and self._auto_healer.is_enabled(name)
+            if not delivered and not heals:
+                continue  # its alert waits for the next pass
+            event = {"Actor": {"Attributes": {"name": name}}}
+            if not await self._handle_health_event(event, notify=delivered):
+                delivered = False
+        return delivered
 
     def _get_container_image(self, container_name: str) -> str:
         """Get image name for a container from state manager."""

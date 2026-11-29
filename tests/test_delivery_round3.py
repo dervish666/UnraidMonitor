@@ -159,7 +159,7 @@ async def test_auto_heal_give_up_lost_to_outage_is_resent(tmp_path):
     unhealthy = {"Actor": {"Attributes": {"name": "plex"}}}
     # The reconcile pass only re-checks containers state says are unhealthy.
     monitor.state_manager.get = MagicMock(  # type: ignore[method-assign]
-        return_value=MagicMock(health="unhealthy"),
+        return_value=MagicMock(health="unhealthy", status="running"),
     )
 
     await monitor._handle_health_event(unhealthy)  # restart 1 of 1

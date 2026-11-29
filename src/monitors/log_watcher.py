@@ -25,9 +25,9 @@ LOG_STREAM_RETRY_SECONDS = 10.0
 LOG_QUEUE_MAX_LINES = 10000
 # Lines handled per wake-up before yielding to the rest of the bot.
 LOG_DRAIN_BATCH = 500
-# Within a batch, yield at least this often: a regex ignore under its own
-# time limit still costs tens of ms per long line, and 500 of them held the
-# event loop for over 30s.
+# Within a batch, yield at least this often. Added when regex ignores
+# searched on the event loop (500 long lines held it for over 30s); they now
+# wait on their own thread, and this still bounds the per-line work left.
 LOG_DRAIN_YIELD_SECONDS = 0.05
 # A single log line longer than this is cut. Error matching and alerts need
 # the start of a line; a 5 MB base64 blob on one line only costs memory.
@@ -430,18 +430,21 @@ class LogWatcher:
         if continuation.is_quiet_continuation(line):
             return
 
-        if should_alert_for_error(
-            container=container_name,
-            line=line,
-            error_patterns=self.error_patterns,
-            ignore_patterns=self.ignore_patterns,
-            ignore_manager=self.ignore_manager,
+        # should_alert_for_error, with the per-container ignores awaited: a
+        # regex ignore waits on its worker for up to the time limit, and that
+        # wait now happens off the event loop.
+        if not matches_error_pattern(line, self.error_patterns, self.ignore_patterns):
+            return
+        if self.ignore_manager is not None and await self.ignore_manager.is_ignored_async(
+            container_name, line,
         ):
-            logger.info(f"Error detected in {container_name}: {line[:100]}")
+            return
 
-            # Store in recent errors buffer
-            if self.recent_errors_buffer:
-                self.recent_errors_buffer.add(container_name, line)
+        logger.info(f"Error detected in {container_name}: {line[:100]}")
 
-            if self.on_error:
-                await self.on_error(container_name, line)
+        # Store in recent errors buffer
+        if self.recent_errors_buffer:
+            self.recent_errors_buffer.add(container_name, line)
+
+        if self.on_error:
+            await self.on_error(container_name, line)

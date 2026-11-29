@@ -7,8 +7,8 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from src.constants import IMAGE_UPDATE_MAX_SHOWN
 from src.utils.formatting import (
-    escape_markdown, format_bytes, format_uptime, parse_int, strip_log_timestamps,
-    truncate_callback_data,
+    escape_markdown, fit_callback, fit_name_and_text, format_bytes, format_uptime, parse_int,
+    strip_log_timestamps,
 )
 from src.utils.telegram_retry import send_with_retry
 from src.utils.sanitize import redact_secrets
@@ -219,13 +219,13 @@ Uptime: {uptime_str}"""
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="🔄 Restart", callback_data=truncate_callback_data("restart:", container_name)),
-                    InlineKeyboardButton(text="📋 Logs", callback_data=truncate_callback_data("logs:", f"{container_name}:50")),
-                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=truncate_callback_data("diagnose:", container_name)),
+                    InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", container_name)),
+                    InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
+                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", container_name)),
                 ],
                 [
-                    InlineKeyboardButton(text="🔕 Mute 1h", callback_data=truncate_callback_data("mute:", f"{container_name}:60")),
-                    InlineKeyboardButton(text="🔕 Mute 24h", callback_data=truncate_callback_data("mute:", f"{container_name}:1440")),
+                    InlineKeyboardButton(text="🔕 Mute 1h", callback_data=fit_callback("mute:", container_name, ":60")),
+                    InlineKeyboardButton(text="🔕 Mute 24h", callback_data=fit_callback("mute:", container_name, ":1440")),
                 ],
             ]
         )
@@ -265,20 +265,20 @@ Latest: `{display_error}`
 
 /logs {container_name} 50 - View last 50 lines"""
 
-        # Create inline keyboard with quick action buttons
-        # Telegram limits callback_data to 64 bytes (UTF-8 encoded)
+        # The preview is what gets cut first: the name has to survive for
+        # the handler to find the container at all.
         error_preview = strip_log_timestamps(error_line)
-        ignore_cb = truncate_callback_data(f"ignore_similar:{container_name}:", error_preview)
+        ignore_cb = fit_name_and_text("ignore_similar:", container_name, error_preview)
 
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(text="🔇 Ignore Similar", callback_data=ignore_cb),
-                    InlineKeyboardButton(text="🔕 Mute 1h", callback_data=truncate_callback_data("mute:", f"{container_name}:60")),
+                    InlineKeyboardButton(text="🔕 Mute 1h", callback_data=fit_callback("mute:", container_name, ":60")),
                 ],
                 [
-                    InlineKeyboardButton(text="📋 Logs", callback_data=truncate_callback_data("logs:", f"{container_name}:50")),
-                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=truncate_callback_data("diagnose:", container_name)),
+                    InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
+                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", container_name)),
                 ],
             ]
         )
@@ -337,18 +337,18 @@ Exceeded for: {duration_str}
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="📋 Logs", callback_data=truncate_callback_data("logs:", f"{container_name}:50")),
-                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=truncate_callback_data("diagnose:", container_name)),
+                    InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
+                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", container_name)),
                 ],
                 [
-                    InlineKeyboardButton(text="🔕 Mute 1h", callback_data=truncate_callback_data("mute:", f"{container_name}:60")),
-                    InlineKeyboardButton(text="🔕 Mute 24h", callback_data=truncate_callback_data("mute:", f"{container_name}:1440")),
-                    InlineKeyboardButton(text="🔕 Mute 1w", callback_data=truncate_callback_data("mute:", f"{container_name}:10080")),
+                    InlineKeyboardButton(text="🔕 Mute 1h", callback_data=fit_callback("mute:", container_name, ":60")),
+                    InlineKeyboardButton(text="🔕 Mute 24h", callback_data=fit_callback("mute:", container_name, ":1440")),
+                    InlineKeyboardButton(text="🔕 Mute 1w", callback_data=fit_callback("mute:", container_name, ":10080")),
                 ],
                 [
                     InlineKeyboardButton(
                         text=f"⚙️ Raise {metric.upper()} Limit",
-                        callback_data=truncate_callback_data("res_limit:", f"{container_name}:{metric}:{threshold}"),
+                        callback_data=fit_callback("res_limit:", container_name, f":{metric}:{threshold}"),
                     ),
                 ],
             ]
@@ -377,9 +377,9 @@ Exceeded for: {duration_str}
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="🔄 Restart", callback_data=truncate_callback_data("restart:", container_name)),
-                    InlineKeyboardButton(text="📋 Logs", callback_data=truncate_callback_data("logs:", f"{container_name}:50")),
-                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=truncate_callback_data("diagnose:", container_name)),
+                    InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", container_name)),
+                    InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
+                    InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", container_name)),
                 ],
             ]
         )
@@ -401,8 +401,8 @@ Exceeded for: {duration_str}
             text = (f"🔧 *Auto-restarted:* {safe_name}\n\n"
                     f"Container was unhealthy - auto-restarted (attempt {attempt}/{max_attempts}).")
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📋 Logs", callback_data=truncate_callback_data("logs:", f"{container_name}:50")),
-            InlineKeyboardButton(text="🔍 Diagnose", callback_data=truncate_callback_data("diagnose:", container_name)),
+            InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
+            InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", container_name)),
         ]])
         return await self._deliver(text, keyboard, f"Sent autoheal alert for {container_name} (gave_up={gave_up}, failed={failed})", "Failed to send autoheal alert")
 
@@ -414,7 +414,7 @@ Exceeded for: {duration_str}
         rows: list[list[InlineKeyboardButton]] = []
         for name, image in updates[:IMAGE_UPDATE_MAX_SHOWN]:
             lines.append(f"• {escape_markdown(name)} - {escape_markdown(image)}")
-            rows.append([InlineKeyboardButton(text=f"⬇️ Pull {name}", callback_data=truncate_callback_data("pull:", name))])
+            rows.append([InlineKeyboardButton(text=f"⬇️ Pull {name}", callback_data=fit_callback("pull:", name))])
         if len(updates) > IMAGE_UPDATE_MAX_SHOWN:
             lines.append(f"...and {len(updates) - IMAGE_UPDATE_MAX_SHOWN} more")
         keyboard = InlineKeyboardMarkup(inline_keyboard=rows)

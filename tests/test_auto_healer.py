@@ -87,3 +87,85 @@ async def test_window_expiry_resets_guard(monkeypatch):
     clock[0] += 61 * 60  # advance past the 60-minute window
     assert await healer.heal("radarr") == "restarted"
     assert controller.restart.await_count == 4
+
+
+# -- Restart notices a Telegram outage swallowed ---------------------------------
+
+def _never_skip(name: str) -> bool:
+    return False
+
+
+async def test_undelivered_restart_notice_is_held_and_resent():
+    healer, controller, alert = _make()
+    alert.send_autoheal_alert = AsyncMock(side_effect=[False, True])
+    assert await healer.heal("radarr") == "restarted"  # the restart does not wait on Telegram
+    assert healer.notice_held("radarr")
+
+    assert await healer.retry_notices(skip=_never_skip) is True
+    assert not healer.notice_held("radarr")
+    assert alert.send_autoheal_alert.await_count == 2
+    assert alert.send_autoheal_alert.call_args.kwargs["attempt"] == 1
+
+
+async def test_newer_restart_notice_replaces_the_held_one():
+    healer, controller, alert = _make()
+    alert.send_autoheal_alert = AsyncMock(return_value=False)
+    await healer.heal("radarr")
+    await healer.heal("radarr")
+
+    alert.send_autoheal_alert = AsyncMock(return_value=True)
+    await healer.retry_notices(skip=_never_skip)
+    alert.send_autoheal_alert.assert_awaited_once()
+    assert alert.send_autoheal_alert.call_args.kwargs["attempt"] == 2
+
+
+async def test_delivered_give_up_drops_the_held_restart_notice():
+    healer, controller, alert = _make(config=AutoHealConfig(
+        enabled=True, containers=["radarr"], max_restarts=1, window_minutes=60))
+    alert.send_autoheal_alert = AsyncMock(side_effect=[False, True])
+    await healer.heal("radarr")
+    assert await healer.heal("radarr") == "gave_up"
+    assert healer.give_up_announced("radarr")
+    assert not healer.notice_held("radarr")
+
+
+async def test_notify_false_restarts_and_holds_without_sending():
+    healer, controller, alert = _make(config=AutoHealConfig(
+        enabled=True, containers=["radarr"], max_restarts=1, window_minutes=60))
+    assert await healer.heal("radarr", notify=False) == "restarted"
+    controller.restart.assert_awaited_once_with("radarr")
+    assert healer.notice_held("radarr")
+
+    assert await healer.heal("radarr", notify=False) == "gave_up"
+    assert not healer.give_up_announced("radarr")  # asked again next pass
+    alert.send_autoheal_alert.assert_not_awaited()
+
+
+async def test_retry_notices_stops_at_the_first_failed_send():
+    healer, controller, alert = _make(config=AutoHealConfig(
+        enabled=True, containers=["radarr", "sonarr"], max_restarts=3, window_minutes=60))
+    await healer.heal("radarr", notify=False)
+    await healer.heal("sonarr", notify=False)
+    alert.send_autoheal_alert = AsyncMock(return_value=False)
+
+    assert await healer.retry_notices(skip=_never_skip) is False
+    alert.send_autoheal_alert.assert_awaited_once()
+    assert healer.notice_held("radarr") and healer.notice_held("sonarr")
+
+
+async def test_retry_notices_drops_skipped_containers_unsent():
+    healer, controller, alert = _make()
+    await healer.heal("radarr", notify=False)
+    assert await healer.retry_notices(skip=lambda name: name == "radarr") is True
+    assert not healer.notice_held("radarr")
+    alert.send_autoheal_alert.assert_not_awaited()
+
+
+async def test_held_notices_are_bounded_oldest_dropped():
+    names = [f"app{i}" for i in range(AutoHealer.MAX_PENDING_NOTICES + 2)]
+    healer, controller, alert = _make(config=AutoHealConfig(
+        enabled=True, containers=names, max_restarts=3, window_minutes=60))
+    for name in names:
+        await healer.heal(name, notify=False)
+    assert not healer.notice_held("app0") and not healer.notice_held("app1")
+    assert all(healer.notice_held(n) for n in names[2:])

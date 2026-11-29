@@ -144,8 +144,13 @@ class TestWrapperCoversWhatConsumersUse:
         new.attrs = {"NetworkSettings": {"Networks": {"bridge": {}}}}
         raw = _spec_client()
         raw.containers.get.side_effect = [old, new]
+        raw.containers.client.api.inspect_container.return_value = {
+            "State": {"Status": "running", "Running": True, "StartedAt": "t0"}, "RestartCount": 0,
+        }
 
-        controller = ContainerController(SharedDockerClient(raw), [])  # type: ignore[arg-type]
+        controller = ContainerController(
+            SharedDockerClient(raw), [], stable_seconds=0, ready_poll_seconds=0,  # type: ignore[arg-type]
+        )
         result = await controller.pull_and_recreate("sonarr")
 
         assert "Failed to reconnect" not in result

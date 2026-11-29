@@ -16,6 +16,23 @@ from src.utils.telegram_format import markdown_to_telegram_html
 logger = logging.getLogger(__name__)
 
 
+def diagnosis_keyboard(container_name: str) -> InlineKeyboardMarkup:
+    """The buttons under a diagnosis: More Details, Restart, Logs.
+
+    Shared by /diagnose and the Diagnose button on alerts. The alert button's
+    reply asked "Want more details?" with no button to say yes.
+    """
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📋 More Details", callback_data=fit_callback("diag_details:", container_name)),
+            InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", container_name)),
+        ],
+        [
+            InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
+        ],
+    ])
+
+
 def _extract_from_reply(reply_message: Message) -> tuple[str | None, str]:
     """Extract container name and alert context from an alert message.
 
@@ -99,16 +116,7 @@ def diagnose_command(
         context.brief_summary = analysis
         diagnostic_service.store_context(user_id, context)
 
-        # Build action buttons
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="📋 More Details", callback_data=fit_callback("diag_details:", actual_name)),
-                InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", actual_name)),
-            ],
-            [
-                InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", actual_name, ":50")),
-            ],
-        ])
+        keyboard = diagnosis_keyboard(actual_name)
 
         # analysis is LLM Markdown; render the whole reply as Telegram HTML.
         response = (

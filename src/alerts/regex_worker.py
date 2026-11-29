@@ -30,7 +30,11 @@ logger = logging.getLogger(__name__)
 # (\\w+\\s+\\w+x) takes about 40ms on a 3000-character line on an M1, and an
 # Unraid CPU may be several times slower.
 REGEX_MATCH_TIMEOUT_SECONDS = 0.5
-_START_TIMEOUT_SECONDS = 10.0
+# A fresh child answers in about 0.1s in the amd64 image (20ms on an M1), so
+# 2s is twenty times that and still covers a loaded server. A start that
+# fails is paid twice before the backoff below, and 10s each was 20s with
+# the log line waiting.
+_START_TIMEOUT_SECONDS = 2.0
 # After the worker fails twice in a row, regex ignores are skipped (fail open)
 # for this long instead of paying a start attempt on every log line.
 _BROKEN_BACKOFF_SECONDS = 300.0
@@ -71,6 +75,11 @@ class RegexWorker:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._broken_until = 0.0
+        # Wall-clock end of the same backoff, for /health to show.
+        self._broken_until_wall: float | None = None
+        # Set by close(): no new child is started after it, so a search still
+        # running on another thread cannot leave one behind across an exec.
+        self._closed = False
 
     def _read_line(self, proc: subprocess.Popen[bytes], timeout: float) -> bytes | None:
         """One reply line, or None if it did not arrive in time."""
@@ -142,8 +151,12 @@ class RegexWorker:
             if time.monotonic() < self._broken_until:
                 raise RegexWorkerError("regex worker unavailable")
             for attempt in (1, 2):  # a child that died between calls gets one restart
+                if self._closed:
+                    raise RegexWorkerError("regex worker closed")
                 try:
                     proc = self._proc or self._start()
+                    if self._closed:  # close() timed out waiting for this start
+                        raise RegexWorkerError("regex worker closed")
                     started = time.monotonic()
                     sent = self._write_all(proc, request, self._timeout)
                     reply = (
@@ -151,10 +164,13 @@ class RegexWorker:
                         if sent else None
                     )
                 except (OSError, EOFError, RegexWorkerError) as e:
-                    logger.error(f"Regex worker failed ({e!r}); restarting it")
                     self._stop()
+                    if self._closed:  # killed by close(), not broken
+                        raise RegexWorkerError("regex worker closed") from e
+                    logger.error(f"Regex worker failed ({e!r}); restarting it")
                     if attempt == 2:
                         self._broken_until = time.monotonic() + _BROKEN_BACKOFF_SECONDS
+                        self._broken_until_wall = time.time() + _BROKEN_BACKOFF_SECONDS
                         logger.error(
                             f"Regex ignores skipped for {_BROKEN_BACKOFF_SECONDS:.0f}s: worker unavailable"
                         )
@@ -166,9 +182,39 @@ class RegexWorker:
                 return reply == b"1"
             raise AssertionError("unreachable")
 
-    def close(self) -> None:
-        with self._lock:
-            self._stop()
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def skipped_until(self) -> float | None:
+        """Wall-clock time regex ignores are skipped until, or None if they run."""
+        until = self._broken_until_wall
+        if until is None or time.monotonic() >= self._broken_until:
+            return None
+        return until
+
+    def close(self, timeout: float | None = None) -> None:
+        """Kill and reap the child; this worker starts no other.
+
+        With a timeout, a search in flight on another thread does not hold
+        this up past it: the child is killed under that search, which then
+        fails like any dead worker (the line is let through).
+        """
+        self._closed = True
+        if self._lock.acquire(timeout=-1 if timeout is None else timeout):
+            try:
+                self._stop()
+            finally:
+                self._lock.release()
+            return
+        proc = self._proc
+        if proc is None:
+            return
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            logger.error(f"Regex worker {proc.pid} did not exit after kill")
 
 
 _worker: RegexWorker | None = None
@@ -182,3 +228,39 @@ def regex_worker() -> RegexWorker:
         if _worker is None:
             _worker = RegexWorker()
         return _worker
+
+
+def regex_ignores_skipped_until() -> float | None:
+    """When the process-wide worker's fail-open backoff ends (wall clock), or None.
+
+    Never starts a worker: a bot with no regex ignores has none to report.
+    """
+    with _worker_lock:
+        worker = _worker
+    return worker.skipped_until() if worker is not None else None
+
+
+def close_regex_worker(timeout: float | None = None) -> None:
+    """Kill and reap the process-wide worker, and start no other until reopened.
+
+    For os.execv: the new image is the same PID and never waits on the old
+    child, so a child left running became a zombie (the bot is PID 1 in the
+    container) or, mid-search, kept a CPU busy with nobody to kill it. The
+    closed worker stays in place, so a search racing the exec on another
+    thread fails open instead of starting a child the exec would strand.
+    """
+    global _worker
+    with _worker_lock:
+        if _worker is None:
+            _worker = RegexWorker()  # starts nothing; holds the closed state
+        worker = _worker
+        worker._closed = True
+    worker.close(timeout)
+
+
+def reopen_regex_worker() -> None:
+    """After a failed exec: the next search starts a fresh worker."""
+    global _worker
+    with _worker_lock:
+        if _worker is not None and _worker.closed:
+            _worker = None

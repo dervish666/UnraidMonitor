@@ -1,7 +1,10 @@
+import asyncio
+import functools
 import hashlib
 import logging
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -103,14 +106,31 @@ _ADVERSARIAL_PROBES = (
 )
 
 
+# Global inline flags such as (?i) or (?is), which Python accepts only at the
+# very start of a pattern. They add no node to the parse, so a .* after them
+# is the pattern's first item.
+_LEADING_FLAGS = re.compile(r"(?:\(\?[aiLmsux]+\))*")
+
+
+@functools.lru_cache(maxsize=512)
 def search_form(pattern: str) -> str:
     """The pattern as searched: a leading greedy or lazy .* removed.
 
     Only whether a line matches is used, and under search() a leading .*
     cannot change that (it can match nothing), but it makes the engine
     rescan the rest of the line from every start: .*(GET|POST) /api/.* took
-    about 60ms per 3000-character line, against under 1ms without it.
+    about 60ms per 3000-character line, against under 1ms without it. Global
+    flags in front are kept and the .* after them dropped; DOTALL changes
+    what . matches, not that .* can match nothing. Verbose patterns are left
+    alone, because whitespace and comments make the text unsafe to cut.
+
+    Cached: it parses the pattern, and runs for every line a regex ignore checks.
     """
+    match = _LEADING_FLAGS.match(pattern)
+    flags = match.group(0) if match else ""
+    if "x" in flags:
+        return pattern
+    body = pattern[len(flags):]
     try:
         parsed = _sre_parse.parse(pattern, re.IGNORECASE)
     except re.error:
@@ -121,12 +141,12 @@ def search_form(pattern: str) -> str:
         and parsed[0][1][:2] == (0, _sre.MAXREPEAT)
         and list(parsed[0][1][2]) == [(_sre.ANY, None)]
     ):
-        prefix = ".*?" if pattern.startswith(".*?") else ".*"
-        if not pattern.startswith(prefix):
-            break  # flags or a group in front: leave it alone
-        pattern = pattern[len(prefix):]
-        parsed = _sre_parse.parse(pattern, re.IGNORECASE)
-    return pattern
+        prefix = ".*?" if body.startswith(".*?") else ".*"
+        if not body.startswith(prefix):
+            break  # a group or a scoped flag in front: leave it alone
+        body = body[len(prefix):]
+        parsed = _sre_parse.parse(flags + body, re.IGNORECASE)
+    return flags + body
 
 
 def validate_regex_pattern(pattern: str) -> tuple[bool, str]:
@@ -159,6 +179,21 @@ def validate_regex_pattern(pattern: str) -> tuple[bool, str]:
         # Says nothing about the pattern; the match-time limit still applies.
         logger.error(f"Could not probe regex {pattern!r}: {e}")
     return True, ""
+
+
+# One thread for every regex ignore search. The worker serves one search at a
+# time anyway, and asyncio's default pool also runs the Docker calls, which a
+# storm of lines each waiting up to the time limit would starve.
+_regex_executor: ThreadPoolExecutor | None = None
+_regex_executor_lock = threading.Lock()
+
+
+def _regex_thread() -> ThreadPoolExecutor:
+    global _regex_executor
+    with _regex_executor_lock:
+        if _regex_executor is None:
+            _regex_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="regex-ignore")
+        return _regex_executor
 
 
 def ignore_key(pattern: str) -> str:
@@ -243,34 +278,76 @@ class IgnoreManager:
                 self._defer_save = False
                 self._save_runtime_ignores()
 
+    def _substring_check(
+        self, container: str, message: str,
+    ) -> tuple[bool, tuple[str, ...], list[IgnorePattern]]:
+        """(ignored by a substring, texts to search, regexes still to search).
+
+        Every substring ignore is checked before any regex, so a regex that
+        overruns its limit cannot let through a line that a substring, which
+        costs nothing and cannot hang, would have hidden. The lock covers only
+        the snapshot: a search can take the worker's limit, and /ignores or an
+        add on the event loop must not wait behind it.
+        """
+        with self._lock:
+            config = self._config_ignores.get(container, [])
+            runtime = list(self._runtime_ignores.get(container, []))
+        message_lower = message.lower()
+        message_stripped = strip_log_timestamps(message)
+        message_stripped_lower = message_stripped.lower()
+        # Config ignores are always substring, case-insensitive.
+        for pattern in config:
+            pattern_lower = pattern.lower()
+            if pattern_lower in message_lower or pattern_lower in message_stripped_lower:
+                return True, (), []
+
+        texts = (message,) if message_stripped == message else (message, message_stripped)
+        regexes: list[IgnorePattern] = []
+        for ignore_pattern in runtime:
+            if ignore_pattern.match_type == "regex":
+                if not ignore_pattern.disabled:
+                    regexes.append(ignore_pattern)
+            elif ignore_pattern.matches(*texts):
+                return True, texts, []
+        return False, texts, regexes
+
+    @staticmethod
+    def _regex_check(regexes: list[IgnorePattern], texts: tuple[str, ...]) -> bool:
+        """Search the regexes in the worker; blocks up to its limit per search."""
+        for ignore_pattern in regexes:
+            was_disabled = ignore_pattern.disabled
+            if ignore_pattern.matches(*texts):
+                return True
+            if ignore_pattern.disabled and not was_disabled:
+                # It just overran its limit. Let this line through rather
+                # than risk another limit (and worker restart) per regex.
+                return False
+        return False
+
     def is_ignored(self, container: str, message: str) -> bool:
         """Check if message should be ignored.
 
         Also checks against a timestamp-stripped version of the message so that
         patterns created without timestamps still match log lines that have them.
+        Blocks while a regex ignore searches; on the event loop, use
+        is_ignored_async.
         """
-        with self._lock:
-            # Check config ignores (always substring, case-insensitive)
-            message_lower = message.lower()
-            message_stripped = strip_log_timestamps(message)
-            message_stripped_lower = message_stripped.lower()
-            for pattern in self._config_ignores.get(container, []):
-                pattern_lower = pattern.lower()
-                if pattern_lower in message_lower or pattern_lower in message_stripped_lower:
-                    return True
+        ignored, texts, regexes = self._substring_check(container, message)
+        return ignored or (bool(regexes) and self._regex_check(regexes, texts))
 
-            # Check runtime ignores (can be regex or substring)
-            texts = (message,) if message_stripped == message else (message, message_stripped)
-            for ignore_pattern in self._runtime_ignores.get(container, []):
-                was_disabled = ignore_pattern.disabled
-                if ignore_pattern.matches(*texts):
-                    return True
-                if ignore_pattern.disabled and not was_disabled:
-                    # It just overran its limit. Let this line through rather
-                    # than risk another limit (and worker restart) per regex.
-                    return False
+    async def is_ignored_async(self, container: str, message: str) -> bool:
+        """is_ignored with the regex searches on their own thread.
 
-            return False
+        A search waits on the worker for up to its limit, and on the event
+        loop that wait held up every alert and command. Substring ignores
+        still run inline: they cost microseconds, and a thread hop per line
+        would cost more than they do.
+        """
+        ignored, texts, regexes = self._substring_check(container, message)
+        if ignored or not regexes:
+            return ignored
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_regex_thread(), self._regex_check, regexes, texts)
 
     def add_ignore_pattern(
         self,

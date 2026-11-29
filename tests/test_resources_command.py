@@ -115,3 +115,54 @@ def test_resources_command_in_help():
     from src.bot.commands import _HELP_SECTIONS
     containers_content = _HELP_SECTIONS["containers"][2]
     assert "/resources" in containers_content
+
+
+async def test_resources_partial_name_resolves_to_the_container():
+    """/resources rad is documented to mean radarr. The name used to go to
+    Docker as typed, where only an exact name exists."""
+    from src.bot.resources_command import resources_command
+    from src.config import ResourceConfig
+    from src.models import ContainerInfo
+    from src.monitors.resource_monitor import ContainerStats
+    from src.state import ContainerStateManager
+
+    state = ContainerStateManager()
+    state.update(ContainerInfo("radarr", "running", None, "linuxserver/radarr", None))
+    state.update(ContainerInfo("plex", "running", None, "plexinc/pms-docker", None))
+    monitor = MagicMock()
+    monitor._config = ResourceConfig()
+
+    async def stats_for(name):  # Docker knows only exact names
+        if name == "radarr":
+            return ContainerStats("radarr", 12.0, 45.0, 1_200_000_000, 4_000_000_000)
+        return None
+    monitor.get_container_stats = AsyncMock(side_effect=stats_for)
+
+    message = MagicMock()
+    message.text = "/resources rad"
+    message.answer = AsyncMock()
+    await resources_command(monitor, state)(message)
+
+    monitor.get_container_stats.assert_awaited_once_with("radarr")
+    assert "Resources: radarr" in message.answer.call_args[0][0]
+
+
+async def test_resources_ambiguous_name_lists_the_matches():
+    from src.bot.resources_command import resources_command
+    from src.models import ContainerInfo
+    from src.state import ContainerStateManager
+
+    state = ContainerStateManager()
+    state.update(ContainerInfo("sonarr", "running", None, "img", None))
+    state.update(ContainerInfo("sonarr_4k", "running", None, "img", None))
+    monitor = MagicMock()
+    monitor.get_container_stats = AsyncMock()
+
+    message = MagicMock()
+    message.text = "/resources son"
+    message.answer = AsyncMock()
+    await resources_command(monitor, state)(message)
+
+    monitor.get_container_stats.assert_not_awaited()
+    text = message.answer.call_args[0][0]
+    assert "Multiple matches" in text and "sonarr\\_4k" in text
