@@ -448,14 +448,14 @@ async def test_unhealthy_storm_guard_end_to_end():
     alert.send_autoheal_alert = AsyncMock()
     controller = MagicMock()
     controller.is_protected.return_value = False
-    controller.restart = AsyncMock(return_value="✅ radarr restarted successfully")
+    controller.restart_if_unhealthy = AsyncMock(return_value="✅ radarr restarted successfully")
     config = AutoHealConfig(enabled=True, containers=["radarr"], max_restarts=3, window_minutes=60)
     mon = DockerEventMonitor(state_manager=ContainerStateManager(), alert_manager=alert)
     mon.set_auto_healer(AutoHealer(config=config, controller=controller, alert_manager=alert))
     event = {"Actor": {"Attributes": {"name": "radarr"}}, "_alert_type": "health"}
     for _ in range(6):  # container never transitions to healthy
         await mon._handle_health_event(event)
-    assert controller.restart.await_count == 3
+    assert controller.restart_if_unhealthy.await_count == 3
     gave_up_calls = [c for c in alert.send_autoheal_alert.call_args_list if c.kwargs["gave_up"]]
     assert len(gave_up_calls) == 1
     alert.send_health_alert.assert_not_awaited()

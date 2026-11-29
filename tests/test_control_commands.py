@@ -363,3 +363,123 @@ async def test_start_with_a_name_still_asks_for_confirmation():
     markup = answer.await_args.kwargs["reply_markup"]
     assert "Start radarr?" in text
     assert markup.inline_keyboard[0][0].callback_data == "ctrl_confirm:start:radarr"
+
+
+def _as_telegram_shows(markdown: str) -> str:
+    """``Message.text`` for a Markdown message: markers stripped, escapes undone."""
+    out, i = [], 0
+    while i < len(markdown):
+        if markdown[i] == "\\" and i + 1 < len(markdown):
+            out.append(markdown[i + 1])
+            i += 2
+            continue
+        if markdown[i] not in "*`":
+            out.append(markdown[i])
+        i += 1
+    return "".join(out)
+
+
+def _confirm_tap(data: str, shown: str | None) -> MagicMock:
+    callback = MagicMock()
+    callback.data = data
+    callback.answer = AsyncMock()
+    callback.message = MagicMock(spec=Message)
+    callback.message.text = shown
+    callback.message.edit_text = AsyncMock()
+    callback.message.chat = MagicMock()
+    callback.message.chat.id = 12345
+    callback.message.bot = MagicMock()
+    callback.message.bot.send_chat_action = AsyncMock()
+    return callback
+
+
+def _long_names() -> tuple[str, str]:
+    """Two 60-character names that a 64-byte Confirm button cuts to the same stem."""
+    stem = "linuxserver-sonarr-anime-4k-hdr-remux-library-mirror"  # 52, past every cut
+    return (stem + "-primary", stem + "-replica")
+
+
+@pytest.mark.parametrize("action", ["restart", "stop", "pull"])
+async def test_stale_confirm_does_not_act_on_a_different_long_name(action):
+    """The confirmation was for one container; it was removed and another with
+    the same 40-byte start exists now. The cut name resolves to the newcomer,
+    and Confirm must refuse it."""
+    from src.bot.control_commands import build_confirmation, create_ctrl_confirm_callback
+    from src.models import ContainerInfo
+    from src.state import ContainerStateManager
+    from src.utils.formatting import resolve_cut_name
+
+    asked, other = _long_names()
+    assert len(asked) == len(other) == 60
+    text, keyboard = build_confirmation(action, asked, "running")
+    data = keyboard.inline_keyboard[0][0].callback_data
+    assert data is not None and data.endswith("…")  # the name was cut to fit
+
+    state = ContainerStateManager()
+    state.update(ContainerInfo(other, "running", None, "img:latest", None))  # asked is gone
+    # The dangerous state: the cut name alone now points at the other one.
+    assert resolve_cut_name(data.split(":", 2)[2], state.get_all_names()) == other
+    controller = MagicMock()
+    controller.is_protected.return_value = False
+    controller.restart = AsyncMock()
+    controller.stop = AsyncMock()
+    controller.pull_and_recreate = AsyncMock()
+
+    callback = _confirm_tap(data, _as_telegram_shows(text))
+    await create_ctrl_confirm_callback(state, controller)(callback)
+
+    controller.restart.assert_not_awaited()
+    controller.stop.assert_not_awaited()
+    controller.pull_and_recreate.assert_not_awaited()
+    controller.is_protected.assert_not_called()
+    assert "Could not match" in callback.answer.await_args.args[0]
+    callback.message.edit_text.assert_not_awaited()
+
+
+async def test_confirm_with_a_cut_name_acts_when_the_question_names_it():
+    from src.bot.control_commands import build_confirmation, create_ctrl_confirm_callback
+    from src.models import ContainerInfo
+    from src.state import ContainerStateManager
+
+    asked, other = _long_names()
+    text, keyboard = build_confirmation("restart", asked, "running")
+    data = keyboard.inline_keyboard[0][0].callback_data
+    assert data is not None
+
+    state = ContainerStateManager()
+    state.update(ContainerInfo(asked, "running", None, "img:latest", None))
+    controller = MagicMock()
+    controller.is_protected.return_value = False
+    controller.restart = AsyncMock(return_value=f"✅ {asked} restarted successfully")
+
+    await create_ctrl_confirm_callback(state, controller)(
+        _confirm_tap(data, _as_telegram_shows(text)),
+    )
+    controller.restart.assert_awaited_once_with(asked)
+
+    # The same button on a message that no longer reads (an old message
+    # Telegram can't return, or a different one) is refused.
+    controller.restart.reset_mock()
+    for shown in (None, "", f"🔄 Restart {other}?"):
+        await create_ctrl_confirm_callback(state, controller)(_confirm_tap(data, shown))
+    controller.restart.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["restart", "stop", "start", "pull"])
+def test_confirmation_heading_shows_an_underscore_name_without_a_backslash(action):
+    """Markdown V1 has no escapes inside bold: ``*Restart my\\_app?*`` showed a backslash."""
+    from src.bot.control_commands import build_confirmation
+
+    text, _ = build_confirmation(action, "my_app", "running")
+    heading = text.splitlines()[0]
+
+    assert "*my\\_app" not in heading  # no escape inside a bold run
+    assert f"{action.capitalize()} my_app?" in _as_telegram_shows(heading)
+
+
+def test_progress_lines_bold_an_underscore_name_without_a_backslash():
+    from src.bot.control_commands import pull_progress_text
+
+    text = pull_progress_text("my_app")
+    assert "*my\\_app*" not in text
+    assert "Updating my_app: pulling" in _as_telegram_shows(text)

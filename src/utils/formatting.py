@@ -3,13 +3,15 @@
 import logging
 import re
 from datetime import datetime, timedelta
-from typing import Any, Iterable
+from typing import Any, Iterable, cast
 
-from aiogram.types import Message, MaybeInaccessibleMessage
+from aiogram.types import InaccessibleMessage, Message, MaybeInaccessibleMessage
 from aiogram.exceptions import TelegramBadRequest
 
+from src.alerts.loudness import bot_timezone
 from src.constants import MAX_CONTAINER_NAME_LENGTH
 from src.utils.telegram_format import strip_html_tags
+from src.utils.telegram_retry import markdown_to_plain
 
 logger = logging.getLogger(__name__)
 
@@ -25,20 +27,20 @@ def validate_container_name(name: str) -> bool:
     return bool(_VALID_CONTAINER_NAME.match(name))
 
 
-def _strip_markdown(text: str) -> str:
-    """Strip Markdown V1 formatting characters for plain-text fallback."""
-    return text.replace("*", "").replace("`", "").replace("_", "").replace("[", "").replace("]", "")
-
-
 def _plain_fallback(text: str, parse_mode: str | None) -> str:
-    """Reduce formatted text to plain text for the parse-failure fallback."""
+    """Reduce formatted text to plain text for the parse-failure fallback.
+
+    Markdown goes through the same unescaping as an alert's resend: deleting
+    every "_" and keeping the backslash turned ``home\\_assistant`` into
+    ``home\\assistant``.
+    """
     if parse_mode == "HTML":
         return strip_html_tags(text)
-    return _strip_markdown(text)
+    return markdown_to_plain(text)
 
 
 async def safe_reply(
-    message: Message,
+    message: "Message | InaccessibleMessage",
     text: str,
     parse_mode: str = "Markdown",
     **kwargs: Any,
@@ -58,12 +60,21 @@ async def safe_edit(
     parse_mode: str = "Markdown",
     **kwargs: Any,
 ) -> Message | bool:
-    """Edit a message with formatting, falling back to plain text on parse failure."""
+    """Edit a message with formatting, falling back to plain text on parse failure.
+
+    A message the bot can no longer reach (deleted, or too old) arrives as an
+    InaccessibleMessage, which has no edit_text; the text goes out as a new
+    message instead.
+    """
+    if isinstance(message, InaccessibleMessage):
+        logger.debug("Message is inaccessible; sending the edit as a new message")
+        return await safe_reply(message, text, parse_mode=parse_mode, **kwargs)
+    target = cast(Message, message)
     try:
-        return await message.edit_text(text, parse_mode=parse_mode, **kwargs)  # type: ignore[union-attr]
+        return await target.edit_text(text, parse_mode=parse_mode, **kwargs)
     except TelegramBadRequest as e:
         if "can't parse entities" in str(e):
-            return await message.edit_text(_plain_fallback(text, parse_mode), **kwargs)  # type: ignore[union-attr]
+            return await target.edit_text(_plain_fallback(text, parse_mode), **kwargs)
         if "message is not modified" in str(e):
             # Benign: a Refresh that found nothing changed. The message already
             # shows what we wanted it to.
@@ -79,10 +90,7 @@ def format_mute_expiry(expiry: datetime) -> str:
     - Tomorrow: "until tomorrow 14:30"
     - Further: "until Feb 26 14:30"
     """
-    import os
-    from zoneinfo import ZoneInfo
-
-    tz = ZoneInfo(os.environ.get("TZ", "Europe/London"))
+    tz = bot_timezone()
     now = datetime.now(tz)
 
     # Make expiry timezone-aware if naive

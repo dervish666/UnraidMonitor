@@ -150,7 +150,7 @@ async def test_auto_heal_give_up_lost_to_outage_is_resent(tmp_path):
     monitor, bot = _docker_monitor(tmp_path)
     controller = MagicMock()
     controller.is_protected.return_value = False
-    controller.restart = AsyncMock(return_value="✅ plex restarted successfully")
+    controller.restart_if_unhealthy = AsyncMock(return_value="✅ plex restarted successfully")
     healer = AutoHealer(
         AutoHealConfig(enabled=True, containers=["plex"], max_restarts=1, window_minutes=60),
         controller, AlertManager(bot, chat_id=1),

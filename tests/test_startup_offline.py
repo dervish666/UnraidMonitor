@@ -142,3 +142,25 @@ async def test_health_shows_the_off_host_heartbeat():
     await health_command(datetime.now(UTC), heartbeat_ping=ping)(message)
     text = message.answer.call_args.args[0]
     assert "Off-host heartbeat" in text and "secret-token" not in text
+
+
+def test_census_counts_docker_as_answering_only_while_the_event_stream_is_up():
+    """shared_client.connected stays True through an outage; the census must not."""
+    from src.monitors.docker_events import DockerEventMonitor
+
+    monitor = DockerEventMonitor(state_manager=ContainerStateManager())
+    assert not startup_mod._docker_answering(monitor)  # never connected
+
+    monitor._client = MagicMock()
+    monitor._shared_client.replace(monitor._client)
+    monitor.poll_health.ok()
+    assert startup_mod._docker_answering(monitor)
+
+    monitor.poll_health.failed(ConnectionError("socket gone"))  # the stream broke
+    assert monitor.shared_client.connected  # the old reading would still say yes
+    assert not startup_mod._docker_answering(monitor)
+    monitor.poll_health.failed(ConnectionError("reconnect refused"))
+    assert not startup_mod._docker_answering(monitor)
+
+    monitor.poll_health.ok()  # _reconnect reloaded the container list
+    assert startup_mod._docker_answering(monitor)

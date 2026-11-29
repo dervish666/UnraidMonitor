@@ -18,12 +18,16 @@ from src.utils.formatting import (
 )
 from src.unraid.monitors.array_monitor import (
     cache_pools,
+    disk_label,
     disk_status_verdict,
+    disk_status_words,
     format_fs_usage,
     fs_usage,
     parity_writing,
+    pool_name,
 )
 from src.alerts.base_mute_manager import save_note_of
+from src.alerts.severity import bold_markdown
 
 if TYPE_CHECKING:
     from src.unraid.monitors.system_monitor import UnraidSystemMonitor
@@ -147,23 +151,29 @@ async def format_server_detailed(system_monitor: "UnraidSystemMonitor") -> str |
         if total_tb > 0:
             lines.append(f"*Storage:* {used_tb:.1f} / {total_tb:.1f} TB ({free_tb:.1f} TB free)")
 
-        # One line per cache pool, not per pool device: every device of a
-        # multi-device pool reports the same filesystem.
+        # One line per cache pool, not per pool device, read the way the
+        # pool alert reads it: usage from cache_pools(), the hottest member's
+        # temperature and the worst member's status, so a fault on cache2 is
+        # not hidden behind cache.
         caches = array.get("caches") or []
-        pooled = {name for pool in cache_pools(caches) for name in pool.devices[1:]}
+        pools = {pool.name: pool for pool in cache_pools(caches)}
         rebuilding = parity_writing(array)
+        members: dict[str, list[dict[str, Any]]] = {}
         for cache in caches:
-            name = str(cache.get("name") or "cache")
-            if name in pooled:
-                continue
+            members.setdefault(pool_name(str(cache.get("name") or "cache")), []).append(cache)
+        for name, devices in members.items():
             parts = []
-            usage = fs_usage(cache)
-            if usage is not None:
-                parts.append(format_fs_usage(*usage))
-            if cache.get("temp") is not None:
-                parts.append(f"{cache.get('temp')}°C")
-            parts.append(_status_text(cache, rebuilding))
-            lines.append(f"*{escape_markdown(name.title())}:* " + " • ".join(parts))
+            pool = pools.get(name)
+            if pool is not None:
+                parts.append(format_fs_usage(pool.used_kib, pool.size_kib))
+            temps = [
+                t for t in (d.get("temp") for d in devices)
+                if isinstance(t, (int, float)) and not isinstance(t, bool)
+            ]
+            if temps:
+                parts.append(f"{max(temps)}°C")
+            parts.append(escape_markdown(_status_text(_worst_device(devices, rebuilding), rebuilding)))
+            lines.append(bold_markdown(f"{name.title()}:") + " " + " • ".join(parts))
 
     return "\n".join(lines)
 
@@ -188,22 +198,24 @@ async def format_disks(system_monitor: "UnraidSystemMonitor") -> str | None:
     # progress, not a fault.
     rebuilding = parity_writing(array)
 
+    # The disk types the array monitor alerts with, so a disk is named the
+    # same here as in its alert ("Disk 3", "Parity disk").
     if parities:
         lines.append("*Parity:*")
         for parity in parities:
-            lines.append(_format_disk_line(parity, rebuilding))
+            lines.append(_format_disk_line(parity, rebuilding, "Parity Disk"))
         lines.append("")
 
     if disks:
         lines.append("*Data Disks:*")
         for disk in disks:
-            lines.append(_format_disk_line(disk, rebuilding))
+            lines.append(_format_disk_line(disk, rebuilding, "Data Disk"))
         lines.append("")
 
     if caches:
         lines.append("*Cache:*")
         for cache in caches:
-            lines.append(_format_disk_line(cache, rebuilding))
+            lines.append(_format_disk_line(cache, rebuilding, "Cache Disk"))
 
     return "\n".join(lines).rstrip()
 
@@ -268,7 +280,8 @@ def mute_server_command(
             message,
             f"🔇 *Muted all server alerts* {format_mute_expiry(expiry)}\n\n"
             f"System, array, and UPS alerts suppressed.\n"
-            f"Use `/unmute_server` to unmute early.{save_note_of(mute_manager)}",
+            # Outside a code span, which Telegram copies instead of running.
+            f"Use /unmute\\_server to unmute early.{save_note_of(mute_manager)}",
         )
 
     return handler
@@ -331,7 +344,7 @@ def mute_array_command(
             message,
             f"🔇 *Muted array alerts* {format_mute_expiry(expiry)}\n\n"
             f"Disk and parity alerts suppressed.\n"
-            f"Use `/unmute_array` to unmute early.{save_note_of(mute_manager)}",
+            f"Use /unmute\\_array to unmute early.{save_note_of(mute_manager)}",
         )
 
     return handler
@@ -357,20 +370,38 @@ def unmute_array_command(
     return handler
 
 
-_VERDICT_ICON = {"ok": "✅", "rebuilding": "🔄", "fault": "⚠️"}
+# A fault gets the disk alert's mark, so the view and the alert agree.
+_VERDICT_ICON = {"ok": "✅", "rebuilding": "🔄", "fault": "🔴"}
+_VERDICT_RANK = {"ok": 0, "rebuilding": 1, "fault": 2}
 
 
 def _status_text(disk: dict[str, Any], rebuilding: bool) -> str:
+    """``OK``, or the disk alert's words with the short code: ``disabled (DSBL)``.
+
+    Unescaped: the code can hold an underscore (``NP_MISSING``).
+    """
     status = str(disk.get("status") or "")
-    label = status.replace("DISK_", "") or "UNKNOWN"
-    if disk_status_verdict(status, rebuilding) == "rebuilding":
-        return f"{label} (being rebuilt)"
-    return label
+    code = status.replace("DISK_", "") or "UNKNOWN"
+    if disk_status_verdict(status, rebuilding) == "ok":
+        return code
+    phrase, _ = disk_status_words(status, rebuilding)
+    # A status with no words already names its code ("status DISK_FOO").
+    return phrase if status in phrase else f"{phrase} ({code})"
 
 
-def _format_disk_line(disk: dict[str, Any], rebuilding: bool = False) -> str:
+def _worst_device(devices: list[dict[str, Any]], rebuilding: bool) -> dict[str, Any]:
+    """The member whose status says most: a fault, then a rebuild, then OK."""
+    return max(
+        devices,
+        key=lambda d: _VERDICT_RANK[disk_status_verdict(str(d.get("status") or ""), rebuilding)],
+    )
+
+
+def _format_disk_line(
+    disk: dict[str, Any], rebuilding: bool = False, disk_type: str = "Disk",
+) -> str:
     """One disk: used/size (NN%) where it has a filesystem, else its size."""
-    name = escape_markdown(str(disk.get("name") or "unknown"))
+    name = escape_markdown(disk_label(str(disk.get("name") or "unknown"), disk_type))
     status = str(disk.get("status") or "")
     icon = _VERDICT_ICON[disk_status_verdict(status, rebuilding)]
 
@@ -389,7 +420,7 @@ def _format_disk_line(disk: dict[str, Any], rebuilding: bool = False) -> str:
     temp = disk.get("temp")
     if temp is not None:
         parts.append(f"{temp}°C")
-    parts.append(_status_text(disk, rebuilding))
+    parts.append(escape_markdown(_status_text(disk, rebuilding)))
     return f"  {icon} {name}: " + " • ".join(parts)
 
 

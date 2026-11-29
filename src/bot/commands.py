@@ -12,7 +12,9 @@ from src.utils.formatting import (
     escape_markdown, fit_callback, format_bytes, format_uptime, resolve_cut_name, safe_edit, safe_reply,
 )
 from src.utils.sanitize import sanitize_logs_for_display
+from src.alerts.severity import bold_markdown
 from src.bot.control_commands import resolve_container
+from src.bot.offline_report import START_PREFIX
 from src.bot.resources_command import format_progress_bar
 from src.services.docker_client import DockerClientLike
 
@@ -27,10 +29,13 @@ logger = logging.getLogger(__name__)
 # Help sections. Each line names the command it documents, and /help shows a
 # line only when that command is registered, so a feature that is off (no
 # Unraid key, no UPS, no LLM) is not offered. A note names the command it
-# depends on, or None when it always applies. Command lines are plain text
-# (escaped on render); notes are Markdown.
+# depends on, None when it always applies, or _NO_AI when it is shown only
+# while no AI provider is set up. Command lines are plain text (escaped on
+# render); notes are Markdown.
 _HelpLine = tuple[str, str]
 _HelpNote = tuple[str | None, str]
+
+_NO_AI = "!ai"
 
 _HELP: dict[str, tuple[str, str, list[_HelpLine], list[_HelpNote]]] = {
     "containers": (
@@ -90,21 +95,24 @@ _HELP: dict[str, tuple[str, str, list[_HelpLine], list[_HelpNote]]] = {
             ("health", "/health · Bot version, uptime & monitor status"),
             ("model", "/model · Switch LLM provider and model at runtime"),
         ],
-        [(None, "_Chat and AI analysis need an Anthropic, OpenAI or Ollama key_")],
+        [(_NO_AI, "_Chat and AI analysis need an Anthropic or OpenAI API key, or a local Ollama server_")],
     ),
 }
 
 HELP_OVERVIEW = "📋 *Commands*\n\nChoose a category:"
 
 
-def _section_body(key: str, registered: set[str] | None) -> str:
+def _section_body(key: str, registered: set[str] | None, has_ai: bool | None = None) -> str:
     """One help section's text, keeping lines whose command is registered.
 
-    *registered* None keeps every line (no dispatcher to ask).
+    *registered* None keeps every line (no dispatcher to ask). *has_ai*
+    True drops the how-to-get-AI note; None (unknown) keeps it.
     """
     _, _, lines, notes = _HELP[key]
 
     def shown(command: str | None) -> bool:
+        if command == _NO_AI:
+            return has_ai is not True
         return command is None or registered is None or command in registered
 
     body = [escape_markdown(text) for command, text in lines if shown(command)]
@@ -159,14 +167,22 @@ def help_command(dp: "Dispatcher | None" = None) -> Callable[[Message], Awaitabl
     return handler
 
 
-def help_section_callback(dp: "Dispatcher | None" = None) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for help section button callback."""
+def help_section_callback(
+    dp: "Dispatcher | None" = None,
+    has_ai: Callable[[], bool] | None = None,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for help section button callback.
+
+    *has_ai* says whether an AI provider is set up now (read per tap, since
+    /model can change it); without it the how-to-get-AI note is always shown.
+    """
     async def handler(callback: CallbackQuery) -> None:
         data = callback.data or ""
         section_key = data.split(":", 1)[1] if ":" in data else ""
 
         section = _HELP.get(section_key)
-        content = _section_body(section_key, _registered(dp)) if section else ""
+        ai = has_ai() if has_ai is not None else None
+        content = _section_body(section_key, _registered(dp), ai) if section else ""
         if not section or not content:
             await callback.answer("Unknown section")
             return
@@ -200,15 +216,20 @@ def help_back_callback(dp: "Dispatcher | None" = None) -> Callable[[CallbackQuer
 STATUS_DETAIL_PREFIX = "status:"
 
 
+def _is_unhealthy(c: ContainerInfo) -> bool:
+    """Failing its healthcheck now. A stopped container keeps its last health
+    status, so only a running one counts."""
+    return c.status == "running" and c.health == "unhealthy"
+
+
 def _needs_attention(state: ContainerStateManager) -> list[tuple[str, ContainerInfo]]:
     """Unhealthy containers first (running but failing), then stopped ones.
 
     Each container once, with the mark its button shows.
     """
     containers = sorted(state.get_all(), key=lambda c: c.name.lower())
-    unhealthy = [("⚠️", c) for c in containers if c.health == "unhealthy"]
-    seen = {c.name for _, c in unhealthy}
-    stopped = [("🔴", c) for c in containers if c.status != "running" and c.name not in seen]
+    unhealthy = [("⚠️", c) for c in containers if _is_unhealthy(c)]
+    stopped = [("🔴", c) for c in containers if c.status != "running"]
     return unhealthy + stopped
 
 
@@ -224,7 +245,7 @@ def status_summary_view(
     all_containers = state.get_all()
 
     stopped = [escape_markdown(c.name) for c in all_containers if c.status != "running"]
-    unhealthy = [escape_markdown(c.name) for c in all_containers if c.health == "unhealthy"]
+    unhealthy = [escape_markdown(c.name) for c in all_containers if _is_unhealthy(c)]
 
     lines = [
         "📊 *Container Status*",
@@ -288,8 +309,8 @@ async def format_container_details(
     status_emoji = "🟢" if container.status == "running" else "🔴"
 
     lines = [
-        # Escaped: Docker names may contain "_", which Markdown reads as italics.
-        f"*{escape_markdown(container.name)}*",
+        # V1 allows no escape inside bold, and Docker names may contain "_".
+        bold_markdown(container.name),
         "",
         f"Status: {status_emoji} {container.status}",
         f"Health: {health_emoji.get(container.health, '➖')} {container.health or 'no healthcheck'}",
@@ -338,14 +359,29 @@ async def format_container_details(
     return "\n".join(lines)
 
 
-def _details_keyboard(name: str) -> InlineKeyboardMarkup:
-    """Logs, Diagnose and Restart for one container: Docker-only handlers."""
+# Statuses where Start is the action: Restart on a container that is not
+# running reads as nonsense, and its confirmation says "restart" for a start.
+_STARTABLE = frozenset({"exited", "created", "dead"})
+
+
+def _details_keyboard(container: ContainerInfo) -> InlineKeyboardMarkup:
+    """Logs, Diagnose and Restart (or Start, when it is stopped) for one
+    container: Docker-only handlers.
+
+    Start goes through the ask-first start: handler, the same as the
+    "did not come back" alert, which confirms before anything starts.
+    """
+    name = container.name
+    if container.status in _STARTABLE:
+        action = InlineKeyboardButton(text="▶️ Start", callback_data=fit_callback(START_PREFIX, name))
+    else:
+        action = InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", name))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", name, ":50")),
                 InlineKeyboardButton(text="🔍 Diagnose", callback_data=fit_callback("diagnose:", name)),
-                InlineKeyboardButton(text="🔄 Restart", callback_data=fit_callback("restart:", name)),
+                action,
             ],
         ]
     )
@@ -381,7 +417,7 @@ def status_command(
             return
 
         response = await format_container_details(container, resource_monitor)
-        await safe_reply(message, response, reply_markup=_details_keyboard(container.name))
+        await safe_reply(message, response, reply_markup=_details_keyboard(container))
 
     return handler
 
@@ -407,7 +443,7 @@ def status_detail_callback(
         await callback.answer()
         if isinstance(callback.message, Message):
             response = await format_container_details(container, resource_monitor)
-            await safe_reply(callback.message, response, reply_markup=_details_keyboard(container.name))
+            await safe_reply(callback.message, response, reply_markup=_details_keyboard(container))
 
     return handler
 
@@ -455,8 +491,7 @@ def logs_command(
             log_text = log_bytes.decode("utf-8", errors="replace")
 
             # Account for header/footer when truncating to stay under Telegram 4096 char limit
-            safe_name = escape_markdown(container.name)
-            header = f"📋 *Logs: {safe_name}* (last {lines} lines)\n\n```\n"
+            header = f"📋 {bold_markdown(f'Logs: {container.name}')} (last {lines} lines)\n\n```\n"
             footer = "\n```"
             available = max_chars - len(header) - len(footer)
 

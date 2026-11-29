@@ -208,7 +208,7 @@ class UnraidSystemMonitor:
         async def send(notice: Notice) -> bool:
             body = message
             if notice.reminder:
-                body += f"\n\nStill going after {notice.open_seconds / 3600:.0f}h."
+                body += f"\n\nStill going after {notice.open_for}."
             urgent = kind == ALERT_KIND_MEMORY
             return bool(await self._on_alert(
                 title=title, message=body, alert_type="server", kind=kind,

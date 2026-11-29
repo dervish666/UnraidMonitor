@@ -182,7 +182,7 @@ ANNOUNCED_VERSION_PATH = "data/announced_version.json"
 WHATS_NEW: dict[str, list[str]] = {
     "0.24.0": [
         "Good news arrives silently, and optional quiet hours in config.yaml let only urgent alerts ring overnight. Crashes, disk faults and the UPS on battery still ring",
-        "A cache pool filling up now alerts, and /manage → Thresholds shows every threshold with buttons to raise or lower it",
+        "A cache pool filling up now alerts, and /manage → Thresholds shows the server, array and UPS thresholds with buttons to raise or lower them",
         "Choose which containers' logs are watched from /manage → Features. A container you install later gets one question: watch its logs?",
         "After the bot has been offline, this message says for how long, and a few minutes later one alert lists containers that did not come back, with Start buttons",
         "Diagnose works without an AI key: it shows Docker's facts and the recent log lines",
@@ -314,6 +314,14 @@ LAST_ALIVE_MAX_CONTAINERS = 500
 BOOT_TIME_LOOKUP_TIMEOUT_SECONDS = 10
 # One GET per heartbeat to bot.heartbeat_url, never retried within a beat.
 HEARTBEAT_URL_TIMEOUT_SECONDS = 10
+
+# Round 1 stream A: the "did not come back" census waits for autostart to finish.
+# Unraid starts containers one after another, some with a wait between them, so
+# after the grace period the list of missing containers must stay the same for
+# this long (two reconcile passes) before it is sent.
+OFFLINE_CENSUS_SETTLE_SECONDS = 60
+# A list that keeps changing is sent anyway this long after Docker first answered.
+OFFLINE_CENSUS_CAP_SECONDS = 900
 
 # B1: Unraid capacity episodes and explicit alert kinds.
 # A cache pool past this share of its filesystem gets an alert: a full pool

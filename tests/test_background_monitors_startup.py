@@ -110,3 +110,38 @@ async def test_failed_unraid_connect_warns_user_and_still_starts_monitors():
         assert "UNRAID_API_KEY" in bot.send_message.call_args.kwargs["text"]
     finally:
         await _cancel(bg)
+
+
+class _CrashingMonitor(_FakeMonitor):
+    async def start(self) -> None:
+        self._running = True
+        await asyncio.sleep(0)
+        raise RuntimeError("docker events loop exploded")
+
+
+class _EmptyLogWatcher(_FakeMonitor):
+    """LogWatcher.start() with nothing to watch: waits for a container to be added."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.containers: list[str] = []
+
+
+async def test_an_empty_log_watcher_does_not_keep_a_dead_bot_alive():
+    bg = _BackgroundTasks()
+    bg.monitor = _CrashingMonitor()
+    watcher = _EmptyLogWatcher()
+    bg.log_watcher = watcher
+    uc = _FakeUnraid(None, None, None)
+
+    await startup_mod._start_background_monitors(bg, None, uc, MagicMock(), MagicMock())
+    try:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert watcher.is_running
+        assert not bg.any_monitor_alive()
+
+        watcher.containers.append("plex")
+        assert bg.any_monitor_alive()
+    finally:
+        await _cancel(bg)

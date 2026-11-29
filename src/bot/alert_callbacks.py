@@ -33,11 +33,13 @@ from src.state import ContainerStateManager
 from src.services.container_control import ContainerController
 from src.bot.control_commands import build_confirmation
 from src.services.diagnostic import DiagnosticService
-from src.utils.formatting import validate_container_name, escape_markdown, extract_alert_container, fit_callback, format_duration_minutes, format_bytes, safe_edit, safe_reply, resolve_cut_name
+from src.utils.formatting import validate_container_name, extract_alert_container, fit_callback, format_duration_minutes, format_bytes, safe_edit, safe_reply, resolve_cut_name
 from src.bot.diagnose_command import diagnosis_reply
 from src.utils.sanitize import sanitize_logs_for_display
 from src.services.docker_client import DockerClientLike
 from src.alerts.base_mute_manager import save_note_of
+from src.alerts.severity import bold_markdown
+from src.utils.telegram_retry import markdown_to_plain
 
 if TYPE_CHECKING:
     from src.alerts.server_mute_manager import ServerMuteManager
@@ -212,9 +214,7 @@ def restart_callback(
             "restart", actual_name, info.status if info else "unknown"
         )
         if callback.message:
-            await callback.message.answer(
-                confirm_text, parse_mode="Markdown", reply_markup=keyboard
-            )
+            await safe_reply(callback.message, confirm_text, reply_markup=keyboard)
 
     return handler
 
@@ -257,7 +257,7 @@ def logs_callback(
             # Sanitize to remove sensitive data before display
             log_text = sanitize_logs_for_display(log_text)
 
-            response = f"*Logs: {escape_markdown(actual_name)}* (last {lines} lines)\n\n```\n{log_text}\n```"
+            response = f"{bold_markdown(f'Logs: {actual_name}')} (last {lines} lines)\n\n```\n{log_text}\n```"
 
             if callback.message:
                 try:
@@ -348,9 +348,14 @@ def diagnose_callback(
     return handler
 
 
+# The 🔔 Unmute button on a mute confirmation: mdu:<type>:<key>, the same
+# type and key scheme as the /manage → Mutes mdm: buttons, but its handler
+# edits the confirmation into "Unmuted" instead of opening the Mutes panel.
+UNMUTE_PREFIX = "mdu:"
+
+
 def unmute_keyboard(callback_data: str) -> InlineKeyboardMarkup:
-    """The 🔔 Unmute button on a mute confirmation, an mdm: button that the
-    /manage → Mutes handler answers."""
+    """The 🔔 Unmute button on a mute confirmation (an mdu: button)."""
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🔔 Unmute", callback_data=callback_data),
     ]])
@@ -364,7 +369,7 @@ def mute_callback(
     """Factory for mute button callback handler.
 
     *offer_unmute* adds an Unmute button to the confirmation. Pass it only
-    where the mdm: handler is registered, or the button does nothing.
+    where the mdu: handler is registered, or the button does nothing.
     """
 
     async def handler(callback: CallbackQuery) -> None:
@@ -387,13 +392,13 @@ def mute_callback(
         await callback.answer(f"Muted {actual_name} for {duration_str}")
 
         if callback.message:
-            await callback.message.answer(
-                f"🔕 Muted *{escape_markdown(actual_name)}* for {duration_str}\n"
+            await safe_reply(
+                callback.message,
+                f"🔕 Muted {bold_markdown(actual_name)} for {duration_str}\n"
                 f"Every alert for it is silenced, crashes included."
                 f"{save_note_of(mute_manager)}",
-                parse_mode="Markdown",
                 reply_markup=(
-                    unmute_keyboard(fit_callback("mdm:container:", actual_name))
+                    unmute_keyboard(fit_callback(f"{UNMUTE_PREFIX}container:", actual_name))
                     if offer_unmute else None
                 ),
             )
@@ -462,7 +467,7 @@ def mem_kill_callback(
 
         if callback.message:
             if result.success:
-                lines = [f"⏹ Stopped *{escape_markdown(container_name)}* to free memory."]
+                lines = [f"⏹ Stopped {bold_markdown(container_name)} to free memory."]
                 if result.freed_bytes:
                     lines.append(f"It was using ~{format_bytes(result.freed_bytes)}.")
                 if result.system_percent is not None:
@@ -474,7 +479,7 @@ def mem_kill_callback(
                     lines.append(
                         f"System memory now {result.system_percent:.0f}% ({free} free)."
                     )
-                await callback.message.answer(" ".join(lines), parse_mode="Markdown")
+                await safe_reply(callback.message, " ".join(lines))
             else:
                 await callback.message.answer(
                     f"❌ Failed to stop {container_name}. It may already be stopped."
@@ -523,7 +528,7 @@ def mem_restart_callback(
 
         if callback.message:
             if result.success:
-                lines = [f"🔄 Restarted *{escape_markdown(container_name)}* to reclaim memory."]
+                lines = [f"🔄 Restarted {bold_markdown(container_name)} to reclaim memory."]
                 if result.freed_bytes:
                     lines.append(f"It was using ~{format_bytes(result.freed_bytes)}.")
                 if result.system_percent is not None:
@@ -535,7 +540,7 @@ def mem_restart_callback(
                     lines.append(
                         f"System memory now {result.system_percent:.0f}% ({free} free)."
                     )
-                await callback.message.answer(" ".join(lines), parse_mode="Markdown")
+                await safe_reply(callback.message, " ".join(lines))
             else:
                 await callback.message.answer(
                     f"❌ Failed to restart {container_name}. Check its logs."
@@ -790,7 +795,7 @@ async def _apply_threshold(
         try:
             await callback.message.edit_text(msg, parse_mode="Markdown")
         except TelegramBadRequest:
-            await callback.message.answer(msg.replace("*", ""))
+            await callback.message.answer(markdown_to_plain(msg))
 
 
 def raise_limit_callback(
@@ -844,14 +849,14 @@ def raise_limit_callback(
             callback_data=fit_callback("res_set:", container_name, f":{metric}:0"),
         )])
 
-        safe_name = escape_markdown(container_name)
+        shown = bold_markdown(container_name)
         metric_label = "CPU" if metric == "cpu" else "Memory"
         ceiling = f"\nThis host maxes out at {cores * 100}% ({cores} cores)" if metric == "cpu" else ""
 
         if callback.message:
             try:
                 await callback.message.answer(
-                    f"⚙️ Set *{metric_label}* threshold for *{safe_name}*\nCurrent: {current_threshold}%{ceiling}",
+                    f"⚙️ Set *{metric_label}* threshold for {shown}\nCurrent: {current_threshold}%{ceiling}",
                     parse_mode="Markdown",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
                 )
@@ -884,14 +889,14 @@ def set_limit_callback(
         resource_config.set_threshold(container_name, metric, value)
 
         metric_label = "CPU" if metric == "cpu" else "Memory"
-        safe_name = escape_markdown(container_name)
+        shown = bold_markdown(container_name)
 
         if value == 0:
             cpu_default, mem_default = resource_config.get_thresholds(container_name)
             default_val = cpu_default if metric == "cpu" else mem_default
-            msg = f"↩️ *{metric_label}* threshold for *{safe_name}* reset to default ({default_val}%)"
+            msg = f"↩️ *{metric_label}* threshold for {shown} reset to default ({default_val}%)"
         else:
-            msg = f"✅ *{metric_label}* threshold for *{safe_name}* set to {value}%"
+            msg = f"✅ *{metric_label}* threshold for {shown} set to {value}%"
 
         await callback.answer(f"{'Reset' if value == 0 else 'Set'} to {value or 'default'}%")
 
@@ -899,7 +904,7 @@ def set_limit_callback(
             try:
                 await callback.message.edit_text(msg, parse_mode="Markdown")
             except TelegramBadRequest:
-                await callback.message.answer(msg.replace("*", ""))
+                await callback.message.answer(markdown_to_plain(msg))
 
     return handler
 
@@ -913,8 +918,8 @@ def category_mute_callback(
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Shared handler for the array/server/UPS mute buttons (<prefix>:<minutes>).
 
-    *unmute_data* (an mdm: callback) adds an Unmute button to the
-    confirmation; pass it only where the mdm: handler is registered.
+    *unmute_data* (an mdu: callback) adds an Unmute button to the
+    confirmation; pass it only where the mdu: handler is registered.
     *undo_text* replaces the "Use <unmute_command>" line, for a category
     whose only command would undo more than this mute.
     """
@@ -958,7 +963,7 @@ def array_mute_callback(
 
     return category_mute_callback(
         array_mute_manager.mute_array, "array", "/unmute_array",
-        "mdm:array:array" if offer_unmute else None,
+        f"{UNMUTE_PREFIX}array:array" if offer_unmute else None,
     )
 
 
@@ -1039,7 +1044,7 @@ def server_mute_callback(
     # or a power cut. /mute_server is the everything switch.
     return category_mute_callback(
         server_mute_manager.mute_system, "system", "/unmute_server",
-        "mdm:server:server" if offer_unmute else None,
+        f"{UNMUTE_PREFIX}server:server" if offer_unmute else None,
         # /unmute_server lifts the array and UPS mutes too.
         undo_text="To unmute early: /manage → Mutes.",
     )
@@ -1101,6 +1106,6 @@ def pull_callback(
         from src.bot.control_commands import build_confirmation
         text, keyboard = build_confirmation("pull", actual_name, status)
         if callback.message:
-            await callback.message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
+            await safe_reply(callback.message, text, reply_markup=keyboard)
 
     return handler

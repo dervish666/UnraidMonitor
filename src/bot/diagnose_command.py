@@ -143,7 +143,7 @@ def render_facts_html(context: DiagnosticContext, log_lines: int = DIAGNOSE_FACT
     lines.append("")
     lines.append(
         "<i>These are Docker's own records. For an AI reading of the logs, "
-        "add an Anthropic, OpenAI or Ollama key.</i>"
+        "add an Anthropic or OpenAI API key, or point OLLAMA_HOST at an Ollama server.</i>"
     )
     return "\n".join(lines)
 

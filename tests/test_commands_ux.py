@@ -41,7 +41,7 @@ from src.bot.manage_command import (
     feat_heal_toggle_callback,
     feat_memres_save_callback,
     feat_memres_toggle_callback,
-    manage_delete_mute_callback,
+    confirmation_unmute_callback,
 )
 from src.bot.setup_wizard import SetupWizard, WizardState
 from src.bot.telegram_bot import (
@@ -537,7 +537,7 @@ async def test_container_unmute_button_undoes_the_mute(tmp_path):
     unmute = _buttons(_reply_markup(confirm.answer))
     assert [b.text for b in unmute] == ["🔔 Unmute"]
 
-    await manage_delete_mute_callback(mutes, None, None)(_callback(unmute[0].callback_data, _message()))
+    await confirmation_unmute_callback(mutes, None, None)(_callback(unmute[0].callback_data, _message()))
 
     assert not mutes.is_muted(LONG)
     assert mutes.is_muted(NEIGHBOUR), "the cut name unmuted its neighbour"
@@ -552,7 +552,7 @@ async def test_system_unmute_button_lifts_only_the_system_mute(tmp_path):
     assert server_mutes.is_server_muted()
     data = _buttons(_reply_markup(confirm.answer))[0].callback_data
 
-    await manage_delete_mute_callback(
+    await confirmation_unmute_callback(
         MuteManager(json_path=str(tmp_path / "m.json")), server_mutes, server_mutes,
     )(_callback(data, _message()))
 

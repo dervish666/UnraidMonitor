@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
@@ -10,6 +11,7 @@ from docker.models.containers import Container
 from src.models import ContainerInfo
 from src.state import ContainerStateManager
 from src.services.docker_client import SharedDockerClient
+from src.utils.json_store import atomic_write_json, load_json, log_rejected
 from src.utils.poll_health import PollHealth
 
 if TYPE_CHECKING:
@@ -210,6 +212,7 @@ class DockerEventMonitor:
         rate_limiter: "RateLimiter | None" = None,
         mute_manager: "MuteManager | None" = None,
         docker_socket_path: str = "unix:///var/run/docker.sock",
+        unhealthy_alerted_path: str | None = None,
     ):
         self.state_manager = state_manager
         self.ignored_containers = set(ignored_containers or [])
@@ -232,7 +235,13 @@ class DockerEventMonitor:
         # "last event" counts a (re)connected stream as well as each event,
         # so a quiet but healthy daemon does not read as stale.
         self.poll_health = PollHealth(noun="event")
-        self._unhealthy_alerted: set[str] = set()  # Track containers already alerted as unhealthy
+        # Containers already announced unhealthy, one alert per episode. Kept
+        # in a file so a bot restart (every /manage feature toggle is one)
+        # does not announce, and auto-heal again, everything still unhealthy.
+        self._alerted_path = unhealthy_alerted_path
+        self._alerted_lock = threading.Lock()
+        self._unhealthy_alerted: set[str] = self._load_alerted()
+        self._alerted_saved: frozenset[str] = frozenset(self._unhealthy_alerted)
         # Seen unhealthy but not yet announced (muted, or the send failed).
         # Docker only emits a health event on a status change, so without
         # this a container that stays unhealthy past its mute stays silent.
@@ -263,6 +272,36 @@ class DockerEventMonitor:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    def _load_alerted(self) -> set[str]:
+        if not self._alerted_path:
+            return set()
+        data = load_json(self._alerted_path, list, label="unhealthy_alerted.json")
+        if data is None:
+            return set()
+        names = {n for n in data if isinstance(n, str) and n}
+        log_rejected("unhealthy_alerted.json", [repr(n) for n in data if not (isinstance(n, str) and n)])
+        return names
+
+    def _save_alerted(self) -> None:
+        """Write the announced-unhealthy set when it differs from the file.
+
+        Called from the events thread and the alert task, hence the lock. A
+        failed write is logged and retried on the next change; the worst case
+        is one repeat alert after a restart.
+        """
+        if not self._alerted_path:
+            return
+        with self._alerted_lock:
+            current = frozenset(self._unhealthy_alerted)
+            if current == self._alerted_saved:
+                return
+            try:
+                atomic_write_json(self._alerted_path, sorted(current))
+            except (OSError, TypeError) as e:
+                logger.error(f"Could not save unhealthy_alerted.json: {e}")
+                return
+            self._alerted_saved = current
 
     @property
     def crash_tracker(self) -> CrashTracker:
@@ -339,6 +378,7 @@ class DockerEventMonitor:
         alerts.
         """
         self._unhealthy_alerted.intersection_update(unhealthy)
+        self._save_alerted()
         fresh = unhealthy - self._unhealthy_alerted - self._unhealthy_pending
         self._unhealthy_pending.update(unhealthy - self._unhealthy_alerted)
         if fresh:
@@ -609,6 +649,7 @@ class DockerEventMonitor:
                         # each atomic and the loop only reads them per alert.
                         self._unhealthy_alerted.discard(container_name)
                         self._unhealthy_pending.discard(container_name)
+                        self._save_alerted()
 
                 # Queue die events for crash alert processing (thread-safe).
                 # The marks are consumed here, so the next die is judged alone.
@@ -864,6 +905,12 @@ class DockerEventMonitor:
         holds its notice, and a plain alert stays pending. Returns False when a
         message owed to the chat did not go out, so a retry pass can stop.
         """
+        try:
+            return await self._handle_unhealthy(event, notify)
+        finally:
+            self._save_alerted()
+
+    async def _handle_unhealthy(self, event: dict[str, Any], notify: bool) -> bool:
         if not self.alert_manager:
             return True
 
@@ -887,6 +934,13 @@ class DockerEventMonitor:
         healer = self._auto_healer
         if healer is not None and healer.is_enabled(container_name):
             outcome = await healer.heal(container_name, notify=notify)
+            if outcome == "skipped":
+                # Stopped, removed or healthy again by the time Docker was
+                # asked. Nothing is owed: the next unhealthy event (after a
+                # start, say) is a new episode.
+                self._unhealthy_alerted.discard(container_name)
+                self._unhealthy_pending.discard(container_name)
+                return True
             if outcome == "gave_up":
                 if healer.give_up_announced(container_name):
                     # Keep the flag so we stay quiet until a healthy

@@ -21,7 +21,9 @@ from src.alerts.rate_limiter import RateLimiter
 from src.config import AutoHealConfig
 from src.monitors.docker_events import DockerEventMonitor
 from src.services.auto_healer import AutoHealer
+from src.services.container_control import ContainerController
 from src.state import ContainerStateManager
+from src.utils.json_store import atomic_write_json
 
 
 class FakeBot:
@@ -89,7 +91,7 @@ class FakeDocker:
         return self.by_name[name]
 
 
-def _monitor(tmp_path, heal: tuple[str, ...] = ()):
+def _monitor(tmp_path, heal: tuple[str, ...] = (), alerted_path: str | None = None):
     bot = FakeBot()
     alerts = AlertManager(bot, chat_id=1)  # type: ignore[arg-type]
     mutes = MuteManager(json_path=str(tmp_path / "mutes.json"))
@@ -98,12 +100,16 @@ def _monitor(tmp_path, heal: tuple[str, ...] = ()):
         alert_manager=alerts,
         rate_limiter=RateLimiter(cooldown_seconds=900),
         mute_manager=mutes,
+        unhealthy_alerted_path=alerted_path,
     )
     fake = FakeDocker()
     monitor._client = fake.client
+    # The real check-then-restart against the fake daemon, so a container the
+    # fake says is stopped is refused the way Docker would refuse it.
+    real = ContainerController(fake.client, [])
     controller = MagicMock()
     controller.is_protected.return_value = False
-    controller.restart = AsyncMock(side_effect=lambda name: f"✅ {name} restarted successfully")
+    controller.restart_if_unhealthy = AsyncMock(side_effect=real.restart_if_unhealthy)
     config = AutoHealConfig(enabled=True, containers=list(heal), max_restarts=3, window_minutes=60)
     monitor.set_auto_healer(AutoHealer(config=config, controller=controller, alert_manager=alerts))
     return monitor, bot, mutes, fake, controller
@@ -164,12 +170,12 @@ async def test_unhealthy_at_boot_alerts_once_and_auto_heals(tmp_path):
     healed = [t for t in bot.texts if "Auto-restarted" in t]
     assert len(unhealthy) == 1 and "sonarr" in unhealthy[0]
     assert len(healed) == 1 and "radarr" in healed[0]
-    controller.restart.assert_awaited_once_with("radarr")
+    controller.restart_if_unhealthy.assert_awaited_once_with("radarr")
 
     await _retry_pass(monitor)
     await _retry_pass(monitor)
     assert len(bot.texts) == 2
-    assert controller.restart.await_count == 1
+    assert controller.restart_if_unhealthy.await_count == 1
 
 
 async def test_first_pass_comes_forward_only_when_something_is_unhealthy(tmp_path):
@@ -232,7 +238,7 @@ async def test_container_stopped_while_pending_is_not_alerted_or_healed(tmp_path
     await _retry_pass(monitor)
 
     assert bot.texts == []
-    controller.restart.assert_not_awaited()
+    controller.restart_if_unhealthy.assert_not_awaited()
 
 
 async def test_same_name_replacement_is_not_alerted_or_healed(tmp_path):
@@ -255,7 +261,7 @@ async def test_same_name_replacement_is_not_alerted_or_healed(tmp_path):
     await _retry_pass(monitor)
 
     assert bot.texts == []
-    controller.restart.assert_not_awaited()
+    controller.restart_if_unhealthy.assert_not_awaited()
 
 
 async def test_muted_unhealthy_at_boot_alerts_once_the_mute_ends(tmp_path):
@@ -271,6 +277,127 @@ async def test_muted_unhealthy_at_boot_alerts_once_the_mute_ends(tmp_path):
     await _retry_pass(monitor)
     await _retry_pass(monitor)
     assert len(bot.texts) == 1 and "UNHEALTHY" in bot.texts[0]
+
+
+# -- 1b. The announced set survives a bot restart -----------------------------------
+
+
+def _saved(path) -> list[str]:
+    import json
+    return json.loads(path.read_text())
+
+
+async def test_restart_does_not_reannounce_or_reheal_what_was_already_announced(tmp_path):
+    """Every /manage feature toggle restarts the bot. One alert per episode
+    has to hold across that, auto-heal's give-up included."""
+    import json
+
+    path = tmp_path / "unhealthy_alerted.json"
+    path.write_text(json.dumps(["sonarr", "radarr"]))
+    monitor, bot, _, fake, controller = _monitor(tmp_path, heal=("radarr",), alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy")
+    fake.put("radarr", health="unhealthy", cid="bbb222")
+    monitor.RESYNC_RECONCILE_DELAY_SECONDS = 0.0
+
+    monitor.load_initial_state()
+    await _retry_pass(monitor)
+    await _retry_pass(monitor)
+
+    assert bot.texts == []
+    controller.restart_if_unhealthy.assert_not_awaited()
+    assert sorted(_saved(path)) == ["radarr", "sonarr"]
+
+
+async def test_unhealthy_at_boot_with_no_saved_set_is_announced_and_saved(tmp_path):
+    path = tmp_path / "unhealthy_alerted.json"
+    monitor, bot, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy")
+    monitor.RESYNC_RECONCILE_DELAY_SECONDS = 0.0
+
+    monitor.load_initial_state()
+    await _alert_task_tick(monitor)
+
+    assert _count(bot, "UNHEALTHY") == 1
+    assert _saved(path) == ["sonarr"]
+
+    # The next start reads it back and stays quiet.
+    again, bot2, _, fake2, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake2.put("sonarr", health="unhealthy")
+    again.load_initial_state()
+    await _retry_pass(again)
+    assert bot2.texts == []
+
+
+async def test_container_that_recovered_while_the_bot_was_down_leaves_the_file(tmp_path):
+    import json
+
+    path = tmp_path / "unhealthy_alerted.json"
+    path.write_text(json.dumps(["plex", "sonarr"]))
+    monitor, bot, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("plex", health="healthy")
+    fake.put("sonarr", health="unhealthy", cid="bbb222")
+
+    monitor.load_initial_state()
+    assert _saved(path) == ["sonarr"]
+
+    # plex's next failure is a new episode and alerts.
+    fake.put("plex", health="unhealthy")
+    await _pump(monitor, [_health("plex", "unhealthy")])
+    assert _count(bot, "UNHEALTHY") == 1 and "plex" in bot.texts[0]
+    assert _saved(path) == ["plex", "sonarr"]
+
+
+async def test_healthy_event_clears_the_saved_entry_so_the_next_failure_alerts(tmp_path):
+    path = tmp_path / "unhealthy_alerted.json"
+    monitor, bot, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy")
+    await _pump(monitor, [_health("sonarr", "unhealthy")])
+    assert _saved(path) == ["sonarr"]
+
+    fake.put("sonarr", health="healthy")
+    await _pump(monitor, [_health("sonarr", "healthy")])
+    assert _saved(path) == []
+
+    again, bot2, _, fake2, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake2.put("sonarr", health="unhealthy")
+    again.RESYNC_RECONCILE_DELAY_SECONDS = 0.0
+    again.load_initial_state()
+    await _alert_task_tick(again)
+    assert _count(bot2, "UNHEALTHY") == 1
+
+
+async def test_unchanged_set_is_not_rewritten(tmp_path):
+    path = tmp_path / "unhealthy_alerted.json"
+    monitor, _, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("plex", health="healthy")
+    fake.put("sonarr", health="unhealthy", cid="bbb222")
+    with patch(
+        "src.monitors.docker_events.atomic_write_json",
+        side_effect=atomic_write_json,
+    ) as write:
+        await _pump(monitor, [_health("sonarr", "unhealthy", "bbb222")])
+        assert write.call_count == 1
+        # Same set: a resync, a repeat event and a healthy plex change nothing.
+        monitor.load_initial_state()
+        await _pump(monitor, [
+            _health("sonarr", "unhealthy", "bbb222"), _health("plex", "healthy"),
+        ])
+        assert write.call_count == 1
+    assert _saved(path) == ["sonarr"]
+
+
+async def test_unreadable_saved_set_is_quarantined_and_boot_announces(tmp_path):
+    path = tmp_path / "unhealthy_alerted.json"
+    path.write_text("{not json")
+    monitor, bot, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy")
+    monitor.RESYNC_RECONCILE_DELAY_SECONDS = 0.0
+
+    monitor.load_initial_state()
+    await _alert_task_tick(monitor)
+
+    assert _count(bot, "UNHEALTHY") == 1
+    assert list(tmp_path.glob("unhealthy_alerted.json.corrupt-*"))
 
 
 # -- 2. A stop or OOM mark explains one die only -----------------------------------
@@ -411,7 +538,7 @@ async def test_auto_heal_notice_lost_to_outage_is_resent_once(tmp_path):
     bot.down = True
 
     await _pump(monitor, [_health("sonarr", "unhealthy")])
-    controller.restart.assert_awaited_once_with("sonarr")
+    controller.restart_if_unhealthy.assert_awaited_once_with("sonarr")
     assert bot.texts == []
 
     bot.down = False
@@ -430,14 +557,85 @@ async def test_outage_pass_heals_everything_for_one_failed_send(tmp_path):
 
     await _retry_pass(monitor)
     assert bot.send_message.await_count == 1  # one failed send for the whole pass
-    assert sorted(c.args[0] for c in controller.restart.await_args_list) == ["lidarr", "radarr"]
+    assert sorted(c.args[0] for c in controller.restart_if_unhealthy.await_args_list) == ["lidarr", "radarr"]
 
     bot.down = False
     await _retry_pass(monitor)
     await _retry_pass(monitor)
     assert _count(bot, "UNHEALTHY") == 1 and _count(bot, "Auto-restarted") == 2
     assert len(bot.texts) == 3
-    assert controller.restart.await_count == 2
+    assert controller.restart_if_unhealthy.await_count == 2
+
+
+async def _queue_then_dispatch(monitor, events, between) -> None:
+    """Events go through the stream thread; ``between`` runs before the alert task gets them.
+
+    That gap is real: the alert task handles one event at a time, and a
+    Telegram retry ladder ahead of this one can hold it for seconds.
+    """
+    monitor._client.events.return_value = iter(events)
+    monitor._running = True
+    monitor._loop = asyncio.get_running_loop()
+    await asyncio.to_thread(monitor._event_loop)
+    await asyncio.sleep(0)
+    between()
+    while not monitor._pending_alerts.empty():
+        event = monitor._pending_alerts.get_nowait()
+        if event and event.get("_alert_type") == "health":
+            await monitor._handle_health_event(event)
+
+
+async def test_auto_heal_does_not_start_a_container_stopped_after_its_health_event(tmp_path):
+    """The user stops sonarr while its unhealthy event waits; auto-heal must not start it."""
+    monitor, bot, _, fake, controller = _monitor(tmp_path, heal=("sonarr",))
+    fake.put("sonarr", health="unhealthy")
+    original = fake.by_name["sonarr"]
+
+    def user_stops_it() -> None:
+        original.status = "exited"
+        original.attrs["State"].update(Status="exited", Running=False)
+
+    await _queue_then_dispatch(monitor, [_health("sonarr", "unhealthy")], user_stops_it)
+
+    controller.restart_if_unhealthy.assert_awaited_once_with("sonarr")
+    original.restart.assert_not_called()
+    assert bot.texts == []
+    healer = monitor._auto_healer
+    assert healer is not None and healer._prune_and_count("sonarr", time.monotonic()) == 0
+    assert not healer.notice_held("sonarr")
+    assert "sonarr" not in monitor._unhealthy_pending
+    assert "sonarr" not in monitor._unhealthy_alerted
+
+    await _retry_pass(monitor)
+    original.restart.assert_not_called()
+    assert bot.texts == []
+
+
+async def test_auto_heal_does_not_restart_a_container_healthy_again_by_then(tmp_path):
+    monitor, bot, _, fake, controller = _monitor(tmp_path, heal=("sonarr",))
+    fake.put("sonarr", health="unhealthy")
+    original = fake.by_name["sonarr"]
+
+    def it_recovers() -> None:
+        original.attrs["State"]["Health"]["Status"] = "healthy"
+
+    await _queue_then_dispatch(monitor, [_health("sonarr", "unhealthy")], it_recovers)
+
+    original.restart.assert_not_called()
+    assert bot.texts == []
+
+
+async def test_auto_heal_still_restarts_a_container_that_stays_unhealthy(tmp_path):
+    monitor, bot, _, fake, controller = _monitor(tmp_path, heal=("sonarr",))
+    fake.put("sonarr", health="unhealthy")
+    original = fake.by_name["sonarr"]
+
+    await _queue_then_dispatch(monitor, [_health("sonarr", "unhealthy")], lambda: None)
+
+    original.restart.assert_called_once()
+    assert _count(bot, "Auto-restarted") == 1
+    healer = monitor._auto_healer
+    assert healer is not None and healer._prune_and_count("sonarr", time.monotonic()) == 1
 
 
 async def test_held_auto_heal_notice_is_dropped_when_muted(tmp_path):

@@ -19,7 +19,7 @@ from src.utils.formatting import (
     resolve_cut_name,
     format_bytes,
     format_uptime,
-    _strip_markdown,
+    _plain_fallback,
 )
 
 
@@ -169,6 +169,35 @@ class TestSafeEdit:
             await safe_edit(message, "text")
 
 
+class TestSafeEditInaccessible:
+    """callback.message can be an InaccessibleMessage, which has no edit_text."""
+
+    @pytest.mark.asyncio
+    async def test_sends_a_new_message_instead_of_raising(self):
+        from unittest.mock import patch
+
+        from aiogram.types import Chat, InaccessibleMessage
+
+        message = InaccessibleMessage(chat=Chat(id=1, type="private"), message_id=7)
+        sent = MagicMock()
+        with patch.object(InaccessibleMessage, "answer", AsyncMock(return_value=sent)) as answer:
+            result = await safe_edit(message, "*x*", reply_markup=None)
+        assert result is sent
+        answer.assert_awaited_once_with("*x*", parse_mode="Markdown", reply_markup=None)
+
+    @pytest.mark.asyncio
+    async def test_parse_failure_on_the_new_message_falls_back_to_plain(self):
+        from unittest.mock import patch
+
+        from aiogram.types import Chat, InaccessibleMessage
+
+        message = InaccessibleMessage(chat=Chat(id=1, type="private"), message_id=7)
+        bad = TelegramBadRequest(method=MagicMock(), message="can't parse entities")
+        with patch.object(InaccessibleMessage, "answer", AsyncMock(side_effect=[bad, MagicMock()])) as answer:
+            await safe_edit(message, "*home\\_assistant*")
+        assert answer.await_args_list[1].args[0] == "home_assistant"
+
+
 class TestEscapeMarkdown:
     """Tests for escape_markdown."""
 
@@ -199,24 +228,22 @@ class TestEscapeMarkdown:
         assert escape_markdown("") == ""
 
 
-class TestStripMarkdown:
-    """Tests for _strip_markdown including F17 bracket fix."""
+class TestPlainFallback:
+    """The text sent when Telegram refuses the markup."""
 
-    def test_strips_asterisks(self):
-        assert _strip_markdown("*bold*") == "bold"
+    def test_unescapes_inside_bold(self):
+        # Deleting "_" and keeping "\\" used to give "home\\assistant".
+        assert _plain_fallback("*home\\_assistant*", "Markdown") == "home_assistant"
 
-    def test_strips_backticks(self):
-        assert _strip_markdown("`code`") == "code"
+    def test_strips_bold_and_code_markers(self):
+        assert _plain_fallback("*bold* and `code`", "Markdown") == "bold and code"
 
-    def test_strips_underscores(self):
-        assert _strip_markdown("_italic_") == "italic"
+    def test_keeps_bare_underscores_in_names(self):
+        # An unescaped name is the usual reason a parse failed.
+        assert _plain_fallback("Muted Unraid_Disk_4", "Markdown") == "Muted Unraid_Disk_4"
 
-    def test_strips_brackets(self):
-        """F17: Brackets should be stripped."""
-        assert _strip_markdown("[link](url)") == "link(url)"
-
-    def test_strips_all_combined(self):
-        assert _strip_markdown("*_`[text]`_*") == "text"
+    def test_html_tags_are_stripped(self):
+        assert _plain_fallback("<b>a &amp; b</b>", "HTML") == "a & b"
 
 
 class TestTruncateMessage:
@@ -294,6 +321,27 @@ class TestFormatMuteExpiry:
         future = datetime.now() + timedelta(hours=2)
         result = format_mute_expiry(future)
         assert result.startswith("until ")
+
+
+class TestFormatMuteExpiryTimezone:
+    """/mutes used to crash on a TZ that names no zone."""
+
+    @pytest.mark.parametrize("tz", ["", "Not/A_Zone"])
+    def test_unusable_tz_falls_back(self, monkeypatch, tz):
+        monkeypatch.setenv("TZ", tz)
+        result = format_mute_expiry(datetime.now() + timedelta(hours=2))
+        assert result.startswith("until ")
+
+    @pytest.mark.parametrize("tz", ["", "Not/A_Zone"])
+    def test_offline_report_clock_uses_the_same_fallback(self, monkeypatch, tz):
+        """last_alive fell back to UTC alone, an hour off every other time in summer."""
+        from datetime import timezone
+
+        from src.utils.last_alive import format_clock
+
+        monkeypatch.setenv("TZ", tz)
+        moment = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
+        assert format_clock(moment, moment) == "13:00"  # Europe/London, BST
 
 
 class TestExtractContainerFromAlert:

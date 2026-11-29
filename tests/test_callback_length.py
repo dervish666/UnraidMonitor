@@ -37,7 +37,7 @@ def test_ambiguous_cut_name_resolves_to_nothing():
 async def test_long_container_confirm_button_fits_and_runs():
     state = ContainerStateManager()
     state.update(ContainerInfo(name=LONG, status="running", health=None, image="x", started_at=None))
-    _, keyboard = build_confirmation("restart", LONG, "running")
+    text, keyboard = build_confirmation("restart", LONG, "running")
     data = keyboard.inline_keyboard[0][0].callback_data
     assert len(data.encode()) <= 64
 
@@ -47,7 +47,11 @@ async def test_long_container_confirm_button_fits_and_runs():
     callback = MagicMock()
     callback.data = data
     callback.answer = AsyncMock()
-    callback.message = None
+    # Tapped on the question it came with, as Telegram returns it (plain text).
+    callback.message = MagicMock(spec=Message)
+    callback.message.text = text.replace("*", "").replace("\\", "")
+    callback.message.edit_text = AsyncMock()
+    callback.message.bot = None
     await create_ctrl_confirm_callback(state, ContainerController(docker_client, []))(callback)
 
     docker_client.containers.get.assert_called_with(LONG)

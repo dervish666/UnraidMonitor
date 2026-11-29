@@ -98,3 +98,52 @@ async def test_shutdown_flushes_mutes_after_a_dead_task_and_a_failing_stop(caplo
     assert "Failed to stop unraid system" in caplog.text
     # Death during shutdown is expected and not reported as a crash.
     assert bg.dead_tasks == ["docker-events"]
+
+
+async def test_idle_log_watcher_does_not_hide_a_crashed_event_monitor():
+    """Every optional monitor off, nothing in the watch list, docker-events dead.
+
+    The empty watcher waits forever for a container to be added; counted as
+    alive it kept the heartbeat going and the self-restart never fired.
+    """
+    from src.monitors.log_watcher import LogWatcher
+
+    watcher = LogWatcher(containers=[], error_patterns=["error"], ignore_patterns=[])
+    bg = _BackgroundTasks()
+    bg.add_task(asyncio.create_task(_crash(), name="docker-events"))
+    bg.add_task(
+        asyncio.create_task(_forever(), name="log-watcher"),
+        idle=lambda: not watcher.containers,
+    )
+    await _settle()
+    assert not bg.any_monitor_alive()
+
+    watcher.containers = ["plex"]  # the user picks one from /manage
+    assert bg.any_monitor_alive()
+
+    watcher.containers = []
+    assert not bg.any_monitor_alive()
+    await bg.shutdown()
+
+
+async def test_idle_monitor_with_nothing_crashed_is_still_alive():
+    """Idle alone is not death: no restart for a bot that has nothing to watch."""
+    bg = _BackgroundTasks()
+    bg.add_task(asyncio.create_task(_forever(), name="log-watcher"), idle=lambda: True)
+    await _settle()
+    assert bg.any_monitor_alive()
+    await bg.shutdown()
+
+
+async def test_a_broken_idle_check_counts_as_alive(caplog):
+    def broken() -> bool:
+        raise RuntimeError("no such attribute")
+
+    bg = _BackgroundTasks()
+    bg.add_task(asyncio.create_task(_crash(), name="docker-events"))
+    bg.add_task(asyncio.create_task(_forever(), name="log-watcher"), idle=broken)
+    await _settle()
+    with caplog.at_level(logging.ERROR):
+        assert bg.any_monitor_alive()
+    assert "Idle check for log-watcher failed" in caplog.text
+    await bg.shutdown()

@@ -324,10 +324,10 @@ async def test_disks_command():
 
     response = message.answer.call_args[0][0]
 
-    assert "disk1" in response
-    assert "disk2" in response
-    assert "parity" in response
-    assert "cache" in response
+    assert "Disk 1" in response
+    assert "Disk 2" in response
+    assert "Parity disk" in response
+    assert "Cache disk" in response
     assert "35" in response  # temp
     assert "4.0TB" in response  # disk1 size (4 TiB)
     assert "8.0TB" in response  # disk2/parity size (8 TiB)

@@ -21,9 +21,10 @@ from src.constants import (
     NEW_CONTAINER_PENDING_MAX,
     NEW_CONTAINER_SEEN_MAX,
 )
-from src.utils.formatting import escape_markdown, fit_callback, validate_container_name
+from src.utils.formatting import fit_callback, validate_container_name
 from src.utils.json_store import atomic_write_json, load_json, log_rejected
 from src.alerts.loudness import Loudness
+from src.alerts.severity import bold_markdown
 from src.utils.telegram_retry import send_with_retry
 
 if TYPE_CHECKING:
@@ -123,7 +124,9 @@ class NewContainerPrompter:
         self._bot = bot
         self._chat_id_store = chat_id_store
         self.enabled = enabled
-        self._protected = set(protected_containers)
+        # protected_containers is accepted and not used: reading a protected
+        # container's logs controls nothing, and the Features picker offers
+        # them, so the prompt asks about them like any other.
         self._ignored = set(ignored_containers)
         self._docker = docker_client
         self._dismissed_path = dismissed_path
@@ -177,7 +180,6 @@ class NewContainerPrompter:
             and validate_container_name(name)
             and not self._control.is_watched(name)
             and name not in self._ignored
-            and name not in self._protected
             and name not in self._dismissed
         )
 
@@ -224,7 +226,7 @@ class NewContainerPrompter:
 
     def _prompt(self, name: str) -> tuple[str, InlineKeyboardMarkup]:
         text = (
-            f"🆕 New container *{escape_markdown(name)}*. Watch its logs?\n"
+            f"🆕 New container {bold_markdown(name)}. Watch its logs?\n"
             "_I'll alert you when an error shows up in them. "
             "You can change this any time in /manage → Features._"
         )
@@ -243,7 +245,9 @@ class NewContainerPrompter:
                 await send_with_retry(
                     self._bot.send_message,
                     chat_id=chat_id, text=text, parse_mode="Markdown", reply_markup=keyboard,
-                    loudness=Loudness.NORMAL,
+                    # A question, not a problem: a compose stack of twelve
+                    # rang the phone twelve times.
+                    loudness=Loudness.SILENT,
                 )
                 delivered = True
             except Exception as e:

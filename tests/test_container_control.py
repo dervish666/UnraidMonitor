@@ -120,3 +120,62 @@ async def test_container_controller_not_found():
     result = await controller.restart("nonexistent")
 
     assert "not found" in result.lower()
+
+
+def _docker_with(status: str | None, health: str | None = None) -> tuple[MagicMock, MagicMock]:
+    import docker
+
+    client = MagicMock()
+    container = MagicMock()
+    if status is None:
+        client.containers.get.side_effect = docker.errors.NotFound("No such container: radarr")
+        return client, container
+    container.status = status
+    state: dict = {"Status": status, "Running": status == "running"}
+    if health:
+        state["Health"] = {"Status": health}
+    container.attrs = {"State": state}
+    client.containers.get.return_value = container
+    return client, container
+
+
+@pytest.mark.parametrize("status,health", [
+    ("exited", "unhealthy"),   # stopped by the user; keeps its last health status
+    ("running", "healthy"),    # recovered on its own
+    ("running", "starting"),   # already restarted by someone else
+    (None, None),              # removed
+])
+async def test_restart_if_unhealthy_leaves_a_container_that_no_longer_needs_it(status, health):
+    from src.services.container_control import ContainerController
+
+    client, container = _docker_with(status, health)
+    controller = ContainerController(docker_client=client, protected_containers=[])
+
+    assert await controller.restart_if_unhealthy("radarr") is None
+    container.restart.assert_not_called()
+    container.start.assert_not_called()
+
+
+@pytest.mark.parametrize("health", ["unhealthy", None])
+async def test_restart_if_unhealthy_restarts_a_running_unhealthy_container(health):
+    from src.services.container_control import ContainerController
+
+    client, container = _docker_with("running", health)
+    controller = ContainerController(docker_client=client, protected_containers=[])
+
+    result = await controller.restart_if_unhealthy("radarr")
+
+    assert result is not None and result.startswith("✅")
+    container.restart.assert_called_once()
+
+
+async def test_restart_if_unhealthy_reports_a_docker_error_as_failed():
+    from src.services.container_control import ContainerController
+
+    client, container = _docker_with("running", "unhealthy")
+    container.restart.side_effect = RuntimeError("daemon busy")
+    controller = ContainerController(docker_client=client, protected_containers=[])
+
+    result = await controller.restart_if_unhealthy("radarr")
+
+    assert result is not None and result.startswith("❌")

@@ -807,7 +807,7 @@ SETUP_HELP_NOT_STARTED = (
 SETUP_HELP_IN_PROGRESS = (
     "⚙️ *Setup in progress*\n\n"
     "Answer the setup messages above: tap their buttons, or type your Unraid "
-    "host when asked. /cancel stops the wizard and /start begins again.\n\n"
+    "host when asked. /cancel stops the wizard and /setup starts it over.\n\n"
     "The full command list appears in /help once setup is saved."
 )
 

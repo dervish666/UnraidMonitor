@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from src.monitors.docker_events import DockerEventMonitor
 from src.monitors.image_update_monitor import ImageUpdateMonitor
@@ -36,20 +36,47 @@ class _BackgroundTasks:
         self.mute_managers: list[Any] = []
         self._tasks: list[asyncio.Task[Any]] = []
         self._monitor_tasks: list[asyncio.Task[Any]] = []
+        # Monitor tasks that can be running yet watching nothing, with the
+        # test for it. Such a task proves nothing about liveness.
+        self._idle: dict[asyncio.Task[Any], Callable[[], bool]] = {}
         self._shutting_down = False
         self.dead_tasks: list[str] = []
 
-    def add_task(self, task: asyncio.Task[Any], monitor: bool = True) -> None:
+    def add_task(
+        self, task: asyncio.Task[Any], monitor: bool = True,
+        idle: Callable[[], bool] | None = None,
+    ) -> None:
         """Track a background task; *monitor* tasks count toward liveness.
 
         A task that dies with an exception is logged at ERROR with its name:
         before, a crashed monitor vanished silently and the bot looked healthy
         while watching nothing. A clean return (a disabled monitor) is not death.
+
+        *idle* is for a monitor that keeps running with nothing to watch (the
+        log watcher with an empty list waits for one to be added). While it
+        returns True the task does not count as alive, so it cannot hide the
+        death of every other monitor.
         """
         self._tasks.append(task)
         if monitor:
             self._monitor_tasks.append(task)
+            if idle is not None:
+                self._idle[task] = idle
         task.add_done_callback(self._on_task_done)
+
+    def _watching(self, task: asyncio.Task[Any]) -> bool:
+        """A running monitor task that is doing something."""
+        if task.done():
+            return False
+        idle = self._idle.get(task)
+        if idle is None:
+            return True
+        try:
+            return not idle()
+        except Exception as e:
+            # Unknown counts as alive: a broken probe must not restart the bot.
+            logger.error(f"Idle check for {task.get_name()} failed: {e}")
+            return True
 
     def _on_task_done(self, task: asyncio.Task[Any]) -> None:
         if self._shutting_down or task.cancelled():
@@ -70,11 +97,13 @@ class _BackgroundTasks:
         not restart an unhealthy container). With no
         monitors registered yet (setup wizard, startup), or with every monitor
         disabled and returned cleanly, it is True: a restart would change nothing.
+        A task registered as idle and watching nothing does not count as alive.
         """
-        if any(not t.done() for t in self._monitor_tasks):
+        if any(self._watching(t) for t in self._monitor_tasks):
             return True
         return not any(
-            not t.cancelled() and t.exception() is not None for t in self._monitor_tasks
+            t.done() and not t.cancelled() and t.exception() is not None
+            for t in self._monitor_tasks
         )
 
     async def shutdown(self) -> None:

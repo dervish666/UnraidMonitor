@@ -6,6 +6,7 @@ from aiogram.types import Message
 from src.alerts.mute_manager import parse_duration
 from src.utils.formatting import extract_container_from_alert, truncate_message, safe_reply, format_mute_expiry, escape_markdown, format_uptime
 from src.alerts.base_mute_manager import save_note_of
+from src.alerts.severity import bold_markdown
 
 if TYPE_CHECKING:
     from src.alerts.mute_manager import MuteManager
@@ -83,9 +84,10 @@ def mute_command(
             if len(matches) == 1:
                 container = matches[0]
             elif len(matches) > 1:
-                await message.answer(
-                    f"Ambiguous: `{container_query}` matches {', '.join(matches)}",
-                    parse_mode="Markdown",
+                await safe_reply(
+                    message,
+                    f"Ambiguous: `{container_query}` matches "
+                    f"{', '.join(escape_markdown(m) for m in matches)}",
                 )
                 return
             else:
@@ -118,7 +120,7 @@ def mute_command(
         expiry = mute_manager.add_mute(container, duration)
 
         mute_msg = (
-            f"🔇 *Muted {escape_markdown(container)}* {format_mute_expiry(expiry)}\n\n"
+            f"🔇 {bold_markdown(f'Muted {container}')} {format_mute_expiry(expiry)}\n\n"
             f"All alerts suppressed for {format_uptime(int(duration.total_seconds()))}.\n"
             f"Use `/unmute {container}` to unmute early."
             f"{save_note_of(mute_manager)}"
@@ -159,7 +161,7 @@ def mutes_command(
         if container_mutes:
             lines.append("\nContainer mutes:")
             for container, expiry in sorted(container_mutes, key=lambda x: x[1]):
-                lines.append(f"  {container}: {format_mute_expiry(expiry)}")
+                lines.append(f"  {escape_markdown(container)}: {format_mute_expiry(expiry)}")
 
         if server_expiry or array_expiry or ups_expiry:
             lines.append("")
@@ -203,9 +205,10 @@ def unmute_command(
         if len(matches) == 1:
             container = matches[0]
         elif len(matches) > 1:
-            await message.answer(
-                f"Ambiguous: `{container_query}` matches {', '.join(matches)}",
-                parse_mode="Markdown",
+            await safe_reply(
+                message,
+                f"Ambiguous: `{container_query}` matches "
+                f"{', '.join(escape_markdown(m) for m in matches)}",
             )
             return
         else:
@@ -215,7 +218,7 @@ def unmute_command(
         if mute_manager.remove_mute(container):
             await safe_reply(
                 message,
-                f"🔔 *Unmuted {escape_markdown(container)}*\n\nAlerts are now enabled."
+                f"🔔 {bold_markdown(f'Unmuted {container}')}\n\nAlerts are now enabled."
                 f"{save_note_of(mute_manager)}",
             )
         else:

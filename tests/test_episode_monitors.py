@@ -469,10 +469,11 @@ async def test_disks_shows_used_of_size_for_data_disks_and_pools():
     array["parities"] = [{"name": "parity", "temp": 30, "status": "DISK_OK", "size": 8 * 1024**3}]
     text = await format_disks(_monitor_returning(array))
     assert text is not None
-    assert "disk1: 7.0/7.5 TB (94%) • OK" in text
-    assert "disk3: 4.9/5.6 TB (87%)" in text
-    assert "cache: 511/953 GB (54%) • 33°C • OK" in text
-    assert "parity: 8.0TB • 30°C • OK" in text
+    # Named as the disk alerts name them.
+    assert "Disk 1: 7.0/7.5 TB (94%) • OK" in text
+    assert "Disk 3: 4.9/5.6 TB (87%)" in text
+    assert "Cache disk: 511/953 GB (54%) • 33°C • OK" in text
+    assert "Parity disk: 8.0TB • 30°C • OK" in text
     assert "None" not in text  # disks without a temp reading
 
 
@@ -482,14 +483,16 @@ async def test_disks_does_not_call_a_disk_being_rebuilt_a_fault():
     array["parityCheckStatus"] = {"status": "RUNNING", "progress": 40, "correcting": None}
     text = await format_disks(_monitor_returning(array))
     assert text is not None
-    line = next(ln for ln in text.splitlines() if "disk2" in ln)
-    assert line.strip().startswith("🔄") and "INVALID (being rebuilt)" in line
+    line = next(ln for ln in text.splitlines() if "Disk 2" in ln)
+    assert line.strip().startswith("🔄") and "being rebuilt (INVALID)" in line
 
     del array["parityCheckStatus"]
     text = await format_disks(_monitor_returning(array))
     assert text is not None
-    line = next(ln for ln in text.splitlines() if "disk2" in ln)
-    assert line.strip().startswith("⚠️") and "being rebuilt" not in line
+    line = next(ln for ln in text.splitlines() if "Disk 2" in ln)
+    # The disk alert's mark and words: "🔴 Disk 2 invalid".
+    assert line.strip().startswith("🔴") and "being rebuilt" not in line
+    assert "invalid (INVALID)" in line
 
 
 async def test_server_detailed_lists_a_multi_device_pool_once():

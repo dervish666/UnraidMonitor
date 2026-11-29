@@ -44,7 +44,7 @@ A Telegram bot for monitoring Docker containers and Unraid servers. Get real-tim
 ## What's New in v0.24.0
 
 - **Good news arrives silently.** Recoveries, reminders and digests no longer buzz your phone. Optional [quiet hours](#quiet-hours) let only urgent alerts ring overnight: crashes, disk faults, the UPS on battery
-- **Cache pools and thresholds.** A cache pool filling up now alerts, and `/manage` → 🎚️ Thresholds shows every alert threshold with buttons to raise or lower it
+- **Cache pools and thresholds.** A cache pool filling up now alerts, and `/manage` → 🎚️ Thresholds shows the server, array, cache and UPS thresholds with buttons to raise or lower them
 - **Choose watched logs from Telegram.** `/manage` → ⚙️ Features → Configure log watching. A container you install later gets one question: watch its logs?
 - **An away report.** After the bot has been offline, the startup message says for how long, and a few minutes later one alert lists containers that did not come back, with Start buttons
 - **Diagnose works without AI.** With no provider set it shows Docker's facts and the recent log lines
@@ -97,7 +97,7 @@ The easiest way to install on Unraid.
 4. **Message your bot** on Telegram - send `/start` to begin the setup wizard
    - The wizard will guide you through connecting to your Unraid server
    - It auto-classifies your containers into categories (priority, protected, watched, killable, ignored)
-   - When an Anthropic API key is configured, AI assists with classifying unknown containers
+   - When an Anthropic or OpenAI API key is configured, AI assists with classifying unknown containers
    - Review and adjust the categories, then confirm to save
    - The bot restarts automatically and begins monitoring
 
@@ -437,8 +437,9 @@ floored at `WARNING`, because the feed also carries routine INFO chatter
 Toggle it from Telegram with `/manage` → ⚙️ Features. Enabling or disabling
 restarts the bot; changing the importance floor applies immediately.
 
-Every threshold above (and the UPS ones below) can be changed from
-`/manage` → 🎚️ Thresholds, or from the Adjust buttons on an alert. A
+The thresholds above (except `cpu_temp`) and the UPS ones below can be
+changed from `/manage` → 🎚️ Thresholds. Server and array alerts also carry
+an Adjust Threshold button. A
 threshold alert fires once, reminds you every 6 hours while the problem
 lasts, and sends one recovery when it clears.
 

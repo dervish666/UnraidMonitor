@@ -204,7 +204,11 @@ def make_server_alert_handler(
                 top = all_stats[:5]
 
                 if top:
-                    top_text = ", ".join(f"{s.name} ({s.memory_display})" for s in top)
+                    # Escaped: "my_app" otherwise opens an italic that never
+                    # closes and the whole alert falls back to plain text.
+                    top_text = ", ".join(
+                        f"{escape_markdown_fn(s.name)} ({s.memory_display})" for s in top
+                    )
                     alert_text += f"\n\nTop memory: {top_text}"
 
                     protected = set(config.protected_containers or [])
@@ -219,7 +223,12 @@ def make_server_alert_handler(
 
         # Each category's buttons appear only with the manager its handler is
         # registered with, so none of them can render without a handler.
-        if alert_type == "ups" and server_mute_manager is not None:
+        if severity is Severity.GOOD:
+            # Good news ("back on mains", "API restored", a clean parity
+            # finish) has nothing to mute or tune. Keyed on severity rather
+            # than a changed alert_type, so nothing else about these sends moves.
+            pass
+        elif alert_type == "ups" and server_mute_manager is not None:
             # UPS alerts get their own mute category, so silencing a noisy UPS
             # does not also silence CPU and array alerts.
             rows.append(_mute_row("ups_mute"))

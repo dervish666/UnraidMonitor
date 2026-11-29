@@ -361,7 +361,7 @@ def ai_summary(registry: "ProviderRegistry | None") -> tuple[list[str], list[str
     and never a problem.
     """
     if registry is None or not registry.get_available_providers():
-        return ["AI: off (no API key set)"], []
+        return ["AI: off (no AI provider set up)"], []
     default = registry.resolved_model()
     if default is None:
         return ["AI: off (no model available)"], []

@@ -69,6 +69,11 @@ class FakeContainer:
                 state.update(Status="exited", Running=False, ExitCode=137, OOMKilled=True)
             elif script == "restarting" and n >= 2:
                 state.update(Status="restarting", Running=True, Restarting=True, ExitCode=1)
+            elif script == "restarted_before_first_look":
+                # Crashed and came back before the bot's first inspect: the
+                # first look is already "running", with a count of one.
+                state.update(StartedAt="2026-11-29T10:00:01Z")
+                restart_count = 1
             elif script == "restarted_between_polls" and n >= 2:
                 # --restart unless-stopped brought it straight back: running
                 # again on the next look, with a new start time.
@@ -124,6 +129,18 @@ class FakeApi:
             raise docker.errors.APIError("500 Server Error: context deadline exceeded")
         return self._by_id(cid).inspect()
 
+    def update_container(
+        self, cid: str, restart_policy: dict[str, Any] | None = None, **_: Any,
+    ) -> dict[str, Any]:
+        """POST /containers/{id}/update: changes HostConfig in place, running or not."""
+        if self._docker.update_error:
+            raise docker.errors.APIError("500 Server Error: update failed")
+        c = self._by_id(cid)
+        if restart_policy:
+            c.attrs.setdefault("HostConfig", {})["RestartPolicy"] = dict(restart_policy)
+        self._docker.updated.append((cid, restart_policy))
+        return {"Warnings": []}
+
     def logs(self, cid: str, tail: int | str = "all", **_: Any) -> bytes:
         self._by_id(cid)
         self._docker.logs_read.append(cid)
@@ -152,12 +169,15 @@ class FakeDocker:
         # What the daemon fills into a new container's MaskedPaths.
         self.default_masked_paths: list[str] | None = None
         # What the replacement does after start(): "stays_up", "exits", "oom",
-        # "restarting", "restarted_between_polls", "healthy" (after
+        # "restarting", "restarted_before_first_look",
+        # "restarted_between_polls", "healthy" (after
         # healthy_after looks), "unhealthy", "starting" (never finishes).
         self.replacement_script = "stays_up"
         self.healthy_after = 3
         self.unreadable_after_start = False
         self.logs_read: list[str] = []
+        self.update_error = False
+        self.updated: list[tuple[str, dict[str, Any] | None]] = []
         self.created: list[dict[str, Any]] = []
         self._next_id = 0
         self.containers = MagicMock()
@@ -555,6 +575,26 @@ async def test_replacement_restarted_between_two_looks_rolls_back():
     assert "crashed and was restarted" in result
 
 
+async def test_replacement_restarted_before_the_first_look_rolls_back():
+    """A count already on the first look is a crash, not the baseline.
+
+    A new container starts at RestartCount 0. Taking a first read of 1 as the
+    baseline would watch it "stay up" and delete the original.
+    """
+    fake = FakeDocker()
+    fake.replacement_script = "restarted_before_first_look"
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
+    assert "crashed and was restarted" in result
+    assert not any(c.attrs.get("_replacement") for c in fake.by_name.values())
+    # A restored original keeps its own policy.
+    assert fake.updated == []
+    assert original.attrs["HostConfig"]["RestartPolicy"] == {"Name": "always"}
+
+
 async def test_replacement_without_healthcheck_must_stay_up_for_the_window():
     fake = FakeDocker()
     original = fake.add("radarr", _attrs())
@@ -609,6 +649,87 @@ async def test_unreadable_replacement_state_keeps_both():
     assert "could not read the new container's state" in result
     assert not original.removed
     assert fake.by_name[f"radarr-pre-update-{original.id[:8]}"] is original
+
+
+def _restart_policy(c: FakeContainer) -> Any:
+    return (c.attrs.get("HostConfig") or {}).get("RestartPolicy")
+
+
+async def test_kept_backup_of_an_always_container_will_not_start_itself():
+    """Docker restarts an "always" container on the next boot even after a stop.
+
+    Left with its own policy, the kept backup would come back beside the
+    replacement and two copies would run on the same appdata.
+    """
+    fake = FakeDocker()
+    fake.replacement_script = "starting"
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+    backup = f"radarr-pre-update-{original.id[:8]}"
+
+    result = await _controller(fake, healthy_timeout=0.05).pull_and_recreate("radarr")
+
+    assert result.startswith("⏳ radarr was recreated")
+    assert "It will not start on its own" in result
+    assert fake.by_name[backup] is original
+    assert _restart_policy(original) == {"Name": "no"}
+    replacement = fake.by_name["radarr"]
+    assert replacement is not original
+    assert _restart_policy(replacement)["Name"] == "always"
+    assert fake.updated == [(original.id, {"Name": "no"})]
+
+
+async def test_unreadable_state_keeps_a_backup_that_will_not_start_itself():
+    fake = FakeDocker()
+    fake.unreadable_after_start = True
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "unless-stopped"}))
+
+    result = await _controller(fake, healthy_timeout=0.05).pull_and_recreate("radarr")
+
+    assert "could not read the new container's state" in result
+    assert "It will not start on its own" in result
+    assert _restart_policy(original) == {"Name": "no"}
+
+
+async def test_backup_kept_because_removal_failed_will_not_start_itself():
+    fake = FakeDocker()
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+
+    def refuse_remove(**_: Any) -> None:
+        raise docker.errors.APIError("device or resource busy")
+
+    original.remove = refuse_remove  # type: ignore[method-assign]
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert result.startswith("✅ radarr updated")
+    assert "It will not start on its own" in result
+    assert _restart_policy(original) == {"Name": "no"}
+    assert _restart_policy(fake.by_name["radarr"])["Name"] == "always"
+
+
+async def test_a_failed_policy_change_is_reported_and_the_backup_still_kept():
+    fake = FakeDocker()
+    fake.replacement_script = "starting"
+    fake.update_error = True
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+
+    result = await _controller(fake, healthy_timeout=0.05).pull_and_recreate("radarr")
+
+    assert result.startswith("⏳ radarr was recreated")
+    assert "Docker may start it again after a reboot" in result
+    assert not original.removed
+    assert _restart_policy(original) == {"Name": "always"}
+
+
+async def test_a_clean_update_changes_no_restart_policy():
+    fake = FakeDocker()
+    fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert result.startswith("✅ radarr updated")
+    assert "pre-update" not in result
+    assert fake.updated == []
 
 
 async def test_a_second_pull_of_the_same_container_is_refused_while_the_first_runs():

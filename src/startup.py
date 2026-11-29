@@ -478,7 +478,14 @@ async def _start_background_monitors(
     bot: Bot,
 ) -> None:
     bg.add_task(asyncio.create_task(bg.monitor.start(), name="docker-events"))  # type: ignore[union-attr]
-    bg.add_task(asyncio.create_task(bg.log_watcher.start(), name="log-watcher"))  # type: ignore[union-attr]
+    log_watcher = bg.log_watcher
+    assert log_watcher is not None
+    # With an empty list the watcher waits for one forever; that wait must not
+    # read as a live monitor, or a crashed docker-events task goes unnoticed.
+    bg.add_task(
+        asyncio.create_task(log_watcher.start(), name="log-watcher"),
+        idle=lambda: not log_watcher.containers,
+    )
 
     if resource_monitor is not None:
         bg.add_task(asyncio.create_task(resource_monitor.start(), name="resource-monitor"))
@@ -543,6 +550,17 @@ async def _start_background_monitors(
     await asyncio.sleep(0)
 
 
+def _docker_answering(monitor: DockerEventMonitor) -> bool:
+    """The event monitor's Docker is answering now, and its state is fresh.
+
+    ``shared_client.connected`` stays True through an outage (the wrapper keeps
+    the old client), so it cannot tell. A stream error or failed reconnect
+    raises the failure streak; only a reconnect that reloaded the container
+    list, or an event, clears it.
+    """
+    return bool(monitor.connected) and monitor.poll_health.consecutive_failures == 0
+
+
 async def _open_offline_report(
     last_alive: LastAlive | None,
     uc: _UnraidComponents,
@@ -578,7 +596,7 @@ async def _open_offline_report(
             last_alive, state, chat_id_store, bot,
             protected=config.protected_containers or [],
             ignored=config.ignored_containers or [],
-            docker_connected=lambda: monitor.shared_client.connected,
+            docker_connected=lambda: _docker_answering(monitor),
         ))
     return gap
 
@@ -639,6 +657,7 @@ async def start_monitoring(
         rate_limiter=rate_limiter,
         mute_manager=mute_manager,
         docker_socket_path=docker_config.socket_path,
+        unhealthy_alerted_path="data/unhealthy_alerted.json",
     )
 
     # Docker being down must not take Unraid and UPS monitoring with it. The

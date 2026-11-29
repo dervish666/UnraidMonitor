@@ -97,7 +97,7 @@ def _healthy(**overrides):
     return collect_status(**kwargs)
 
 
-def _render(items, ai_lines=("AI: off (no API key set)",), ai_problems=()):
+def _render(items, ai_lines=("AI: off (no AI provider set up)",), ai_problems=()):
     return "\n".join(build_startup_lines(
         items, version="0.22.2", ai_lines=list(ai_lines), ai_problems=list(ai_problems),
     ))
@@ -202,9 +202,9 @@ def test_health_still_details_an_unreached_ups():
 def test_no_providers_is_ai_off_and_not_a_problem(tmp_path):
     reg = ProviderRegistry(data_dir=str(tmp_path))
     ai_lines, ai_problems = ai_summary(reg)
-    assert ai_lines == ["AI: off (no API key set)"]
+    assert ai_lines == ["AI: off (no AI provider set up)"]
     assert ai_problems == []
-    assert ai_summary(None) == (["AI: off (no API key set)"], [])
+    assert ai_summary(None) == (["AI: off (no AI provider set up)"], [])
     text = _render(_healthy(), ai_lines, ai_problems)
     assert text.startswith("🟢")
 

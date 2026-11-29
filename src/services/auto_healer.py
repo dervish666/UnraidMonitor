@@ -9,7 +9,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-HealOutcome = Literal["restarted", "failed", "gave_up"]
+HealOutcome = Literal["restarted", "failed", "gave_up", "skipped"]
 
 
 class AutoHealer:
@@ -101,7 +101,10 @@ class AutoHealer:
         Returns:
             ``"restarted"`` on a successful restart, ``"failed"`` when the
             restart errored, ``"gave_up"`` while the storm guard is exhausted
-            (the escalation alert is sent only on the first give-up per window).
+            (the escalation alert is sent only on the first give-up per window),
+            ``"skipped"`` when the container was no longer running and
+            unhealthy by the time Docker was asked (no restart, no notice, and
+            the attempt does not count toward the guard).
         """
         now = time.monotonic()
         count = self._prune_and_count(container_name, now)
@@ -119,10 +122,20 @@ class AutoHealer:
                     # It says how many restarts it took; an unsent notice adds nothing.
                     self._unsent.pop(container_name, None)
             return "gave_up"
+        # Recorded before the await, so a second unhealthy event handled
+        # meanwhile sees this attempt in the guard.
         self._restarts.setdefault(container_name, []).append(now)
         attempt = count + 1
         logger.info(f"Auto-restarting unhealthy container {container_name} (attempt {attempt}/{self._config.max_restarts})")
-        result = await self._controller.restart(container_name)
+        # Re-checked inside the Docker call: the user may have stopped it
+        # since the health event, and auto-heal must never start what the
+        # user stopped.
+        result = await self._controller.restart_if_unhealthy(container_name)
+        if result is None:
+            times = self._restarts.get(container_name, [])
+            if now in times:
+                times.remove(now)
+            return "skipped"
         failed = not result.startswith("✅")
         if failed:
             logger.warning(f"Auto-heal restart of {container_name} failed: {result}")

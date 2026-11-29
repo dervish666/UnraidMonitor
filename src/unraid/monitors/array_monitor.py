@@ -110,7 +110,7 @@ def fs_usage(device: dict[str, Any]) -> tuple[int, int] | None:
 
 @dataclass(frozen=True)
 class PoolUsage:
-    """One cache pool's filesystem, named after its first device."""
+    """One cache pool's filesystem, named after the pool (``pool_name()``)."""
 
     name: str
     used_kib: int
@@ -122,26 +122,47 @@ class PoolUsage:
         return self.used_kib / self.size_kib * 100
 
 
+_SLOT_NUMBER = re.compile(r"\d+$")
+
+
+def pool_name(device_name: str) -> str:
+    """The pool a cache device belongs to.
+
+    Unraid names a multi-device pool's slots ``cache``, ``cache2``,
+    ``cache3``, and refuses a pool name that ends in a digit, so the pool is
+    the device name without its trailing number.
+    """
+    return _SLOT_NUMBER.sub("", device_name) or device_name
+
+
 def cache_pools(caches: list[dict[str, Any]]) -> list[PoolUsage]:
     """Group ``array.caches`` (one entry per pool device) into pools.
 
-    Every device of a multi-device pool reports the pool's one filesystem, so
-    devices with the same fsSize and fsUsed in one poll are taken as one pool
-    and named after the first. Not yet seen on a live multi-device pool.
+    Grouped by pool name, never by matching numbers: two pools with equal
+    size and used are still two pools, and members of one pool whose
+    readings drift by a few KiB under writes are still one. A pool reads as
+    its fullest member (largest used, smallest size), and its devices keep
+    the API's order. The live server this was checked against (2026-11) has
+    one single-device pool, ``cache`` (fsSize/fsUsed in KiB); a multi-device
+    payload has not been seen live.
     """
-    pools: dict[tuple[int, int], PoolUsage] = {}
+    members: dict[str, list[tuple[str, int, int]]] = {}
     for device in caches:
         usage = fs_usage(device)
         if usage is None:
             continue
         used, size = usage
         name = str(device.get("name") or "cache")
-        held = pools.get((size, used))
-        if held is None:
-            pools[(size, used)] = PoolUsage(name, used, size, (name,))
-        else:
-            pools[(size, used)] = PoolUsage(held.name, used, size, (*held.devices, name))
-    return list(pools.values())
+        members.setdefault(pool_name(name), []).append((name, used, size))
+    return [
+        PoolUsage(
+            name=pool,
+            used_kib=max(used for _, used, _ in devices),
+            size_kib=min(size for _, _, size in devices),
+            devices=tuple(name for name, _, _ in devices),
+        )
+        for pool, devices in members.items()
+    ]
 
 
 def _error_count(value: Any) -> int | None:
@@ -462,14 +483,17 @@ class ArrayMonitor:
 
     async def _check_capacity(self, status: dict[str, Any]) -> None:
         """Alert once per episode while the array is past its usage threshold."""
-        kilobytes = (status.get("capacity") or {}).get("kilobytes") or {}
-        try:
-            used = int(kilobytes.get("used", 0))
-            total = int(kilobytes.get("total", 0))
-        except (ValueError, TypeError) as e:
-            logger.warning(f"Failed to parse capacity: {e}")
-            return
-        if total <= 0:
+        capacity = status.get("capacity")
+        kilobytes = capacity.get("kilobytes") if isinstance(capacity, dict) else None
+        if not isinstance(kilobytes, dict):
+            kilobytes = {}
+        used = _kib(kilobytes.get("used"))
+        total = _kib(kilobytes.get("total"))
+        if used is None or total is None or used < 0 or total <= 0:
+            # A missing "used" once read as 0%: an incomplete poll between two
+            # full ones sent "back to normal" and then "92% full" again. No
+            # reading is no change.
+            logger.debug(f"Array capacity incomplete this poll, skipping: {kilobytes!r}")
             return
 
         usage_percent = used / total * 100
@@ -485,7 +509,7 @@ class ArrayMonitor:
                 f"Free: {free_tb:.2f} TB"
             )
             if notice.reminder:
-                body += f"\n\nStill over after {notice.open_seconds / 3600:.0f}h."
+                body += f"\n\nStill over after {notice.open_for}."
             return await self._send(
                 f"Array {usage_percent:.0f}% full", body, kind=ALERT_KIND_ARRAY_CAPACITY,
                 loudness=notice.loudness(), severity=Severity.WARNING,
@@ -530,7 +554,7 @@ class ArrayMonitor:
                 f"Run the mover or free some space."
             )
             if notice.reminder:
-                body += f"\n\nStill over after {notice.open_seconds / 3600:.0f}h."
+                body += f"\n\nStill over after {notice.open_for}."
             return await self._send(
                 f"Cache pool {pool.name} {pct:.0f}% full", body, kind=ALERT_KIND_CACHE_USAGE,
                 loudness=notice.loudness(), severity=Severity.WARNING,
@@ -638,7 +662,7 @@ class ArrayMonitor:
         async def alert(notice: Notice) -> bool:
             body = f"Disk: {name}\nTemperature: {temp}°C (threshold: {threshold}°C)"
             if notice.reminder:
-                body += f"\n\nStill hot after {notice.open_seconds / 3600:.0f}h."
+                body += f"\n\nStill hot after {notice.open_for}."
             return await self._send(
                 f"{label} hot ({temp}°C)", body, kind=ALERT_KIND_DISK_TEMP,
                 loudness=notice.loudness(), severity=Severity.WARNING,

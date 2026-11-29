@@ -12,6 +12,7 @@ from src.utils.formatting import (
     strip_log_timestamps, truncate_message, resolve_cut_name,
 )
 from src.utils.sanitize import redact_secrets
+from src.alerts.severity import bold_markdown
 
 if TYPE_CHECKING:
     from src.alerts.recent_errors import RecentErrorsBuffer
@@ -180,7 +181,7 @@ def ignore_command(
         # escaped: a traceback underscore or backtick broke the parse and the
         # command failed with nothing shown.
         window = format_uptime(recent_buffer.max_age_seconds)
-        lines = [f"\U0001f507 *Recent errors in {escape_markdown(container)}* (last {window}):\n"]
+        lines = [f"\U0001f507 {bold_markdown(f'Recent errors in {container}')} (last {window}):\n"]
         for i, error in enumerate(recent_errors, 1):
             shown = redact_secrets(error)
             display = shown[:80] + "..." if len(shown) > 80 else shown

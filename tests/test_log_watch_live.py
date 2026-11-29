@@ -550,13 +550,36 @@ async def test_docker_down_at_boot_snapshot_taken_later_does_not_ask(tmp_path):
     assert world.bot.prompts() == []
 
 
-async def test_watched_protected_and_dismissed_names_do_not_ask(tmp_path):
-    world = World(tmp_path, snapshot=[], watched=["jellyfin"], protected=["unraid-monitor"])
+async def test_watched_and_dismissed_names_do_not_ask(tmp_path):
+    world = World(tmp_path, snapshot=[], watched=["jellyfin"])
     world.prompter.dismiss("tdarr")
-    await world.feed(
-        _event("create", "jellyfin"), _event("create", "unraid-monitor"), _event("create", "tdarr"),
-    )
+    await world.feed(_event("create", "jellyfin"), _event("create", "tdarr"))
     assert world.bot.prompts() == []
+
+
+async def test_a_new_protected_container_is_asked_about(tmp_path):
+    """Protected means the bot never controls it. Reading its logs controls
+    nothing, and the Features picker offers it, so the prompt asks too."""
+    world = World(tmp_path, snapshot=[], protected=["vaultwarden"])
+    await world.feed(_event("create", "vaultwarden"))
+    assert len(world.bot.prompts()) == 1
+
+
+async def test_the_prompt_never_rings(tmp_path):
+    """A compose stack of twelve gave twelve ringing questions. It is a
+    question, not a problem, so it lands silently even outside quiet hours."""
+    world = World(tmp_path, snapshot=[])
+    await world.feed(*[_event("create", f"stack-{i}") for i in range(3)])
+    prompts = [m for m in world.bot.sent if "Watch its logs?" in m["text"]]
+    assert len(prompts) == 3
+    assert all(m["disable_notification"] is True for m in prompts)
+
+
+async def test_the_prompt_bolds_a_name_with_underscores_without_escapes_inside(tmp_path):
+    """Markdown V1 allows no escapes inside an entity: *home\\_assistant* fails."""
+    world = World(tmp_path, snapshot=[])
+    await world.feed(_event("create", "home_assistant"))
+    assert "*home*\\_*assistant*" in world.bot.prompts()[0]
 
 
 async def test_dismissal_survives_a_restart(tmp_path):

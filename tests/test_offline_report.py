@@ -58,7 +58,13 @@ def _after_gap(tmp_path, before=("plex", "sonarr", "vpn")):
     return store, path
 
 
-def _census(store, state, *, chats=(555,), protected=(), connected=True, clock=None, send=None):
+def _census(
+    store, state, *, chats=(555,), protected=(), connected=True, clock=None, send=None,
+    settle=0.0, cap=900.0,
+):
+    """A census on a test clock. ``settle`` 0 decides on the first pass after
+    the grace period, for tests about grace, delivery and buttons; the settle
+    tests pass the real 60s. ``connected`` may be a callable."""
     bot = MagicMock()
     bot.send_message = send or AsyncMock()
     chat_store = MagicMock()
@@ -66,7 +72,8 @@ def _census(store, state, *, chats=(555,), protected=(), connected=True, clock=N
     hook = OfflineCensus(
         store, state, chat_store, bot,
         protected=protected, ignored=("dozzle",),
-        docker_connected=lambda: connected, grace=300, clock=clock or Clock(),
+        docker_connected=connected if callable(connected) else (lambda: connected),
+        grace=300, clock=clock or Clock(), settle=settle, cap=cap,
     )
     return hook, bot
 
@@ -234,7 +241,10 @@ async def test_start_button_asks_then_ctrl_confirm_starts(name):
     assert confirm.startswith("ctrl_confirm:start:")
     assert "Start" in tap.answer.call_args.args[0]
 
-    await create_ctrl_confirm_callback(state, controller)(_callback(confirm, _message()))
+    # Confirm is tapped on that question, which Telegram returns as plain text.
+    shown = _message()
+    shown.text = tap.answer.call_args.args[0].replace("*", "").replace("\\", "")
+    await create_ctrl_confirm_callback(state, controller)(_callback(confirm, shown))
     controller.start.assert_awaited_once_with(name)
 
 
@@ -253,3 +263,101 @@ async def test_start_button_refuses_protected_and_running():
     await handler(cb)
     assert "already running" in cb.answer.call_args.args[0]
     cb.message.answer.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Docker must be answering, and autostart must have finished
+# ---------------------------------------------------------------------------
+
+
+def _start(state: ContainerStateManager, name: str) -> None:
+    state.update(ContainerInfo(name, "running", None, "img:latest", None))
+
+
+async def _passes(hook, clock, seconds: float, every: float = 30.0) -> None:
+    """Reconcile passes every ``every`` seconds for ``seconds``."""
+    end = clock.t + seconds
+    while clock.t + every <= end:
+        clock.t += every
+        assert await hook() is True
+
+
+async def test_docker_dropping_across_the_grace_deadline_decides_nothing(tmp_path):
+    """The bot's state is a snapshot from before the outage: plex looks stopped
+    because the daemon went away, not because it failed to come back."""
+    store, path = _after_gap(tmp_path, before=("plex", "sonarr"))
+    clock = Clock()
+    up = {"v": True}
+    state = _state(plex="running", sonarr="exited")
+    hook, bot = _census(store, state, clock=clock, connected=lambda: up["v"], settle=60)
+
+    await hook()
+    await _passes(hook, clock, 270)
+    up["v"] = False  # Docker restarts just before the deadline
+    state.update(ContainerInfo("plex", "exited", None, "img:latest", None))
+    await _passes(hook, clock, 300)
+    bot.send_message.assert_not_awaited()
+
+    # Back, with autostart running again: a full grace from here, on fresh state.
+    up["v"] = True
+    clock.t += 30
+    await hook()
+    await _passes(hook, clock, 240)
+    _start(state, "plex")
+    await _passes(hook, clock, 240)
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.call_args.kwargs["text"]
+    assert "1 container did not come back" in text and "sonarr" in text and "plex" not in text
+    assert "census" not in json.loads(path.read_text())
+
+
+async def test_a_container_that_starts_just_after_the_grace_period_is_not_named(tmp_path):
+    store, _ = _after_gap(tmp_path, before=("plex", "sonarr", "vpn"))
+    clock = Clock()
+    state = _state(plex="exited", sonarr="exited", vpn="running")
+    hook, bot = _census(store, state, clock=clock, settle=60)
+
+    await hook()
+    await _passes(hook, clock, 300)  # first look after the grace period
+    clock.t += 10
+    _start(state, "plex")  # autostart reaches plex at grace + 10s
+    await _passes(hook, clock, 50)
+    bot.send_message.assert_not_awaited()  # the list changed, so it waits again
+    await _passes(hook, clock, 60)
+
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.call_args.kwargs["text"]
+    assert "sonarr" in text and "plex" not in text
+
+
+async def test_a_list_that_never_shrinks_is_sent_one_settle_after_the_grace(tmp_path):
+    store, _ = _after_gap(tmp_path, before=("sonarr",))
+    clock = Clock()
+    hook, bot = _census(store, _state(sonarr="exited"), clock=clock, settle=60)
+    start = clock.t
+
+    await hook()
+    while not bot.send_message.await_count:
+        clock.t += 30
+        await hook()
+    assert clock.t - start == 360  # grace 300 + settle 60
+
+
+async def test_a_list_that_keeps_shrinking_is_sent_at_the_cap(tmp_path):
+    names = [f"app{i:02d}" for i in range(30)]
+    store, _ = _after_gap(tmp_path, before=names)
+    clock = Clock()
+    state = _state(**{n: "exited" for n in names})
+    hook, bot = _census(store, state, clock=clock, settle=60, cap=900)
+    start = clock.t
+
+    await hook()
+    started = iter(names)
+    while not bot.send_message.await_count:
+        clock.t += 30
+        if clock.t - start > 300:
+            _start(state, next(started))  # a slow autostart: one per pass
+        await hook()
+    assert clock.t - start == 900
+    text = bot.send_message.call_args.kwargs["text"]
+    assert "10 containers did not come back" in text  # 20 started by then

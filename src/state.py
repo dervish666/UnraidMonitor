@@ -60,10 +60,12 @@ class ContainerStateManager:
             for c in self._containers.values():
                 if c.status == "running":
                     running += 1
+                    # Only a running container counts: a stopped one keeps
+                    # its last health status, which describes nothing now.
+                    if c.health == "unhealthy":
+                        unhealthy += 1
                 else:
                     stopped += 1
-                if c.health == "unhealthy":
-                    unhealthy += 1
 
         return {
             "running": running,

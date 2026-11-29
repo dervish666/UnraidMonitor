@@ -19,9 +19,11 @@ from src.alerts.manager import ChatIdStore
 from src.bot.alert_callbacks import _parse_container_callback
 from src.bot.control_commands import build_confirmation
 from src.constants import (
+    OFFLINE_CENSUS_CAP_SECONDS,
     OFFLINE_CENSUS_GRACE_SECONDS,
     OFFLINE_CENSUS_MAX_BUTTONS,
     OFFLINE_CENSUS_MAX_LISTED,
+    OFFLINE_CENSUS_SETTLE_SECONDS,
 )
 from src.services.container_control import ContainerController
 from src.state import ContainerStateManager
@@ -39,16 +41,10 @@ START_PREFIX = "start:"
 _NOT_MISSING = {"running", "restarting", "paused"}
 
 
-def build_missing_report(
-    names: Iterable[str],
-    since: datetime,
-    state: ContainerStateManager,
-    protected: Iterable[str] = (),
-    ignored: Iterable[str] = (),
-    now: datetime | None = None,
-) -> tuple[str, InlineKeyboardMarkup | None] | None:
-    """Text and Start buttons for containers in *names* not running now, or None."""
-    protected_set = set(protected)
+def _not_running(
+    names: Iterable[str], state: ContainerStateManager, ignored: Iterable[str],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """(stopped as (name, status), gone) among *names*, ignored ones left out."""
     ignored_set = set(ignored)
     stopped: list[tuple[str, str]] = []
     gone: list[str] = []
@@ -60,6 +56,20 @@ def build_missing_report(
             gone.append(name)
         elif info.status not in _NOT_MISSING:
             stopped.append((name, info.status))
+    return stopped, gone
+
+
+def build_missing_report(
+    names: Iterable[str],
+    since: datetime,
+    state: ContainerStateManager,
+    protected: Iterable[str] = (),
+    ignored: Iterable[str] = (),
+    now: datetime | None = None,
+) -> tuple[str, InlineKeyboardMarkup | None] | None:
+    """Text and Start buttons for containers in *names* not running now, or None."""
+    protected_set = set(protected)
+    stopped, gone = _not_running(names, state, ignored)
     total = len(stopped) + len(gone)
     if not total:
         return None
@@ -92,11 +102,22 @@ def build_missing_report(
 class OfflineCensus:
     """A one-shot ``reconcile_hooks`` entry for the "did not come back" alert.
 
-    Runs on the Docker event monitor's reconcile pass, so it only ever sees a
-    connected Docker. The grace period starts at the first pass that sees
-    Docker (containers autostart only once Docker is up). Delivery closes the
-    census on disk; a failed send returns False so the pass ends and the next
-    one retries. No chat yet is not a failure: the census waits for /start.
+    Runs on the Docker event monitor's reconcile pass, which keeps running
+    while Docker is down, so ``docker_connected`` must mean "answering now":
+    while it is False the container state is stale and nothing is decided.
+    The grace period starts at the first pass that sees Docker (containers
+    autostart only once Docker is up) and starts again after an outage, since
+    the daemon coming back runs autostart again.
+
+    After the grace period the census sends once the list of missing
+    containers has stayed the same for ``settle`` seconds, because Unraid
+    starts containers one at a time and a slow autostart is still working
+    through the list at five minutes. A list still changing at ``cap`` seconds
+    after Docker first answered is sent as it stands.
+
+    Delivery closes the census on disk; a failed send returns False so the
+    pass ends and the next one retries. No chat yet is not a failure: the
+    census waits for /start.
     """
 
     def __init__(
@@ -110,6 +131,8 @@ class OfflineCensus:
         docker_connected: Callable[[], bool] = lambda: True,
         grace: float = OFFLINE_CENSUS_GRACE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        settle: float = OFFLINE_CENSUS_SETTLE_SECONDS,
+        cap: float = OFFLINE_CENSUS_CAP_SECONDS,
     ) -> None:
         self._last_alive = last_alive
         self._state = state
@@ -120,8 +143,17 @@ class OfflineCensus:
         self._docker_connected = docker_connected
         self._grace = grace
         self._clock = clock
+        self._settle = settle
+        self._cap = max(cap, grace)
         self._first_seen: float | None = None
+        # The missing list at the last pass and when it last changed.
+        self._missing: frozenset[str] | None = None
+        self._changed_at = 0.0
         self.done = False
+
+    def _restart_clock(self) -> None:
+        self._first_seen = None
+        self._missing = None
 
     async def __call__(self) -> bool:
         if self.done:
@@ -131,6 +163,9 @@ class OfflineCensus:
             self.done = True
             return True
         if not self._docker_connected():
+            if self._first_seen is not None:
+                logger.info("Docker stopped answering; the did-not-come-back check starts over")
+            self._restart_clock()
             return True
         now = self._clock()
         if self._first_seen is None:
@@ -138,11 +173,23 @@ class OfflineCensus:
         if now - self._first_seen < self._grace:
             return True
 
+        stopped, gone = _not_running(census.containers, self._state, self._ignored)
+        missing = frozenset([name for name, _ in stopped] + gone)
+        if not missing:
+            logger.info("Every container that ran before the bot went offline is back")
+            self._finish()
+            return True
+        if missing != self._missing:
+            self._missing = missing
+            self._changed_at = now
+        settled = now - self._changed_at >= self._settle
+        if not settled and now - self._first_seen < self._cap:
+            return True
+
         report = build_missing_report(
             census.containers, census.since, self._state, self._protected, self._ignored,
         )
         if report is None:
-            logger.info("Every container that ran before the bot went offline is back")
             self._finish()
             return True
         chat_ids = self._chat_id_store.get_all_chat_ids()

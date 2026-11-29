@@ -35,13 +35,11 @@ def _utcnow() -> datetime:
 
 
 def _local_tz() -> Any:
-    from zoneinfo import ZoneInfo
+    # The same zone as every other displayed time; an unusable TZ used to
+    # put this one alone in UTC.
+    from src.alerts.loudness import bot_timezone
 
-    try:
-        return ZoneInfo(os.environ.get("TZ", "Europe/London"))
-    except Exception as e:
-        logger.debug(f"TZ is not a known zone ({e}); showing times in UTC")
-        return timezone.utc
+    return bot_timezone()
 
 
 def format_clock(moment: datetime, now: datetime) -> str:

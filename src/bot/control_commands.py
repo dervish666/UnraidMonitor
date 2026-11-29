@@ -4,6 +4,7 @@ from typing import Callable, Awaitable
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.enums import ChatAction
 
+from src.alerts.severity import bold_markdown
 from src.models import ContainerInfo
 from src.state import ContainerStateManager
 from src.services.container_control import ContainerController
@@ -28,7 +29,7 @@ def pull_progress_text(container_name: str) -> str:
     """Markdown shown while /pull runs. A pull waits for the new container to
     prove it stays up, so say what the wait is for. Shared with NL chat."""
     return (
-        f"{ACTION_EMOJI['pull']} Updating *{escape_markdown(container_name)}*: pulling the image, "
+        f"{ACTION_EMOJI['pull']} Updating {bold_markdown(container_name)}: pulling the image, "
         f"then checking the new container stays up. This can take a few minutes."
     )
 
@@ -54,12 +55,16 @@ def resolve_container(
 
 
 def build_confirmation(action: str, container_name: str, status: str) -> tuple[str, InlineKeyboardMarkup]:
-    """Build confirmation message and inline keyboard."""
+    """Build confirmation message and inline keyboard.
+
+    The heading renders the full name as plain text. The Confirm handler
+    checks a cut button name against it, so keep the name whole there.
+    """
     emoji = ACTION_EMOJI.get(action, "⚠️")
 
-    text = f"""{emoji} *{action.capitalize()} {escape_markdown(container_name)}?*
+    text = f"""{emoji} {bold_markdown(f"{action.capitalize()} {container_name}?")}
 
-Current status: {status}"""
+Current status: {escape_markdown(status)}"""
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -176,6 +181,21 @@ def pull_command(
     return _control_command("pull", state, controller)
 
 
+def _confirmation_names(callback: CallbackQuery, name: str) -> bool:
+    """Whether the message this button sits on names ``name`` in full.
+
+    Telegram returns the rendered text with the Markdown stripped, so the
+    heading from ``build_confirmation()`` reads ``Restart my_app?``.
+    """
+    message = callback.message
+    text = message.text if isinstance(message, Message) else None
+    if not isinstance(text, str) or not text:
+        return False
+    return any(
+        token.rstrip("?") == name for line in text.splitlines()[:1] for token in line.split()
+    )
+
+
 def create_ctrl_confirm_callback(
     state: ContainerStateManager,
     controller: ContainerController,
@@ -200,7 +220,11 @@ def create_ctrl_confirm_callback(
         if container_name.endswith("…"):
             # A long name cut to fit the 64-byte button; resolve it by prefix.
             resolved = resolve_cut_name(container_name, state.get_all_names())
-            if resolved is None:
+            if resolved is None or not _confirmation_names(callback, resolved):
+                # The prefix alone can point at a different container than the
+                # one this confirmation was for: the original removed, another
+                # long name with the same start added. Act only on the name
+                # the user read in the question.
                 await callback.answer(f"Could not match that container; use /{action} with its name")
                 return
             container_name = resolved
@@ -221,7 +245,7 @@ def create_ctrl_confirm_callback(
             if action == "pull":
                 progress = pull_progress_text(container_name)
             else:
-                progress = f"{emoji} Executing {action} on *{escape_markdown(container_name)}*..."
+                progress = f"{emoji} Executing {action} on {bold_markdown(container_name)}..."
             await safe_edit(callback.message, progress)
             if callback.message.bot:
                 await callback.message.bot.send_chat_action(chat_id=callback.message.chat.id, action=ChatAction.TYPING)

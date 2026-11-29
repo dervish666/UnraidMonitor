@@ -59,6 +59,7 @@ from src.bot.manage_command import (
     manage_command,
     manage_delete_ignore_callback,
     manage_delete_mute_callback,
+    confirmation_unmute_callback,
     manage_disks_callback,
     manage_features_callback,
     manage_ignores_callback,
@@ -91,7 +92,7 @@ from src.monitor_callbacks import (
 )
 from src.state import ContainerStateManager
 from src.unraid.monitors.notification_monitor import NOTIFICATION_ALERT_TYPE
-from src.utils.formatting import escape_markdown
+from src.utils.formatting import escape_markdown, fit_callback
 
 SHORT = "sonarr"
 LONG = "binhex-qbittorrentvpn-wireguard-media-stack-primary-0001-xyz"
@@ -181,6 +182,20 @@ class World:
             heal_offer=self.heal_offer,
         )
         return dp
+
+
+def _rendered(markdown: str) -> str:
+    """What Telegram returns in ``Message.text``: markers gone, escapes undone."""
+    out, i = [], 0
+    while i < len(markdown):
+        if markdown[i] == "\\" and i + 1 < len(markdown):
+            out.append(markdown[i + 1])
+            i += 2
+            continue
+        if markdown[i] not in "*`":
+            out.append(markdown[i])
+        i += 1
+    return "".join(out)
 
 
 def _callback(data: str, message: Any = None) -> Any:
@@ -320,11 +335,22 @@ async def _status_keyboard(world: World) -> list[tuple[str, Keyboard]]:
     details = _message()
     await status_detail_callback(world.state)(_callback(f"status:{world.name}", details))
     out += [("/status summary details", kb) for kb in _markups(details.answer)]
+    # A stopped container's details offer Start (start:) instead of Restart.
+    stopped = _message()
+    await status_detail_callback(_attention_state(world))(
+        _callback(fit_callback("status:", world.name), stopped),
+    )
+    markups = _markups(stopped.answer)
+    assert markups and any(
+        b.callback_data and b.callback_data.startswith("start:")
+        for kb in markups if kb for row in kb.inline_keyboard for b in row
+    ), "a stopped container's details offer no Start button"
+    out += [("/status details, stopped", kb) for kb in markups]
     return out
 
 
 async def _mute_confirmation_keyboards(world: World) -> list[tuple[str, Keyboard]]:
-    """Mute confirmations carry an Unmute button (an mdm: button)."""
+    """Mute confirmations carry an Unmute button (an mdu: button)."""
     out: list[tuple[str, Keyboard]] = []
     cases: list[tuple[str, Callable[[Any], Awaitable[None]], str]] = [
         ("container mute", mute_callback(world.state, world.mute_manager, offer_unmute=True), f"mute:{world.name}:60"),
@@ -500,9 +526,15 @@ async def _probe(world: World, data: str) -> str | None:
         return controller.is_protected.call_args[0][0] if controller.is_protected.called else None
 
     if prefix == "ctrl_confirm:":
+        # Tapped on the confirmation it came with: a cut name is only acted
+        # on when that message names the container in full.
+        action = data.split(":", 2)[1]
+        question = build_confirmation(action, world.name, "running")[0]
         controller = MagicMock()
         controller.is_protected = MagicMock(return_value=True)
-        await create_ctrl_confirm_callback(state, controller)(cb)
+        await create_ctrl_confirm_callback(state, controller)(
+            _callback(data, _message(_rendered(question))),
+        )
         return controller.is_protected.call_args[0][0] if controller.is_protected.called else None
 
     if prefix == "logs:":
@@ -598,6 +630,18 @@ async def _probe(world: World, data: str) -> str | None:
         world.mute_manager.remove_mute = MagicMock(return_value=False)  # type: ignore[method-assign]
         try:
             await manage_delete_mute_callback(world.mute_manager, world.server_mutes, None)(cb)
+            acted = world.mute_manager.remove_mute
+            return acted.call_args[0][0] if acted.called else None
+        finally:
+            world.mute_manager.remove_mute = original_remove  # type: ignore[method-assign]
+
+    if prefix == "mdu:":
+        original_remove = world.mute_manager.remove_mute
+        world.mute_manager.remove_mute = MagicMock(return_value=False)  # type: ignore[method-assign]
+        try:
+            await confirmation_unmute_callback(world.mute_manager, world.server_mutes, None)(
+                _callback(data, _message()),
+            )
             acted = world.mute_manager.remove_mute
             return acted.call_args[0][0] if acted.called else None
         finally:

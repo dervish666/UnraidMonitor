@@ -44,6 +44,7 @@ from src.bot.ignore_command import (
     ignore_cancel_callback,
 )
 from src.bot.alert_callbacks import (
+    UNMUTE_PREFIX,
     restart_callback,
     logs_callback,
     diagnose_callback,
@@ -79,6 +80,7 @@ from src.bot.manage_command import (
     manage_mutes_callback,
     manage_delete_ignore_callback,
     manage_delete_mute_callback,
+    confirmation_unmute_callback,
     manage_features_callback,
     manage_thresholds_callback,
     build_thresholds_view,
@@ -312,7 +314,7 @@ def _register_unraid_commands(
 
     Hyphenated commands also answer to an underscore spelling: Telegram
     links a tapped /mute-server only up to the hyphen, and keeps hyphens
-    out of the "/" menu. *offer_unmute* says the mdm: handler is registered,
+    out of the "/" menu. *offer_unmute* says the mdu: handler is registered,
     so mute confirmations may carry an Unmute button. *render_thresholds*
     is the Thresholds panel, where its set buttons land.
     """
@@ -337,7 +339,7 @@ def _register_unraid_commands(
         )
         dp.message.register(mute_server_command(server_mute_manager), Command("mute_server", "mute-server"))
         dp.message.register(
-            unmute_server_command(server_mute_manager, array_monitor, ups_monitor),
+            unmute_server_command(server_mute_manager, array_monitor, ups_monitor, unraid_system_monitor),
             Command("unmute_server", "unmute-server"),
         )
         dp.callback_query.register(
@@ -466,6 +468,7 @@ def _register_manage_commands(
     dp.callback_query.register(
         manage_delete_mute_callback(
             mute_manager, server_mute_manager, array_mute_manager, array_monitor, ups_monitor,
+            unraid_system_monitor,
         ),
         F.data.startswith("mdm:"),
     )
@@ -581,7 +584,10 @@ def register_commands(
     # /help reads the dispatcher when asked, so it lists only what is registered
     # by then, /health (registered later in start_monitoring) included.
     dp.message.register(help_command(dp), Command("help"))
-    dp.callback_query.register(help_section_callback(dp), F.data.startswith("help:") & (F.data != "help:back"))
+    has_ai = (lambda: registry.get_provider() is not None) if registry is not None else None
+    dp.callback_query.register(
+        help_section_callback(dp, has_ai), F.data.startswith("help:") & (F.data != "help:back"),
+    )
     dp.callback_query.register(help_back_callback(dp), F.data == "help:back")
     # The details view's Logs/Diagnose/Restart buttons need Docker's handlers,
     # so /status offers its per-container buttons under the same condition.
@@ -637,12 +643,21 @@ def register_commands(
             F.data.startswith("logs:"),
         )
         dp.callback_query.register(diagnose_callback(state, diagnostic_service), F.data.startswith("diagnose:"))
-        # /manage (and with it the mdm: unmute handler) needs both managers;
-        # a mute confirmation offers Unmute only when that handler exists.
+        # /manage needs both managers. The Unmute button on a mute
+        # confirmation has its own handler (mdu:), registered with the
+        # container mute store, so confirmations offer it under that condition.
         manage_registered = ignore_manager is not None and mute_manager is not None
+        unmute_registered = mute_manager is not None
         if mute_manager is not None:
             dp.callback_query.register(
-                mute_callback(state, mute_manager, offer_unmute=manage_registered), F.data.startswith("mute:"),
+                mute_callback(state, mute_manager, offer_unmute=unmute_registered), F.data.startswith("mute:"),
+            )
+            dp.callback_query.register(
+                confirmation_unmute_callback(
+                    mute_manager, server_mute_manager, array_mute_manager,
+                    array_monitor, ups_monitor, unraid_system_monitor,
+                ),
+                F.data.startswith(UNMUTE_PREFIX),
             )
         # "Auto-heal this" on unhealthy alerts. Startup gives the alert manager
         # this same offer only when Docker is wired, as it is in this block.
@@ -681,18 +696,25 @@ def register_commands(
         server_thresholds = server_mute_manager is not None and unraid_config is not None
         array_thresholds = array_mute_manager is not None and unraid_config is not None
         ups_thresholds = ups_thresholds_available(ups_monitor, nut_config)
+        # With memory management on, the system monitor never checks memory
+        # (MemoryMonitor owns it), so a Memory threshold there would do nothing.
+        memory_alerts = not (memory_config is not None and memory_config.enabled)
         render_thresholds: Callable[[], tuple[str, Any]] | None = None
         if manage_registered and (server_thresholds or array_thresholds or ups_thresholds):
             def render_thresholds() -> tuple[str, Any]:
+                # Read per render: NUT is on by default and dormant where no
+                # server answers, so the UPS rows wait for one that has.
+                ups_seen = ups_thresholds and ups_monitor is not None and ups_monitor.has_answered
                 return build_thresholds_view(
                     unraid_config, nut_config,
-                    server=server_thresholds, array=array_thresholds, ups=ups_thresholds,
+                    server=server_thresholds, array=array_thresholds, ups=ups_seen,
+                    memory_alerts=memory_alerts,
                 )
 
         _register_unraid_commands(
             dp, unraid_system_monitor, server_mute_manager, array_mute_manager,
             array_monitor, unraid_config, ups_monitor, nut_config,
-            offer_unmute=manage_registered, render_thresholds=render_thresholds,
+            offer_unmute=unmute_registered, render_thresholds=render_thresholds,
         )
         _register_memory_commands(dp, memory_monitor, protected_containers, memory_config, state)
 

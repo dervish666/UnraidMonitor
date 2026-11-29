@@ -42,6 +42,20 @@ class Notice:
             return Loudness.SILENT
         return opening
 
+    @property
+    def open_for(self) -> str:
+        """How long the episode has been open, for "Still over after ...".
+
+        A re-arm can come minutes after the opening (an early unmute), and
+        rounding that to hours printed "after 0h". Minutes under an hour,
+        never fewer than one.
+        """
+        minutes = max(1, int(self.open_seconds // 60))
+        if minutes < 60:
+            return f"{minutes} min"
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours}h {minutes} min" if minutes else f"{hours}h"
+
 
 @dataclass
 class _Episode:

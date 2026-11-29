@@ -165,9 +165,9 @@ def ups_mute_callback(
 
     The undo named is /manage → Mutes, which unmutes UPS alone: /unmute_server
     would also lift a system or array mute the user still wants.
-    *offer_unmute* adds a UPS-only Unmute button (mdm:ups).
+    *offer_unmute* adds a UPS-only Unmute button (mdu:ups).
     """
     return category_mute_callback(
-        mute_manager.mute_ups, "UPS", "/unmute_server", "mdm:ups:ups" if offer_unmute else None,
+        mute_manager.mute_ups, "UPS", "/unmute_server", "mdu:ups:ups" if offer_unmute else None,
         undo_text="To unmute early: /manage → Mutes.",
     )

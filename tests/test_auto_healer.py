@@ -7,7 +7,7 @@ from src.services.auto_healer import AutoHealer
 def _make(config=None, restart_result="✅ radarr restarted successfully"):
     controller = MagicMock()
     controller.is_protected.return_value = False
-    controller.restart = AsyncMock(return_value=restart_result)
+    controller.restart_if_unhealthy = AsyncMock(return_value=restart_result)
     config = config or AutoHealConfig(enabled=True, containers=["radarr"], max_restarts=3, window_minutes=60)
     alert = MagicMock()
     alert.send_autoheal_alert = AsyncMock()
@@ -19,7 +19,7 @@ async def test_heals_opted_in_container():
     assert healer.is_enabled("radarr") is True
     outcome = await healer.heal("radarr")
     assert outcome == "restarted"
-    controller.restart.assert_awaited_once_with("radarr")
+    controller.restart_if_unhealthy.assert_awaited_once_with("radarr")
     alert.send_autoheal_alert.assert_awaited_once()
     assert alert.send_autoheal_alert.call_args.kwargs["gave_up"] is False
     assert alert.send_autoheal_alert.call_args.kwargs["failed"] is False
@@ -45,9 +45,9 @@ async def test_storm_guard_gives_up_after_max():
     healer, controller, alert = _make()
     for _ in range(3):
         await healer.heal("radarr")
-    assert controller.restart.await_count == 3
+    assert controller.restart_if_unhealthy.await_count == 3
     assert await healer.heal("radarr") == "gave_up"
-    assert controller.restart.await_count == 3
+    assert controller.restart_if_unhealthy.await_count == 3
     assert alert.send_autoheal_alert.call_args.kwargs["gave_up"] is True
 
 
@@ -73,7 +73,7 @@ async def test_failed_restarts_count_toward_storm_guard():
     for _ in range(3):
         assert await healer.heal("radarr") == "failed"
     assert await healer.heal("radarr") == "gave_up"
-    assert controller.restart.await_count == 3
+    assert controller.restart_if_unhealthy.await_count == 3
     assert alert.send_autoheal_alert.call_args.kwargs["gave_up"] is True
 
 
@@ -86,7 +86,7 @@ async def test_window_expiry_resets_guard(monkeypatch):
     assert await healer.heal("radarr") == "gave_up"
     clock[0] += 61 * 60  # advance past the 60-minute window
     assert await healer.heal("radarr") == "restarted"
-    assert controller.restart.await_count == 4
+    assert controller.restart_if_unhealthy.await_count == 4
 
 
 # -- Restart notices a Telegram outage swallowed ---------------------------------
@@ -133,7 +133,7 @@ async def test_notify_false_restarts_and_holds_without_sending():
     healer, controller, alert = _make(config=AutoHealConfig(
         enabled=True, containers=["radarr"], max_restarts=1, window_minutes=60))
     assert await healer.heal("radarr", notify=False) == "restarted"
-    controller.restart.assert_awaited_once_with("radarr")
+    controller.restart_if_unhealthy.assert_awaited_once_with("radarr")
     assert healer.notice_held("radarr")
 
     assert await healer.heal("radarr", notify=False) == "gave_up"
@@ -169,3 +169,20 @@ async def test_held_notices_are_bounded_oldest_dropped():
         await healer.heal(name, notify=False)
     assert not healer.notice_held("app0") and not healer.notice_held("app1")
     assert all(healer.notice_held(n) for n in names[2:])
+
+
+async def test_container_no_longer_unhealthy_is_skipped_and_not_counted():
+    """The controller found it stopped or healthy: no restart, no notice, no strike."""
+    healer, controller, alert = _make()
+    controller.restart_if_unhealthy.return_value = None
+
+    assert await healer.heal("radarr") == "skipped"
+    assert await healer.heal("radarr") == "skipped"
+    assert await healer.heal("radarr") == "skipped"
+    alert.send_autoheal_alert.assert_not_awaited()
+    assert not healer.notice_held("radarr")
+
+    # Three skips left the guard untouched: the next real one is attempt 1.
+    controller.restart_if_unhealthy.return_value = "✅ radarr restarted successfully"
+    assert await healer.heal("radarr") == "restarted"
+    assert alert.send_autoheal_alert.await_args.kwargs["attempt"] == 1

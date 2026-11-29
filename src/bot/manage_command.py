@@ -1,7 +1,7 @@
 """Manage command for ignores and mutes."""
 
 import logging
-from typing import Callable, Awaitable, TYPE_CHECKING
+from typing import Callable, Awaitable, Iterable, TYPE_CHECKING
 
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -19,6 +19,7 @@ from src.bot.unraid_commands import (
 
 from src.alerts.base_mute_manager import save_note_of
 from src.alerts.ignore_manager import ignore_key
+from src.alerts.severity import bold_markdown
 
 if TYPE_CHECKING:
     from src.alerts.ignore_manager import IgnoreManager
@@ -295,7 +296,7 @@ def _build_ignore_detail_keyboard(
     ignores: list[tuple[int, str, str | None]],
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build text and keyboard for ignore detail view with delete buttons."""
-    lines = [f"📝 *Ignores for {escape_markdown(container)}:*\n"]
+    lines = [f"📝 {bold_markdown(f'Ignores for {container}:')}\n"]
     buttons = []
 
     for i, (actual_index, pattern, explanation) in enumerate(ignores, 1):
@@ -393,6 +394,10 @@ def manage_delete_ignore_callback(
     return handler
 
 
+# The system, array and UPS mute categories, as the Mutes panel names them.
+_CATEGORY_LABELS = {"server": "System alerts", "array": "Array alerts", "ups": "UPS alerts"}
+
+
 def _build_mutes_keyboard(
     mutes: list[tuple[str, str, str]],
 ) -> tuple[str, InlineKeyboardMarkup]:
@@ -429,11 +434,10 @@ def _collect_mutes(
     # each can be cleared on its own.
     store = server_mute_manager or array_mute_manager
     if store:
-        labels = {"server": "System alerts", "array": "Array alerts", "ups": "UPS alerts"}
         for category, expiry in store.get_active_mutes():
-            if category in labels:
+            if category in _CATEGORY_LABELS:
                 mutes.append(
-                    (category, category, f"{labels[category]} - {format_mute_expiry(expiry)}")
+                    (category, category, f"{_CATEGORY_LABELS[category]} - {format_mute_expiry(expiry)}")
                 )
 
     return mutes
@@ -464,18 +468,58 @@ def manage_mutes_callback(
     return handler
 
 
+def _lift_mute(
+    mute_type: str,
+    key: str,
+    mute_manager: "MuteManager",
+    server_mute_manager: "ServerMuteManager | None",
+    array_mute_manager: "ServerMuteManager | None",
+) -> tuple[bool, str, object]:
+    """Lift one mute named by an mdm:/mdu: button. Returns (lifted, label, owner).
+
+    A container key may be cut to fit the button; it resolves against the
+    active container mutes. "server" is the system category alone, never the
+    /mute_server everything switch. The label is the container name, or the
+    category's, for the reply; owner is the store, for its save note.
+    """
+    store = server_mute_manager or array_mute_manager
+    if mute_type == "container":
+        container = resolve_cut_name(key, [name for name, _ in mute_manager.get_active_mutes()])
+        if container is None:
+            return False, key, mute_manager
+        return mute_manager.remove_mute(container), container, mute_manager
+    label = _CATEGORY_LABELS.get(mute_type, "")
+    if mute_type == "server" and server_mute_manager:
+        return server_mute_manager.unmute_system(), label, server_mute_manager
+    if mute_type == "array" and store is not None:
+        return store.unmute_array(), label, store
+    if mute_type == "ups" and server_mute_manager:
+        return server_mute_manager.unmute_ups(), label, server_mute_manager
+    return False, label, None
+
+
+async def _answer_unmuted(callback: CallbackQuery, label: str, owner: object) -> None:
+    """Answer an unmute tap, as a popup when the change is not on disk."""
+    note = save_note_of(owner).strip()
+    if note:
+        await callback.answer(f"Unmuted {label}. {note}", show_alert=True)
+    else:
+        await callback.answer(f"Unmuted {label}")
+
+
 def manage_delete_mute_callback(
     mute_manager: "MuteManager",
     server_mute_manager: "ServerMuteManager | None",
     array_mute_manager: "ServerMuteManager | None",
     array_monitor: "ArrayMonitor | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    system_monitor: "UnraidSystemMonitor | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for delete mute button callback (mdm:{mute_type}:{key}).
+    """Factory for the /manage → Mutes delete buttons (mdm:{mute_type}:{key}).
 
-    A container key may be cut to fit the button; it resolves against the
-    active container mutes. Lifting an array or UPS mute re-arms its monitor,
-    exactly like /unmute-array and /unmute-server.
+    Lifting a system, array or UPS mute re-arms its monitor, exactly like
+    /unmute_array and /unmute_server, and the panel is redrawn with what is
+    left.
     """
 
     async def handler(callback: CallbackQuery) -> None:
@@ -486,48 +530,68 @@ def manage_delete_mute_callback(
             await callback.answer("Invalid callback data")
             return
 
-        mute_type = parts[1]
-        key = parts[2]
-
-        success = False
-        label = ""
-        owner: object = None
-
-        store = server_mute_manager or array_mute_manager
-        if mute_type == "container":
-            container = resolve_cut_name(key, [name for name, _ in mute_manager.get_active_mutes()])
-            if container is not None:
-                success = mute_manager.remove_mute(container)
-                label, owner = container, mute_manager
-        elif mute_type == "server" and server_mute_manager:
-            success = server_mute_manager.unmute_system()
-            label, owner = "System alerts", server_mute_manager
-        elif mute_type == "array" and store is not None:
-            success = store.unmute_array()
-            label, owner = "Array alerts", store
-        elif mute_type == "ups" and server_mute_manager:
-            success = server_mute_manager.unmute_ups()
-            label, owner = "UPS alerts", server_mute_manager
-
-        if success:
-            rearm_unmuted((mute_type,), array_monitor, ups_monitor)
-            note = save_note_of(owner).strip()
-            if note:
-                await callback.answer(f"Unmuted {label}. {note}", show_alert=True)
-            else:
-                await callback.answer(f"Unmuted {label}")
-
-            # Re-render mutes list
-            mutes = _collect_mutes(mute_manager, server_mute_manager, array_mute_manager)
-
-            if callback.message:
-                if not mutes:
-                    await safe_edit(callback.message, "All mutes cleared.", reply_markup=_back_only())
-                else:
-                    text, keyboard = _build_mutes_keyboard(mutes)
-                    await safe_edit(callback.message, text, reply_markup=keyboard)
-        else:
+        mute_type, key = parts[1], parts[2]
+        success, label, owner = _lift_mute(
+            mute_type, key, mute_manager, server_mute_manager, array_mute_manager,
+        )
+        if not success:
             await callback.answer("That mute is already gone. Reopen /manage for the current list.")
+            return
+
+        rearm_unmuted((mute_type,), array_monitor, ups_monitor, system_monitor)
+        await _answer_unmuted(callback, label, owner)
+
+        mutes = _collect_mutes(mute_manager, server_mute_manager, array_mute_manager)
+        if callback.message:
+            if not mutes:
+                await safe_edit(callback.message, "All mutes cleared.", reply_markup=_back_only())
+            else:
+                text, keyboard = _build_mutes_keyboard(mutes)
+                await safe_edit(callback.message, text, reply_markup=keyboard)
+
+    return handler
+
+
+def confirmation_unmute_callback(
+    mute_manager: "MuteManager",
+    server_mute_manager: "ServerMuteManager | None",
+    array_mute_manager: "ServerMuteManager | None",
+    array_monitor: "ArrayMonitor | None" = None,
+    ups_monitor: "UpsMonitor | None" = None,
+    system_monitor: "UnraidSystemMonitor | None" = None,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for the 🔔 Unmute button on a mute confirmation (mdu:{mute_type}:{key}).
+
+    Same unmute and re-arm as the /manage → Mutes button, but the
+    confirmation becomes the record of the unmute. Turning it into the Mutes
+    panel left no trace that this mute was lifted, and a stale tap pointed
+    at /manage, where the user never was.
+    """
+
+    async def handler(callback: CallbackQuery) -> None:
+        parts = (callback.data or "").split(":", 2)
+        if len(parts) < 3:
+            await callback.answer("Invalid callback data")
+            return
+
+        mute_type, key = parts[1], parts[2]
+        success, label, owner = _lift_mute(
+            mute_type, key, mute_manager, server_mute_manager, array_mute_manager,
+        )
+        if not success:
+            if mute_type == "container":
+                await callback.answer(f"{label} is already unmuted.")
+            else:
+                await callback.answer(f"{label or 'Those alerts'} are already unmuted.")
+            return
+
+        rearm_unmuted((mute_type,), array_monitor, ups_monitor, system_monitor)
+        await _answer_unmuted(callback, label, owner)
+
+        shown = bold_markdown(label) if mute_type == "container" else label.lower()
+        if callback.message:
+            # No reply_markup: the edit drops the Unmute button with the mute.
+            await safe_edit(callback.message, f"🔔 Unmuted {shown}.{save_note_of(owner)}")
 
     return handler
 
@@ -564,11 +628,14 @@ def build_thresholds_view(
     server: bool = False,
     array: bool = False,
     ups: bool = False,
+    memory_alerts: bool = True,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """The Thresholds panel: current values, one picker button each.
 
     *server*, *array* and *ups* say which picker families are registered;
     a group is shown only with its pickers, so every button has a handler.
+    *memory_alerts* False drops the Memory row: with memory management on
+    the system monitor does not check memory, so its threshold does nothing.
     """
     sources: dict[str, object | None] = {
         "server": unraid_config if server else None,
@@ -584,6 +651,8 @@ def build_thresholds_view(
         lines += ["", heading]
         buttons = []
         for prefix, metric, short in metrics:
+            if metric == "memory_usage" and not memory_alerts:
+                continue
             _, unit, label, _, attr = _UNRAID_METRICS[metric]
             value = int(getattr(config, attr))
             when = "alerts below" if metric == "battery_charge" else "alerts above"
@@ -595,7 +664,11 @@ def build_thresholds_view(
         rows += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     if not rows:
-        lines += ["", "No thresholds to set: Unraid and UPS monitoring are off."]
+        lines += [
+            "",
+            "Nothing to set yet. Unraid thresholds show here while Unraid "
+            "monitoring is on, and UPS thresholds once a NUT server has answered.",
+        ]
     else:
         lines += [
             "",
@@ -635,16 +708,22 @@ def manage_thresholds_callback(
 class ContainerSelectionState:
     """Per-user container selections while a Features picker is open.
 
-    Shared by the auto-heal and memory-restart pickers (one instance each).
+    One instance per picker (auto-heal, memory restart, log watching).
     Mirrors the wizard's in-memory session pattern: selections are seeded from
     the current config when the picker opens and discarded once saved.
+
+    The seed is kept as a baseline, so Save applies only what this user
+    toggled. The live list can change while a picker is open (a "Watch logs"
+    answer, another chat), and replacing it with the picker's copy undid that.
     """
 
     def __init__(self) -> None:
         self._selections: dict[int, set[str]] = {}
+        self._baselines: dict[int, set[str]] = {}
 
     def init(self, user_id: int, containers: list[str]) -> None:
         self._selections[user_id] = set(containers)
+        self._baselines[user_id] = set(containers)
 
     def get(self, user_id: int) -> set[str]:
         return self._selections.setdefault(user_id, set())
@@ -660,8 +739,20 @@ class ContainerSelectionState:
         else:
             selection.add(container)
 
+    def merged(self, user_id: int, live: Iterable[str]) -> list[str]:
+        """The live list with this user's own toggles applied, sorted.
+
+        ``(live - removed_by_user) | added_by_user``: a name that joined the
+        list from elsewhere since the picker opened stays on it.
+        """
+        selection = self.get(user_id)
+        baseline = self._baselines.get(user_id, set())
+        added, removed = selection - baseline, baseline - selection
+        return sorted((set(live) - removed) | added)
+
     def clear(self, user_id: int) -> None:
         self._selections.pop(user_id, None)
+        self._baselines.pop(user_id, None)
 
 
 def _image_updates_state(image_update_monitor: "ImageUpdateMonitor | None") -> str:
@@ -1034,13 +1125,15 @@ def _save_picker(
     label: str,
     off_word: str,
     render_features: Callable[[], tuple[str, InlineKeyboardMarkup]],
+    live: Callable[[], list[str]],
     require_open: bool = False,
     note: Callable[[], str] | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Shared Save handler for the Features container pickers.
 
-    apply persists the selection and returns what was actually saved. Both
-    lists apply live: the running service shares the config object.
+    apply persists the selection and returns what was actually saved. Every
+    list applies live: the running service shares the config object. live
+    reads the list as it is now, which the user's toggles are applied to.
 
     With require_open, a Save from a picker this run never opened (an old
     message, tapped after a restart) is refused: its selection is empty,
@@ -1055,7 +1148,7 @@ def _save_picker(
                 text, keyboard = render_features()
                 await safe_edit(callback.message, text, reply_markup=keyboard)
             return
-        selected = sorted(selection_state.get(user_id))
+        selected = selection_state.merged(user_id, live())
         saved = apply(selected)
         selection_state.clear(user_id)
 
@@ -1187,6 +1280,7 @@ def feat_heal_save_callback(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
             nut_config, ups_monitor, log_watch,
         ),
+        live=lambda: list(auto_heal_config.containers) if auto_heal_config is not None else [],
         require_open=True,
     )
 
@@ -1251,6 +1345,7 @@ def feat_memres_save_callback(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
             nut_config, ups_monitor, log_watch,
         ),
+        live=lambda: list(memory_config.restart_containers) if memory_config is not None else [],
         require_open=True,
     )
 
@@ -1362,6 +1457,7 @@ def feat_logs_save_callback(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
             nut_config, ups_monitor, log_watch,
         ),
+        live=lambda: log_watch.containers,
         require_open=True,
         note=lambda: "" if saved["ok"] else ". Live now, but config.yaml could not be saved",
     )
@@ -1395,11 +1491,11 @@ def log_watch_add_callback(
             return
         added, saved = prompter.accept(name)
         await callback.answer("Watching its logs" if added else "Already watching it")
-        shown = escape_markdown(name)
+        shown = bold_markdown(name)
         if added:
-            text = f"👀 Watching *{shown}*. I'll alert you when an error shows up in its logs."
+            text = f"👀 Watching {shown}. I'll alert you when an error shows up in its logs."
         else:
-            text = f"👀 Already watching *{shown}*."
+            text = f"👀 Already watching {shown}."
         if not saved:
             text += (
                 "\n\n⚠️ Live now, but I couldn't save it to config.yaml, "
@@ -1425,7 +1521,7 @@ def log_watch_skip_callback(
         saved = prompter.dismiss(name)
         await callback.answer()
         text = (
-            f"Okay, not watching *{escape_markdown(name)}*. I won't ask again. "
+            f"Okay, not watching {bold_markdown(name)}. I won't ask again. "
             "You can add it any time in /manage → Features."
         )
         if not saved:

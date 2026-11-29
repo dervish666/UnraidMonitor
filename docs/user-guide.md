@@ -27,7 +27,7 @@ After installing the bot container (see [README](../README.md#installation) for 
 
 The **setup wizard** will guide you through:
 
-1. **Unraid connection** — Enter your Unraid server IP. The wizard auto-detects whether to use HTTPS or HTTP and tests the connection.
+1. **Unraid connection** — Enter your Unraid server IP. The wizard auto-detects whether to use HTTPS or HTTP and tests the connection. It then asks whether to forward Unraid's own notifications (SMART warnings, disk errors, parity results) to Telegram; you can change that later in `/manage` → Features.
 
 2. **Container classification** — The wizard scans your running Docker containers and sorts them into categories:
    - **Priority** — Critical containers that should never be killed during memory pressure (e.g., databases)
@@ -48,7 +48,7 @@ Once running, the bot immediately begins:
 - Polling resource usage (CPU/memory) at configured intervals
 - Monitoring Unraid server health (if configured)
 
-You'll receive a startup message: anything that needs a look comes first, then one summary line. If the bot was offline for more than 10 minutes, it also says for how long. About five minutes later, one alert lists any container that was running before the gap and is not running now, each with a ▶️ Start button that asks before it starts anything. Protected containers are listed without a button.
+You'll receive a startup message: anything that needs a look comes first, then one summary line. If the bot was offline for more than 10 minutes, or the server rebooted, it also says for how long. Once Docker has answered for five minutes and Unraid's autostart has stopped bringing containers back (15 minutes at most), one alert lists any container that was running before the gap and is not running now, each with a ▶️ Start button that asks before it starts anything. Protected containers are listed without a button.
 
 ### Re-Running Setup
 
@@ -154,7 +154,7 @@ A container whose Docker HEALTHCHECK reports `unhealthy` gets an alert with Rest
 
 **`/status`** shows all running containers with a summary of their state, plus a button for each stopped or unhealthy one (up to 8) that opens its details.
 
-**`/status plex`** shows details for a specific container: image, uptime, ports, and resource usage.
+**`/status plex`** shows details for a specific container: status, health, uptime, image, start time and CPU and memory use.
 
 Partial names work: `/status rad` matches `radarr`.
 
@@ -203,7 +203,7 @@ Tap **✅ Confirm** to proceed, or **❌ Cancel** to abort. The same pattern app
 
 **`/pull radarr`** pulls the image tag the container follows and recreates the container with the same configuration. This is effectively an update. The bot preserves all container settings (volumes, ports, environment variables, networks, etc.) during recreation.
 
-The old container is kept, stopped and renamed, until the new one proves itself: healthy within 90 seconds, or, without a healthcheck, still running 10 seconds later with no restarts. So a pull takes up to about 90 seconds longer than the download. If the new container exits, restarts or turns unhealthy, the bot removes it and puts the old one back. A container pinned to a digest (`image@sha256:…`) is refused, because there is no newer tag to pull, and so is one started with `--rm`, because stopping it would delete the rollback.
+The old container is kept, stopped and renamed, until the new one proves itself: healthy within 90 seconds, or, without a healthcheck, still running 10 seconds later with no restarts. So a pull takes up to about 90 seconds longer than the download. If the new container exits, restarts or turns unhealthy, the bot removes it and puts the old one back. If the new one is still starting after 90 seconds, both are kept and the reply names the old one; its restart policy is set to `no` so a reboot cannot start both copies. A container pinned to a digest (`image@sha256:…`) is refused, because there is no newer tag to pull, and so is one started with `--rm`, because stopping it would delete the rollback.
 
 **Protected containers** (listed in `config.yaml`) cannot be controlled via Telegram — this prevents accidentally stopping critical services like databases.
 
@@ -225,7 +225,7 @@ Unraid's API does not report CPU temperature, so neither view shows it and the `
 
 **`/array`** shows array state (started/stopped), total capacity, usage, and a summary of disk health.
 
-**`/disks`** lists each disk's capacity, usage, temperature and array status (`OK`, `DSBL` and so on). During a parity sync or rebuild, the disk being written shows "(being rebuilt)" instead of a fault. SMART attributes are not read.
+**`/disks`** lists each disk's capacity, usage, temperature and array status (`OK`, `DSBL` and so on). Disks are named the way Unraid's web UI names them ("Disk 3", "Parity disk"), and a fault is spelled out with its code, such as "🔴 Disk 3: 4.0TB • disabled (DSBL)". During a parity sync or rebuild, the disk being written shows as being rebuilt instead of a fault. SMART attributes are not read.
 
 ### Server Alerts
 
@@ -237,13 +237,13 @@ The bot automatically monitors and alerts on:
 - Cache pool usage exceeding threshold (`cache_usage`, default 85%), one alert per pool
 - The Unraid API not answering
 
-Each alert has an **⚙️ Adjust Threshold** button, and `/manage` → **🎚️ Thresholds** lists every threshold with buttons to change it.
+The CPU, memory, temperature and capacity alerts have an **⚙️ Adjust Threshold** button, and `/manage` → **🎚️ Thresholds** lists those thresholds with buttons to change them. The server memory alert is off while memory management (`memory_management.enabled`) is on, because the memory monitor handles memory pressure then; its threshold is hidden from the panel too.
 
 _UPS alerts are separate and come from a NUT server rather than Unraid's API. See [UPS Monitoring](#ups-monitoring)._
 
 ### Parity Operations
 
-While a parity sync or disk rebuild is running, the target disk legitimately reports as invalid. The bot reports this as progress ("🔄 Parity Operation Running — 45%") rather than a disk fault, and sends a message when it completes, is cancelled, or fails. A genuinely failed disk still alerts normally during a sync.
+While a parity sync or disk rebuild is running, the target disk legitimately reports as invalid. The bot reports this as progress ("ℹ️ Parity operation running", with the percentage and speed in the message) rather than a disk fault, and sends a message when it completes, is cancelled, or fails. A genuinely failed disk still alerts normally during a sync.
 
 ### Unraid Notifications (opt-in)
 
@@ -510,7 +510,7 @@ Checks once a day whether a newer image is available for your containers, then s
 What you'll see:
 
 ```
-🔄 Image updates available (3)
+⬇️ Image updates available (3)
 
 • radarr — linuxserver/radarr:latest
 • sonarr — linuxserver/sonarr:latest

@@ -207,6 +207,16 @@ class UpsMonitor:
         """Why upsd rejected our UPS name, while it does; None otherwise."""
         return self._misconfigured
 
+    @property
+    def has_answered(self) -> bool:
+        """True once any poll has succeeded, even if later ones failed.
+
+        NUT is on by default and dormant where nothing answers, so a monitor
+        existing says nothing about a UPS being there. This does: UPS settings
+        are worth showing once a NUT server has replied at least once.
+        """
+        return self._last_success is not None
+
     def describe_poll(self) -> str:
         return describe_poll(self._last_success, self._consecutive_failures, self._last_error)
 
@@ -442,7 +452,7 @@ class UpsMonitor:
         async def load_alert(notice: Notice) -> bool:
             still = ""
             if notice.reminder:
-                still = f"\nStill high after {notice.open_seconds / 3600:.0f}h."
+                still = f"\nStill high after {notice.open_for}."
             return await self._alert(
                 f"UPS load high ({load:.0f}%)",
                 f"Load at {load:.0f}%{watts} "
