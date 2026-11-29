@@ -128,7 +128,7 @@ class _ServerMutes:
 def _system_monitor(memory_alerts=True):
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, kind=None):
         titles.append(title)
         return True
 
@@ -153,7 +153,8 @@ async def test_sustained_high_cpu_alerts_once_then_reminds_then_recovers():
     assert titles == ["High CPU Usage"]
 
     # Six hours later, one reminder.
-    monitor._episodes["cpu_usage"] -= ALERT_REMINDER_SECONDS + 1
+    later = monitor._episodes.clock() + ALERT_REMINDER_SECONDS + 1
+    monitor._episodes.clock = lambda: later
     await monitor.check_once()
     await monitor.check_once()
     assert titles == ["High CPU Usage", "High CPU Usage"]
@@ -186,7 +187,7 @@ async def test_lost_alert_is_retried_and_does_not_open_the_episode():
     sent = iter([False, True])
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, kind=None):
         titles.append(title)
         return next(sent, True)
 
@@ -230,7 +231,7 @@ class _NutClient:
 async def test_ups_load_alerts_once_then_reminds_then_recovers():
     titles: list[str] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, kind=None):
         titles.append(title)
         return True
 
@@ -242,7 +243,8 @@ async def test_ups_load_alerts_once_then_reminds_then_recovers():
         await monitor.check_once()
     assert titles == ["UPS Load High"]
 
-    monitor._load_alerted_at -= ALERT_REMINDER_SECONDS + 1  # type: ignore[operator]
+    later = monitor._episodes.clock() + ALERT_REMINDER_SECONDS + 1
+    monitor._episodes.clock = lambda: later
     await monitor.check_once()
     assert titles == ["UPS Load High", "UPS Load High"]
 

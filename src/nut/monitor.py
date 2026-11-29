@@ -14,9 +14,8 @@ import logging
 import time
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
+from src.alerts.episodes import EpisodeTracker, Notice
 from src.constants import (
-    ALERT_REMINDER_SECONDS,
-    EPISODE_RECOVERY_RATIO,
     NUT_ALERT_FLAGS,
     NUT_UNAVAILABLE_AFTER_FAILURES,
 )
@@ -43,8 +42,9 @@ _REPLACE_BATTERY_COOLDOWN = 86400
 # Floor between repeats of the same flag alert, so a flapping mains supply
 # cannot turn into a message every poll.
 _FLAG_COOLDOWN = 60
-# Threshold alerts (load, battery charge) repeat no faster than this.
-_THRESHOLD_COOLDOWN = 300
+# A low battery while on battery is a countdown, not a standing condition:
+# it repeats at this interval with the charge and runtime left.
+_BATTERY_LOW_REPEAT_SECONDS = 300
 
 
 def format_runtime(seconds: str | float | int | None) -> str:
@@ -140,12 +140,18 @@ class UpsMonitor:
         self._known_flags: set[str] = set()
         self._on_battery_since: float | None = None
         self._last_alert_times: dict[str, float] = {}
-        # High-load episode: last delivered alert, and when it began.
-        self._load_alerted_at: float | None = None
-        self._load_started: float | None = None
+        # High load: one alert per episode, a reminder every
+        # ALERT_REMINDER_SECONDS, then one "normal" message.
+        self._episodes = EpisodeTracker()
+        # Low battery on battery: same tracker shape, repeating as a countdown,
+        # closed silently because "UPS Back On Mains" already says it ended.
+        self._battery_episodes = EpisodeTracker(reminder_seconds=_BATTERY_LOW_REPEAT_SECONDS)
         # Set by clear_alert_state(): the next checked poll reports every
-        # present flag and an ongoing high load, as if nothing were known.
+        # present flag, as if nothing were known.
         self._rearm = False
+        # Set when a poll's checks were skipped by the UPS mute, so the first
+        # poll after it (expiry or early unmute) re-arms.
+        self._skipped_while_muted = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -247,7 +253,11 @@ class UpsMonitor:
             # present when it ends must count as new, or a power cut that
             # starts under a mute never alerts at all.
             logger.debug("UPS alerts muted, skipping checks")
+            self._skipped_while_muted = True
             return variables
+        if self._skipped_while_muted:
+            self._skipped_while_muted = False
+            self.clear_alert_state()
 
         if self._outage_announced and await self._alert(
             "UPS Monitoring Restored",
@@ -383,61 +393,56 @@ class UpsMonitor:
         flags = self._known_flags
 
         charge = _as_float(variables.get("battery.charge"))
-        if (
-            charge is not None
-            and "OB" in flags
-            and charge < self._config.battery_charge_threshold
-        ):
-            await self._rate_limited(
-                "battery_charge",
-                _THRESHOLD_COOLDOWN,
-                "UPS Battery Low",
-                f"Battery at {charge:.0f}% "
-                f"(threshold: {self._config.battery_charge_threshold}%) while on battery.\n"
-                f"Runtime left: {format_runtime(variables.get('battery.runtime'))}",
+        battery_threshold = self._config.battery_charge_threshold
+        if charge is not None and "OB" in flags:
+            runtime = format_runtime(variables.get("battery.runtime"))
+
+            async def battery_alert(notice: Notice) -> bool:
+                return await self._alert(
+                    "UPS Battery Low",
+                    f"Battery at {charge:.0f}% "
+                    f"(threshold: {battery_threshold}%) while on battery.\n"
+                    f"Runtime left: {runtime}",
+                )
+
+            await self._battery_episodes.observe(
+                "battery_charge", charge, battery_threshold,
+                alert=battery_alert, low_is_bad=True,
             )
+        elif "OB" not in flags:
+            # Off battery: the episode is over and "Back On Mains" said so.
+            self._battery_episodes.forget("battery_charge")
 
         load = _as_float(variables.get("ups.load"))
         threshold = self._config.load_threshold
-        if load is not None and load > threshold:
-            # One alert per episode, a reminder every ALERT_REMINDER_SECONDS,
-            # then one "normal" message. It used to repeat every 5 minutes.
-            now = time.monotonic()
-            if (
-                self._load_alerted_at is not None
-                and not self._rearm
-                and now - self._load_alerted_at < ALERT_REMINDER_SECONDS
-            ):
-                return
-            nominal = variables.get("ups.realpower.nominal")
-            watts = ""
-            nominal_value = _as_float(nominal)
-            if nominal_value:
-                watts = f" (about {nominal_value * load / 100:.0f}W of {nominal_value:.0f}W)"
+        if load is None:
+            return
+        nominal_value = _as_float(variables.get("ups.realpower.nominal"))
+        watts = ""
+        if nominal_value:
+            watts = f" (about {nominal_value * load / 100:.0f}W of {nominal_value:.0f}W)"
+
+        async def load_alert(notice: Notice) -> bool:
             still = ""
-            if self._load_started is not None:
-                still = f"\nStill high after {(now - self._load_started) / 3600:.0f}h."
-            if await self._alert(
+            if notice.reminder:
+                still = f"\nStill high after {notice.open_seconds / 3600:.0f}h."
+            return await self._alert(
                 "UPS Load High",
                 f"Load at {load:.0f}%{watts} "
                 f"(threshold: {threshold}%).\n"
                 f"Runtime on battery would be shorter than usual.{still}",
-            ):
-                self._load_alerted_at = now
-                if self._load_started is None:
-                    self._load_started = now
-        elif (
-            load is not None
-            and self._load_alerted_at is not None
-            and load <= threshold * EPISODE_RECOVERY_RATIO
-        ):
-            if await self._on_alert(
-                title="UPS Load Normal",
-                message=f"Load at {load:.0f}% (threshold: {threshold}%).",
+            )
+
+        async def load_recovered() -> bool:
+            return await self._alert(
+                "UPS Load Normal",
+                f"Load at {load:.0f}% (threshold: {threshold}%).",
                 alert_type="recovery",
-            ):
-                self._load_alerted_at = None
-                self._load_started = None
+            )
+
+        await self._episodes.observe(
+            "load", load, threshold, alert=load_alert, recover=load_recovered,
+        )
 
     # ------------------------------------------------------------------
     # Reading for /ups and the alert bodies
@@ -515,10 +520,10 @@ class UpsMonitor:
     # Alert plumbing
     # ------------------------------------------------------------------
 
-    async def _alert(self, title: str, message: str) -> bool:
+    async def _alert(self, title: str, message: str, alert_type: str = "ups") -> bool:
         """True when the alert reached at least one chat."""
         try:
-            return bool(await self._on_alert(title=title, message=message, alert_type="ups"))
+            return bool(await self._on_alert(title=title, message=message, alert_type=alert_type))
         except Exception as e:
             logger.error(f"Failed to send UPS alert {title!r}: {e}")
             return False
@@ -555,3 +560,5 @@ class UpsMonitor:
         """
         self._last_alert_times.clear()
         self._rearm = True
+        self._episodes.rearm_all()
+        self._battery_episodes.rearm_all()

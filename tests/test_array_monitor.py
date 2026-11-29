@@ -255,10 +255,15 @@ async def test_array_monitor_checks_all_disk_types():
 
 @pytest.mark.asyncio
 async def test_disk_temp_flapping_at_threshold_alerts_once():
-    """51/50/51°C around a 50°C threshold is one alert, not one per poll."""
+    """51/50/51°C around a 50°C threshold is one alert, not one per poll.
+
+    The episode closes with one recovery message once the disk is at or under
+    45°C (threshold * EPISODE_RECOVERY_RATIO); 47°C is inside the band and
+    stays quiet. It used to re-arm silently at 48°C with no recovery message.
+    """
     from src.unraid.monitors.array_monitor import ArrayMonitor
 
-    temps = iter([51, 50, 51, 49, 51, 47, 51])
+    temps = iter([51, 50, 51, 49, 51, 47, 51, 45, 51])
 
     async def status():
         return {
@@ -283,13 +288,18 @@ async def test_disk_temp_flapping_at_threshold_alerts_once():
         return True
 
     monitor = ArrayMonitor(mock_client, mock_config, capture_alert, mock_mute)
-    for _ in range(5):
+    for _ in range(7):
         await monitor.check_once()
-    assert len(alerts) == 1  # 51, 50, 51, 49, 51: never cooled 2°C below
+    assert len(alerts) == 1  # 51, 50, 51, 49, 51, 47, 51: never down to 45
 
-    await monitor.check_once()  # 47: re-armed
-    await monitor.check_once()  # 51: alerts again
-    assert len(alerts) == 2
+    await monitor.check_once()  # 45: closes the episode
+    await monitor.check_once()  # 51: a new one
+    assert [a["title"] for a in alerts] == [
+        "💾 Data Disk High Temperature",
+        "Data Disk Temperature Normal",
+        "💾 Data Disk High Temperature",
+    ]
+    assert alerts[1]["alert_type"] == "recovery"
 
 
 async def test_array_loop_crash_is_visible_to_background_tasks():

@@ -282,14 +282,19 @@ async def test_handle_recovery_event():
     state = ContainerStateManager()
     mock_alert_manager = MagicMock()
     mock_alert_manager.send_recovery_alert = AsyncMock()
+    mock_alert_manager.send_crash_alert = AsyncMock(return_value=True)
 
     monitor = DockerEventMonitor(
         state_manager=state,
         alert_manager=mock_alert_manager,
     )
 
-    # Record a crash first so recovery is meaningful
-    monitor._crash_tracker.record_crash("app")
+    # A delivered crash first: recovery is only news after one.
+    await monitor._handle_crash_event({
+        "Action": "die",
+        "Actor": {"Attributes": {"name": "app", "exitCode": "1"}},
+    })
+    mock_alert_manager.send_crash_alert.assert_awaited_once()
 
     event = {
         "Action": "start",

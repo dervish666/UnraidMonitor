@@ -9,8 +9,20 @@ from aiogram.types import Message
 from aiogram.enums import ChatAction
 
 from src.alerts.mute_manager import parse_duration
-from src.utils.formatting import truncate_message, safe_reply, format_mute_expiry, format_uptime
-from src.unraid.monitors.array_monitor import disk_status_verdict, parity_writing
+from src.utils.formatting import (
+    escape_markdown,
+    format_mute_expiry,
+    format_uptime,
+    safe_reply,
+    truncate_message,
+)
+from src.unraid.monitors.array_monitor import (
+    cache_pools,
+    disk_status_verdict,
+    format_fs_usage,
+    fs_usage,
+    parity_writing,
+)
 from src.alerts.base_mute_manager import save_note_of
 
 if TYPE_CHECKING:
@@ -26,16 +38,20 @@ def rearm_unmuted(
     categories: Iterable[str],
     array_monitor: "ArrayMonitor | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    system_monitor: "UnraidSystemMonitor | None" = None,
 ) -> None:
     """Re-arm the monitors of mute categories that were just lifted early.
 
-    The array and UPS monitors skip their checks while muted, so what they
-    remember is from before the mute: a disk that cooled and overheated
-    again, or a second power cut, during the mute matched the remembered
-    state and was never announced. Re-arming makes the next poll report
-    what is true now. Every early-unmute path calls this.
+    The monitors skip their checks while muted, so what they remember is from
+    before the mute: a disk that cooled and overheated again, a second power
+    cut, or a CPU that is still hot, matched the remembered state and was
+    never announced. Re-arming makes the next poll report what is true now.
+    Each monitor also re-arms itself on its first poll after a mute it
+    skipped, which is what covers a mute that simply expires.
     """
     lifted = set(categories)
+    if "server" in lifted and system_monitor is not None:
+        system_monitor.clear_alert_state()
     if "array" in lifted and array_monitor is not None:
         array_monitor.clear_alert_state()
     if "ups" in lifted and ups_monitor is not None:
@@ -131,21 +147,23 @@ async def format_server_detailed(system_monitor: "UnraidSystemMonitor") -> str |
         if total_tb > 0:
             lines.append(f"*Storage:* {used_tb:.1f} / {total_tb:.1f} TB ({free_tb:.1f} TB free)")
 
-        # Cache info
-        caches = array.get("caches", [])
+        # One line per cache pool, not per pool device: every device of a
+        # multi-device pool reports the same filesystem.
+        caches = array.get("caches") or []
+        pooled = {name for pool in cache_pools(caches) for name in pool.devices[1:]}
+        rebuilding = parity_writing(array)
         for cache in caches:
-            name = cache.get("name", "cache")
-            cache_temp = cache.get("temp", 0)
-            status = cache.get("status", "").replace("DISK_", "")
-            fs_used_kb = cache.get("fsUsed", 0) or 0
-            fs_size_kb = cache.get("fsSize", 0) or 0
-            if fs_size_kb:
-                used_gb = fs_used_kb / (1024 * 1024)
-                size_gb = fs_size_kb / (1024 * 1024)
-                pct = (fs_used_kb / fs_size_kb * 100) if fs_size_kb else 0
-                lines.append(f"*{name.title()}:* {pct:.0f}% ({used_gb:.0f}/{size_gb:.0f} GB) • {cache_temp}°C • {status}")
-            else:
-                lines.append(f"*{name.title()}:* {cache_temp}°C • {status}")
+            name = str(cache.get("name") or "cache")
+            if name in pooled:
+                continue
+            parts = []
+            usage = fs_usage(cache)
+            if usage is not None:
+                parts.append(format_fs_usage(*usage))
+            if cache.get("temp") is not None:
+                parts.append(f"{cache.get('temp')}°C")
+            parts.append(_status_text(cache, rebuilding))
+            lines.append(f"*{escape_markdown(name.title())}:* " + " • ".join(parts))
 
     return "\n".join(lines)
 
@@ -166,23 +184,26 @@ async def format_disks(system_monitor: "UnraidSystemMonitor") -> str | None:
     caches = array.get("caches", [])
 
     lines = ["💾 *Disk Status*\n"]
+    # A disk a sync or rebuild is writing to reads DISK_INVALID; that is
+    # progress, not a fault.
+    rebuilding = parity_writing(array)
 
     if parities:
         lines.append("*Parity:*")
         for parity in parities:
-            lines.append(_format_disk_line(parity))
+            lines.append(_format_disk_line(parity, rebuilding))
         lines.append("")
 
     if disks:
         lines.append("*Data Disks:*")
         for disk in disks:
-            lines.append(_format_disk_line(disk))
+            lines.append(_format_disk_line(disk, rebuilding))
         lines.append("")
 
     if caches:
         lines.append("*Cache:*")
         for cache in caches:
-            lines.append(_format_disk_line(cache))
+            lines.append(_format_disk_line(cache, rebuilding))
 
     return "\n".join(lines).rstrip()
 
@@ -257,12 +278,13 @@ def unmute_server_command(
     mute_manager: "ServerMuteManager",
     array_monitor: "ArrayMonitor | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    system_monitor: "UnraidSystemMonitor | None" = None,
 ) -> Callable[[Message], Awaitable[None]]:
     """Factory for /unmute-server command handler."""
 
     async def handler(message: Message) -> None:
         if mute_manager.unmute_server():
-            rearm_unmuted(("server", "array", "ups"), array_monitor, ups_monitor)
+            rearm_unmuted(("server", "array", "ups"), array_monitor, ups_monitor, system_monitor)
             await safe_reply(
                 message,
                 "🔔 *Unmuted all server alerts*\n\n"
@@ -335,24 +357,40 @@ def unmute_array_command(
     return handler
 
 
-def _format_disk_line(disk: dict[str, Any]) -> str:
-    """Format a single disk for display."""
-    name = disk.get("name", "unknown")
-    temp = disk.get("temp", 0)
-    status = disk.get("status", "").replace("DISK_", "")
-    try:
-        size_kb = int(disk.get("size", 0))
-    except (ValueError, TypeError):
-        size_kb = 0
+_VERDICT_ICON = {"ok": "✅", "rebuilding": "🔄", "fault": "⚠️"}
 
-    # Convert size from kilobytes to TB (binary: 1 TiB = 1024^3 KB)
-    size_tb = size_kb / (1024**3) if size_kb else 0
 
-    status_icon = "✅" if status == "OK" else "⚠️"
+def _status_text(disk: dict[str, Any], rebuilding: bool) -> str:
+    status = str(disk.get("status") or "")
+    label = status.replace("DISK_", "") or "UNKNOWN"
+    if disk_status_verdict(status, rebuilding) == "rebuilding":
+        return f"{label} (being rebuilt)"
+    return label
 
-    if size_tb > 0:
-        return f"  {status_icon} {name}: {size_tb:.1f}TB • {temp}°C • {status}"
-    return f"  {status_icon} {name}: {temp}°C • {status}"
+
+def _format_disk_line(disk: dict[str, Any], rebuilding: bool = False) -> str:
+    """One disk: used/size (NN%) where it has a filesystem, else its size."""
+    name = escape_markdown(str(disk.get("name") or "unknown"))
+    status = str(disk.get("status") or "")
+    icon = _VERDICT_ICON[disk_status_verdict(status, rebuilding)]
+
+    parts = []
+    usage = fs_usage(disk)
+    if usage is not None:
+        parts.append(format_fs_usage(*usage))
+    else:
+        try:
+            size_kb = int(disk.get("size") or 0)
+        except (ValueError, TypeError):
+            size_kb = 0
+        if size_kb > 0:
+            # Size is in KiB: 1 TiB = 1024^3.
+            parts.append(f"{size_kb / (1024**3):.1f}TB")
+    temp = disk.get("temp")
+    if temp is not None:
+        parts.append(f"{temp}°C")
+    parts.append(_status_text(disk, rebuilding))
+    return f"  {icon} {name}: " + " • ".join(parts)
 
 
 def disks_command(

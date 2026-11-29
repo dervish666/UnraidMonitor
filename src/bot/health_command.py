@@ -386,12 +386,18 @@ def build_startup_lines(
     ai_lines: list[str],
     ai_problems: list[str],
     set_aside: list[str] | None = None,
+    notes: list[str] | None = None,
+    hints: list[str] | None = None,
 ) -> list[str]:
-    """Collapsed startup layout: header, problems, summary, watching, AI.
+    """Collapsed startup layout: header, notes, problems, summary, watching, AI, hints.
 
     *set_aside* lists data files that could not be read and were moved to
     ``.corrupt-<ts>`` this run: mutes, ignores or chat IDs the user set may be
     gone, and only this message tells them.
+
+    *notes* say what happened before this start (the bot was offline) and
+    *hints* suggest a feature; neither is a problem, so neither counts toward
+    "N things need a look" or changes the header colour.
     """
     problems: list[str] = []
     count = 0
@@ -448,6 +454,9 @@ def build_startup_lines(
         header += f" · {_plural(count, 'thing')} need{'s' if count == 1 else ''} a look"
 
     lines = [header, ""]
+    if notes:
+        lines.extend(notes)
+        lines.append("")
     if problems:
         lines.extend(problems)
         lines.append("")
@@ -457,7 +466,38 @@ def build_startup_lines(
     if ai_lines:
         lines.append("")
         lines.extend(ai_lines)
+    if hints:
+        lines.append("")
+        lines.extend(hints)
     return lines
+
+
+RELAY_HINT = (
+    "💡 Unraid's own warnings (SMART, docker.img full, parity errors) are not "
+    "forwarded. Turn them on in /manage → Features."
+)
+
+
+def startup_hints(unraid_client: Any, notification_monitor: Any) -> list[str]:
+    """Feature hints for the startup message.
+
+    The notification relay is off by default and is the only route for
+    Unraid's own warnings, so it is suggested while Unraid answers and the
+    relay is not running.
+    """
+    connected = unraid_client is not None and getattr(unraid_client, "is_connected", False) is True
+    if connected and notification_monitor is None:
+        return [RELAY_HINT]
+    return []
+
+
+def heartbeat_ping_line(heartbeat_ping: Any) -> str:
+    """/health line for the off-host heartbeat (bot.heartbeat_url)."""
+    if heartbeat_ping is None:
+        return "*Off-host heartbeat:* ⚪ Not set (bot.heartbeat\\_url)"
+    failing = heartbeat_ping.health.consecutive_failures
+    icon = "🔴" if failing else "✅" if heartbeat_ping.health.last_success else "⏳"
+    return f"*Off-host heartbeat:* {icon} {escape_markdown(heartbeat_ping.describe())}"
 
 
 def health_command(
@@ -474,6 +514,7 @@ def health_command(
     image_update_monitor: Any = None,
     auto_heal_config: Any = None,
     ups_monitor: Any = None,
+    heartbeat_ping: Any = None,
 ) -> Callable[[Message], Awaitable[None]]:
     """Factory for /health command handler."""
 
@@ -485,6 +526,7 @@ def health_command(
             "",
             f"*Version:* {BOT_VERSION}",
             f"*Uptime:* {uptime}",
+            heartbeat_ping_line(heartbeat_ping),
             "",
         ]
 

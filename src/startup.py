@@ -42,7 +42,7 @@ from src.monitor_callbacks import (
     make_mute_maintenance_loop,
 )
 from src.bot.health_command import (
-    BOT_VERSION, ai_summary, build_startup_lines, collect_status,
+    BOT_VERSION, ai_summary, build_startup_lines, collect_status, startup_hints,
 )
 from src.constants import (
     WHATS_NEW,
@@ -54,10 +54,12 @@ from src.constants import (
     MODEL_DISCOVERY_TIMEOUT_SECONDS,
 )
 from src.utils.version_store import read_announced_version, write_announced_version
+from src.utils.last_alive import LastAlive, OfflineGap, fetch_boot_time
 
 
 if TYPE_CHECKING:
     from src.services.llm.registry import ProviderRegistry
+    from src.utils.heartbeat import OffHostPing
 
 logger = logging.getLogger(__name__)
 
@@ -399,6 +401,7 @@ async def _send_startup_notification(
     log_watcher: Any = None,
     monitor: Any = None,
     registry: ProviderRegistry | None = None,
+    offline_gap: OfflineGap | None = None,
 ) -> None:
     previous = read_announced_version(ANNOUNCED_VERSION_PATH)
     show_whats_new = previous != BOT_VERSION and BOT_VERSION in WHATS_NEW
@@ -415,6 +418,8 @@ async def _send_startup_notification(
     parts = build_startup_lines(
         items, version=BOT_VERSION, ai_lines=ai_lines, ai_problems=ai_problems,
         set_aside=quarantined_files(),
+        notes=[offline_gap.describe(BOT_VERSION)] if offline_gap is not None else None,
+        hints=startup_hints(uc.client, uc.notification_monitor),
     )
     if show_whats_new:
         parts.append("")
@@ -529,6 +534,46 @@ async def _start_background_monitors(
     await asyncio.sleep(0)
 
 
+async def _open_offline_report(
+    last_alive: LastAlive | None,
+    uc: _UnraidComponents,
+    monitor: DockerEventMonitor,
+    state: ContainerStateManager,
+    chat_id_store: ChatIdStore,
+    bot: Bot,
+    config: AppConfig,
+) -> OfflineGap | None:
+    """Work out the offline gap for the startup message and arm the census.
+
+    The census (containers that ran before and do not now) runs on the
+    Docker monitor's reconcile pass until it has delivered. One left open by
+    a previous run, because the bot restarted inside its grace period or
+    Telegram was down, is armed again.
+    """
+    if last_alive is None:
+        return None
+    from src.bot.offline_report import OfflineCensus
+    from src.constants import BOOT_TIME_LOOKUP_TIMEOUT_SECONDS
+
+    boot = await fetch_boot_time(uc.client, BOOT_TIME_LOOKUP_TIMEOUT_SECONDS)
+    gap = last_alive.gap(boot_time=boot)
+    if gap is not None:
+        logger.info(f"Offline gap: {gap.since.isoformat()} to {gap.until.isoformat()}")
+        last_alive.open_census(gap)
+    # From here the beats may replace the previous record: the gap is known
+    # and any census is on disk.
+    last_alive.arm()
+    last_alive.write()
+    if last_alive.census is not None:
+        monitor.reconcile_hooks.append(OfflineCensus(
+            last_alive, state, chat_id_store, bot,
+            protected=config.protected_containers or [],
+            ignored=config.ignored_containers or [],
+            docker_connected=lambda: monitor.shared_client.connected,
+        ))
+    return gap
+
+
 async def start_monitoring(
     config: AppConfig,
     settings: Settings,
@@ -536,8 +581,15 @@ async def start_monitoring(
     dp: Dispatcher,
     chat_id_store: ChatIdStore,
     bg: _BackgroundTasks,
+    last_alive: LastAlive | None = None,
+    heartbeat_ping: OffHostPing | None = None,
 ) -> None:
-    """Start all monitors and register bot commands."""
+    """Start all monitors and register bot commands.
+
+    *last_alive* is built in main.py before the heartbeat starts and holds
+    the previous run's record until ``_open_offline_report`` has used it;
+    *heartbeat_ping* is the off-host ping the heartbeat runs, shown on /health.
+    """
     logging.getLogger().setLevel(config.log_level)
     logger.info("Configuration loaded -- starting monitors")
 
@@ -587,6 +639,13 @@ async def start_monitoring(
         )
 
     bg.monitor = monitor
+    if last_alive is not None:
+        def _running_names() -> list[str] | None:
+            # Unknown while Docker is down: the record keeps the last list.
+            if not monitor.shared_client.connected:
+                return None
+            return [c.name for c in state.get_all() if c.status == "running"]
+        last_alive.attach(_running_names)
 
     on_log_error = make_log_error_handler(mute_manager, rate_limiter, alert_manager)
     monitor.reconcile_hooks.append(on_log_error.retry_pending)
@@ -606,6 +665,22 @@ async def start_monitoring(
         logger.warning(f"Log watcher will connect when Docker answers: {e}")
 
     bg.log_watcher = log_watcher
+
+    # Log watching is editable live (/manage → Features), and a container
+    # that appears while the bot runs asks once whether to join. The prompter
+    # is built even when asking is off, so an old prompt's buttons still work.
+    from src.services.log_watch_control import LogWatchControl, NewContainerPrompter
+    log_watch = LogWatchControl(log_watcher, log_watching_config, settings.config_path)
+    new_container_prompter = NewContainerPrompter(
+        log_watch, bot, chat_id_store,
+        enabled=bool(log_watching_config.get("new_container_prompt", True)),
+        protected_containers=config.protected_containers,
+        ignored_containers=config.ignored_containers,
+        known_names=state.get_all_names(),
+        docker_client=monitor.shared_client,
+    )
+    monitor.set_new_container_hook(new_container_prompter.on_new_container)
+    monitor.reconcile_hooks.append(new_container_prompter.retry_pending)
 
     resource_monitor = None
     resource_config = config.resource_monitoring
@@ -685,6 +760,8 @@ async def start_monitoring(
         image_updates_config=config.image_updates,
         auto_heal_config=config.auto_heal,
         restart_cb=_restart_to_apply,
+        log_watch=log_watch,
+        new_container_prompter=new_container_prompter,
     )
 
     if nl_processor and controller:
@@ -729,6 +806,7 @@ async def start_monitoring(
             alert_manager=alert_manager,
             image_update_monitor=image_update_monitor,
             auto_heal_config=config.auto_heal,
+            heartbeat_ping=heartbeat_ping,
         ),
         AiogramCommand("health"),
     )
@@ -749,9 +827,14 @@ async def start_monitoring(
 
     logger.info("All monitors started")
 
+    offline_gap = await _open_offline_report(
+        last_alive, uc, monitor, state, chat_id_store, bot, config,
+    )
+
     await _send_startup_notification(
         bot, chat_id_store, state, log_watching_config, uc,
         image_update_monitor=image_update_monitor, auto_heal_config=config.auto_heal,
         resource_monitor=resource_monitor, memory_monitor=bg.memory_monitor,
         log_watcher=log_watcher, monitor=monitor, registry=registry,
+        offline_gap=offline_gap,
     )

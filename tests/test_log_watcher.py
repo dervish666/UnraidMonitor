@@ -56,7 +56,7 @@ def test_log_watcher_init():
     assert watcher.on_error == on_error
     assert watcher._client is None
     assert watcher._running is False
-    assert watcher._tasks == []
+    assert watcher._tasks == {}
 
 
 def test_log_watcher_connect():
@@ -93,11 +93,19 @@ async def test_log_watcher_start_waits_for_docker():
             raise result
         return result
 
+    real_sleep = asyncio.sleep
     with patch("src.monitors.log_watcher.docker.DockerClient", side_effect=fake_client), \
          patch("src.monitors.log_watcher.asyncio.sleep", new=AsyncMock()):
-        await asyncio.wait_for(watcher.start(), timeout=5)
-
-    assert watcher._client is not None
+        # start() now runs until stop(), so the list can be edited live.
+        task = asyncio.create_task(watcher.start())
+        for _ in range(500):
+            if watcher._client is not None:
+                break
+            await real_sleep(0.01)
+        assert watcher._client is not None
+        assert not task.done(), "start() returned while the watcher should keep running"
+        watcher.stop()
+        await asyncio.wait_for(task, timeout=5)
 
 
 @pytest.mark.asyncio
@@ -155,7 +163,7 @@ def test_log_watcher_stop():
     # Create mock tasks
     mock_task1 = MagicMock()
     mock_task2 = MagicMock()
-    watcher._tasks = [mock_task1, mock_task2]
+    watcher._tasks = {"a": mock_task1, "b": mock_task2}
     watcher._running = True
 
     watcher.stop()

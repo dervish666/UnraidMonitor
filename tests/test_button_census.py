@@ -23,6 +23,7 @@ from src.alerts.mute_manager import MuteManager
 from src.alerts.recent_errors import RecentErrorsBuffer
 from src.alerts.server_mute_manager import ServerMuteManager
 from src.bot.alert_callbacks import (
+    array_threshold_callback,
     diagnose_callback,
     logs_callback,
     mem_kill_callback,
@@ -33,13 +34,19 @@ from src.bot.alert_callbacks import (
     pull_callback,
     raise_limit_callback,
     restart_callback,
+    server_threshold_callback,
     set_limit_callback,
 )
 from src.bot.commands import status_command
 from src.bot.control_commands import build_confirmation, create_ctrl_confirm_callback
 from src.bot.ignore_command import ignore_similar_callback
+from src.bot.offline_report import build_missing_report, start_ask_callback
 from src.bot.manage_command import (
     ContainerSelectionState,
+    feat_logs_open_callback,
+    feat_logs_toggle_callback,
+    log_watch_add_callback,
+    log_watch_skip_callback,
     feat_heal_open_callback,
     feat_heal_toggle_callback,
     feat_memres_open_callback,
@@ -67,6 +74,8 @@ from src.config import (
     UnraidConfig,
 )
 from src.models import ContainerInfo
+from src.monitors.log_watcher import LogWatcher
+from src.services.log_watch_control import LogWatchControl, NewContainerPrompter
 from src.monitor_callbacks import (
     _expiry_notices,
     make_ask_restart_handler,
@@ -115,6 +124,24 @@ class World:
         self.memory_monitor.killed_containers = [name, "plex"]
         self.controller = MagicMock()
         self.controller.is_protected = MagicMock(return_value=True)
+        self.tmp_path = tmp_path
+        self.log_watch = LogWatchControl(
+            LogWatcher(containers=[name], error_patterns=["error"], ignore_patterns=[]), {}, None,
+        )
+        self.prompter = self.new_prompter()
+
+    def new_prompter(self, watched: list[str] | None = None) -> NewContainerPrompter:
+        control = self.log_watch if watched is None else LogWatchControl(
+            LogWatcher(containers=watched, error_patterns=["error"], ignore_patterns=[]), {}, None,
+        )
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        store = ChatIdStore()
+        store.set_chat_id(1)
+        return NewContainerPrompter(
+            control, bot, store,
+            dismissed_path=str(self.tmp_path / f"dismissed-{len(self.name)}-{id(control)}.json"),
+        )
 
     def dispatcher(self) -> Any:
         dp = create_dispatcher(allowed_users=[1])
@@ -138,6 +165,8 @@ class World:
             auto_heal_config=self.auto_heal_config,
             nut_config=self.nut_config,
             ups_monitor=MagicMock(),
+            log_watch=self.log_watch,
+            new_container_prompter=self.prompter,
         )
         return dp
 
@@ -212,22 +241,25 @@ async def _server_alert_keyboards(world: World) -> list[tuple[str, Keyboard]]:
         server_mute_manager=world.server_mutes,
         unraid_config=world.unraid_config,
     )
-    cases = [
-        ("High CPU Temperature", "server"),
-        ("High CPU Usage", "server"),
-        ("Memory Critical", "server"),
-        ("Unraid API Unavailable", "server"),
-        ("💾 Array Capacity Warning", "array"),
-        ("💾 Data Disk High Temperature", "array"),
-        ("💾 Data Disk Problem", "array"),
-        ("🔄 Parity Operation Running", "array"),
-        ("UPS On Battery", "ups"),
-        ("CPU Load Normal", "recovery"),
-        ("⚠️ Disk High Temperature", NOTIFICATION_ALERT_TYPE),
+    # The kind each monitor passes picks the threshold buttons; None is what
+    # producers without a threshold send.
+    cases: list[tuple[str, str, str | None]] = [
+        ("High CPU Temperature", "server", "cpu_temp"),
+        ("High CPU Usage", "server", "cpu_usage"),
+        ("Memory Critical", "server", "memory"),
+        ("Unraid API Unavailable", "server", None),
+        ("💾 Array Capacity Warning", "array", "capacity"),
+        ("💾 Cache Pool Capacity Warning", "array", "cache_usage"),
+        ("💾 Data Disk High Temperature", "array", "disk_temp"),
+        ("💾 Data Disk Problem", "array", None),
+        ("🔄 Parity Operation Running", "array", None),
+        ("UPS On Battery", "ups", None),
+        ("CPU Load Normal", "recovery", None),
+        ("⚠️ Disk High Temperature", NOTIFICATION_ALERT_TYPE, None),
     ]
-    for title, alert_type in cases:
-        assert await handler(title, "body", alert_type)
-    labels = [f"server alert {t!r} ({a})" for t, a in cases]
+    for title, alert_type, kind in cases:
+        assert await handler(title, "body", alert_type, kind=kind)
+    labels = [f"server alert {t!r} ({a})" for t, a, _ in cases]
     return list(zip(labels, _markups(bot.send_message)))
 
 
@@ -257,6 +289,25 @@ async def _status_keyboard(world: World) -> list[tuple[str, Keyboard]]:
     msg = _message(f"/status {world.name}")
     await status_command(world.state)(msg)
     return [("/status", kb) for kb in _markups(msg.answer)]
+
+
+async def _new_container_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    prompter = world.new_prompter(watched=[])
+    assert await prompter.on_new_container(world.name)
+    send = prompter._bot.send_message
+    return [("new container prompt", kb) for kb in _markups(send)]
+
+
+def _offline_keyboards(world: World) -> list[tuple[str, Keyboard]]:
+    """The "did not come back" alert, rendered against a state where they stopped."""
+    stopped = ContainerStateManager()
+    for n in (world.name, "plex"):
+        stopped.update(ContainerInfo(n, "exited", None, "img:latest", None))
+    report = build_missing_report(
+        [world.name, "plex"], datetime.now(timezone.utc) - timedelta(hours=1), stopped,
+    )
+    assert report is not None
+    return [("did not come back", report[1])]
 
 
 def _confirmation_keyboards(world: World) -> list[tuple[str, Keyboard]]:
@@ -295,7 +346,9 @@ async def _manage_keyboards(world: World, tmp_path: Any) -> list[tuple[str, Keyb
         ("manage mutes", manage_mutes_callback(world.mute_manager, world.server_mutes, None), "manage:mutes"),
         ("manage features", manage_features_callback(
             None, world.auto_heal_config, world.memory_config, world.unraid_config, world.nut_config, None,
+            world.log_watch,
         ), "manage:features"),
+        ("logs picker", feat_logs_open_callback(world.state, world.log_watch, selection), "feat:logs"),
         ("heal picker", feat_heal_open_callback(world.state, world.auto_heal_config, selection), "feat:heal"),
         ("memres picker", feat_memres_open_callback(world.state, world.memory_config, selection), "feat:memres"),
     ]
@@ -319,13 +372,22 @@ async def _manage_keyboards(world: World, tmp_path: Any) -> list[tuple[str, Keyb
 
 
 async def _second_level_keyboards(world: World, buttons: list[str]) -> list[tuple[str, Keyboard]]:
-    """Keyboards a button's handler renders: the threshold picker behind res_limit:."""
+    """Keyboards a button's handler renders: the threshold pickers behind
+    res_limit:, arr_thresh: and srv_thresh:."""
     out: list[tuple[str, Keyboard]] = []
     for data in buttons:
+        msg = _message()
         if data.startswith("res_limit:"):
-            msg = _message()
             await raise_limit_callback(world.resource_config, 8, world.state)(_callback(data, msg))
-            out += [(f"threshold picker from {data}", kb) for kb in _markups(msg.answer)]
+        elif data.startswith("arr_thresh:"):
+            await array_threshold_callback(world.unraid_config)(_callback(data, msg))
+        elif data.startswith("srv_thresh:"):
+            await server_threshold_callback(world.unraid_config)(_callback(data, msg))
+        else:
+            continue
+        markups = _markups(msg.answer)
+        assert markups, f"{data!r} rendered no picker"
+        out += [(f"threshold picker from {data}", kb) for kb in markups]
     return out
 
 
@@ -345,6 +407,12 @@ async def _probe(world: World, data: str) -> str | None:
         controller.is_protected = MagicMock(return_value=True)
         factory = restart_callback if prefix == "restart:" else pull_callback
         await factory(state, controller)(cb)
+        return controller.is_protected.call_args[0][0] if controller.is_protected.called else None
+
+    if prefix == "start:":
+        controller = MagicMock()
+        controller.is_protected = MagicMock(return_value=True)
+        await start_ask_callback(state, controller)(cb)
         return controller.is_protected.call_args[0][0] if controller.is_protected.called else None
 
     if prefix == "ctrl_confirm:":
@@ -458,6 +526,25 @@ async def _probe(world: World, data: str) -> str | None:
         picked = selection.get(1)
         return next(iter(picked)) if len(picked) == 1 else None
 
+    if prefix == "lw_tog:":
+        selection = ContainerSelectionState()
+        selection.init(1, [])
+        await feat_logs_toggle_callback(state, world.log_watch, selection)(_callback(data, _message()))
+        picked = selection.get(1)
+        return next(iter(picked)) if len(picked) == 1 else None
+
+    if prefix == "lw_add:":
+        prompter = world.new_prompter(watched=[])
+        await log_watch_add_callback(prompter, state)(_callback(data, _message()))
+        added = prompter._control.containers
+        return added[0] if len(added) == 1 else None
+
+    if prefix == "lw_skip:":
+        prompter = world.new_prompter(watched=[])
+        await log_watch_skip_callback(prompter, state)(_callback(data, _message()))
+        dismissed = list(prompter._dismissed)
+        return dismissed[0] if len(dismissed) == 1 else None
+
     raise AssertionError(f"button {data!r} carries a container name but the census has no probe for it")
 
 
@@ -491,6 +578,8 @@ async def _census(world: World, tmp_path: Any) -> list[tuple[str, Keyboard]]:
     keyboards += _expiry_keyboards(world)
     keyboards += await _status_keyboard(world)
     keyboards += _confirmation_keyboards(world)
+    keyboards += _offline_keyboards(world)
+    keyboards += await _new_container_keyboards(world)
     keyboards += await _manage_keyboards(world, tmp_path)
     first_level = [b.callback_data for _, kb in keyboards if kb
                    for row in kb.inline_keyboard for b in row if b.callback_data]
@@ -551,3 +640,24 @@ async def test_empty_manage_panels_keep_a_back_button(tmp_path):
         kb = labelled[label]
         assert kb is not None, f"{label} left the user with no buttons"
         assert any(b.callback_data == "manage:back" for row in kb.inline_keyboard for b in row)
+
+
+async def test_every_threshold_alert_kind_gets_its_adjust_button(tmp_path):
+    """Buttons follow the kind the monitor passes, so each kind must render
+    one, and its picker must open (an unknown metric renders nothing)."""
+    world = World(tmp_path, SHORT)
+    labelled = dict(await _server_alert_keyboards(world))
+    expected = {
+        "High CPU Temperature": "srv_thresh:cpu_temp:",
+        "High CPU Usage": "srv_thresh:cpu_usage:",
+        "💾 Array Capacity Warning": "arr_thresh:capacity:",
+        "💾 Cache Pool Capacity Warning": "arr_thresh:cache_usage:",
+        "💾 Data Disk High Temperature": "arr_thresh:disk_temp:",
+    }
+    for title, prefix in expected.items():
+        kb = next(v for k, v in labelled.items() if k.startswith(f"server alert {title!r}"))
+        assert kb is not None
+        data = [b.callback_data for row in kb.inline_keyboard for b in row if b.callback_data]
+        assert any(d.startswith(prefix) for d in data), (title, data)
+        pickers = await _second_level_keyboards(world, [d for d in data if d.startswith(prefix)])
+        assert pickers and pickers[0][1] is not None

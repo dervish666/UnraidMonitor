@@ -207,18 +207,35 @@ class LogWatcher:
         self._docker_socket_path = docker_socket_path
         self._client: docker.DockerClient | None = None
         self._running = False
-        self._tasks: list[asyncio.Task[None]] = []
+        # One watch task per container, so a container taken off the list can
+        # be stopped on its own while the rest keep streaming.
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        # Set when a container is taken off the list. Its stream thread checks
+        # it, because cancelling the task does not reach a thread blocked in a
+        # read; closing the stream does, and the flag stops it reopening.
+        self._stop_flags: dict[str, threading.Event] = {}
+        # True once start() has connected and launched the watch tasks. Before
+        # that, set_containers() only edits the list start() will read.
+        self._started = False
+        self._stopped = asyncio.Event()
         self._total_drops: int = 0
         # Open follow streams, so stop() can close them. A worker thread blocked
         # reading a quiet container only wakes when its socket closes, and the
         # executor's threads are joined at interpreter exit.
         self._streams: set[Any] = set()
+        self._streams_by_name: dict[str, set[Any]] = {}
+        # Guards both stream maps against a thread registering a stream just
+        # as its container is removed (or the watcher stopped).
+        self._stream_lock = threading.Lock()
         # Wall-clock time each container's last stream ended. The re-follow
         # asks Docker for lines since then, so errors logged during the retry
         # sleep (usually the restart that explains a crash) are not skipped.
         self._stream_ended_at: dict[str, float] = {}
+        # Each followed container holds a pool thread for as long as its
+        # stream is open, so the pool grows with the list (see _watch).
+        self._pool_size = max(len(containers), 4)
         self._thread_pool = ThreadPoolExecutor(
-            max_workers=max(len(containers), 4),
+            max_workers=self._pool_size,
             thread_name_prefix="logwatch",
         )
 
@@ -238,7 +255,9 @@ class LogWatcher:
     async def start(self) -> None:
         """Start watching logs for all configured containers.
 
-        Waits (with backoff) for Docker if it was unreachable at startup.
+        Waits (with backoff) for Docker if it was unreachable at startup, then
+        runs until stop(): the list can change at any time through
+        set_containers(), including from empty.
         """
         self._running = True
         delay = 5.0
@@ -252,32 +271,99 @@ class LogWatcher:
         if not self._running:
             return
 
-        # Start a log watcher task for each container
+        self._started = True
         for container_name in self.containers:
-            task = asyncio.create_task(self._watch_container(container_name))
-            self._tasks.append(task)
+            self._watch(container_name)
 
         logger.info(f"Started watching logs for {len(self.containers)} containers")
+        await self._stopped.wait()
 
-        # Wait for all tasks
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+    def set_containers(self, names: list[str]) -> tuple[list[str], list[str]]:
+        """Watch exactly *names* from now on. Returns (added, removed).
+
+        New names get a stream at once; a removed name's stream is closed and
+        its task cancelled. Before start() has connected only the list
+        changes, and start() follows whatever it holds by then.
+        """
+        wanted = list(dict.fromkeys(n for n in names if n))
+        wanted_set = set(wanted)
+        current = set(self.containers)
+        added = [n for n in wanted if n not in current]
+        removed = [n for n in self.containers if n not in wanted_set]
+        self.containers = wanted
+        if self._started and self._running:
+            for name in removed:
+                self._unwatch(name)
+            for name in added:
+                self._watch(name)
+        if added or removed:
+            logger.info(
+                f"Log watching now covers {len(wanted)} containers "
+                f"(added {added or 'none'}, removed {removed or 'none'})"
+            )
+        return added, removed
+
+    def _watch(self, container_name: str) -> None:
+        """Start following one container's log."""
+        if container_name in self._tasks:
+            return
+        self._stop_flags[container_name] = threading.Event()
+        if len(self._stop_flags) > self._pool_size:
+            # A ThreadPoolExecutor cannot grow, and a stream queued behind a
+            # full pool would never start. Streams already running keep their
+            # threads in the old pool, which exits as each one ends.
+            self._pool_size = max(len(self._stop_flags), self._pool_size * 2)
+            old_pool = self._thread_pool
+            self._thread_pool = ThreadPoolExecutor(
+                max_workers=self._pool_size, thread_name_prefix="logwatch",
+            )
+            old_pool.shutdown(wait=False)
+        self._tasks[container_name] = asyncio.create_task(
+            self._watch_container(container_name), name=f"logwatch-{container_name}",
+        )
+
+    def _unwatch(self, container_name: str) -> None:
+        """Stop following one container: wake its thread, cancel its task."""
+        flag = self._stop_flags.pop(container_name, None)
+        if flag is not None:
+            flag.set()
+        with self._stream_lock:
+            streams = self._streams_by_name.pop(container_name, set())
+            self._streams.difference_update(streams)
+        for stream in streams:
+            try:
+                stream.close()
+            except Exception as e:
+                logger.debug(f"Error closing log stream for {container_name}: {e}")
+        task = self._tasks.pop(container_name, None)
+        if task is not None:
+            task.cancel()
+        # Re-added later, the container starts from new lines, not from the
+        # backlog it logged while nobody was watching.
+        self._stream_ended_at.pop(container_name, None)
 
     def stop(self) -> None:
         """Stop watching logs."""
         self._running = False
-        for stream in list(self._streams):
+        with self._stream_lock:
+            streams = list(self._streams)
+        for stream in streams:
             try:
                 stream.close()
             except Exception as e:
                 logger.debug(f"Error closing log stream: {e}")
+        for flag in self._stop_flags.values():
+            flag.set()
         self._thread_pool.shutdown(wait=False)
-        for task in self._tasks:
+        for task in self._tasks.values():
             task.cancel()
+        self._stopped.set()
         logger.info("LogWatcher stopped")
 
     async def _watch_container(self, container_name: str) -> None:
         """Watch logs for a single container."""
-        while self._running:
+        flag = self._stop_flags.get(container_name) or threading.Event()
+        while self._running and not flag.is_set():
             try:
                 await self._stream_logs(container_name)
                 if self._running:
@@ -293,6 +379,13 @@ class LogWatcher:
         """Stream and process logs from a container."""
         if not self._client:
             return
+
+        # Looked up once: a container removed and re-added gets a new flag, and
+        # this stream must keep answering to the one it started under.
+        flag = self._stop_flags.get(container_name) or threading.Event()
+
+        def _wanted() -> bool:
+            return self._running and not flag.is_set()
 
         container = await asyncio.to_thread(self._client.containers.get, container_name)
 
@@ -353,24 +446,37 @@ class LogWatcher:
                     )
                 else:
                     log_stream = container.logs(stream=True, follow=True, tail=0)
-                self._streams.add(log_stream)
+                with self._stream_lock:
+                    # Removed (or stopped) while the request was in flight:
+                    # nobody would close this stream, so do not keep it.
+                    if not _wanted():
+                        return
+                    self._streams.add(log_stream)
+                    self._streams_by_name.setdefault(container_name, set()).add(log_stream)
                 for chunk in log_stream:
-                    if not self._running:
+                    if not _wanted():
                         break
                     for line in assembler.feed(chunk):
                         _push(line)
                 for line in assembler.flush():
                     _push(line)
             except Exception as e:
-                if self._running:
+                if _wanted():
                     logger.error(f"Error streaming logs from {container_name}: {e}")
             finally:
                 # Whole seconds: Docker's float `since` is not portable across
                 # API versions. Rounding down re-reads at most a second of lines.
-                self._stream_ended_at[container_name] = time.time()
+                if not flag.is_set():
+                    self._stream_ended_at[container_name] = time.time()
                 # Close the log stream to release resources
                 if log_stream is not None:
-                    self._streams.discard(log_stream)
+                    with self._stream_lock:
+                        self._streams.discard(log_stream)
+                        named = self._streams_by_name.get(container_name)
+                        if named is not None:
+                            named.discard(log_stream)
+                            if not named:
+                                del self._streams_by_name[container_name]
                     try:
                         log_stream.close()
                     except Exception as e:
@@ -385,7 +491,7 @@ class LogWatcher:
 
         try:
             ended = False
-            while self._running and not ended:
+            while _wanted() and not ended:
                 try:
                     await asyncio.wait_for(wake.wait(), timeout=1.0)
                 except asyncio.TimeoutError:

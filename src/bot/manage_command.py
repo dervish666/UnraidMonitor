@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     )
     from src.monitors.image_update_monitor import ImageUpdateMonitor
     from src.nut.monitor import UpsMonitor
+    from src.services.log_watch_control import LogWatchControl, NewContainerPrompter
     from src.unraid.monitors.array_monitor import ArrayMonitor
 
 logger = logging.getLogger(__name__)
@@ -540,6 +541,10 @@ class ContainerSelectionState:
     def get(self, user_id: int) -> set[str]:
         return self._selections.setdefault(user_id, set())
 
+    def is_open(self, user_id: int) -> bool:
+        """Whether this user has a picker open (its selection was seeded)."""
+        return user_id in self._selections
+
     def toggle(self, user_id: int, container: str) -> None:
         selection = self.get(user_id)
         if container in selection:
@@ -570,6 +575,13 @@ def _memory_restart_state(memory_config: "MemoryConfig | None") -> str:
     return "⚪ Off"
 
 
+def _log_watch_state(log_watch: "LogWatchControl | None") -> str:
+    """State label for log watching, including the watched-container count."""
+    if log_watch is not None and log_watch.containers:
+        return f"✅ {len(log_watch.containers)} container(s)"
+    return "⚪ Off"
+
+
 def _notifications_state(unraid_config: "UnraidConfig | None") -> str:
     """State label for the Unraid notification relay, including its floor."""
     if unraid_config is not None and unraid_config.notifications_enabled:
@@ -595,11 +607,18 @@ def _build_features_view(
     unraid_config: "UnraidConfig | None" = None,
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    log_watch: "LogWatchControl | None" = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build the Features panel text and keyboard."""
     image_on = image_update_monitor is not None
-    text = (
-        "⚙️ *Optional Features*\n\n"
+    text = "⚙️ *Optional Features*\n\n"
+    if log_watch is not None:
+        text += (
+            f"👀 *Log watching* · {_log_watch_state(log_watch)}\n"
+            "_Reads the logs of the containers you pick and alerts when an "
+            "error line shows up. Changes apply at once._\n\n"
+        )
+    text += (
         f"🔄 *Image updates* — {_image_updates_state(image_update_monitor)}\n"
         "_Daily check for newer versions of your container images. You'll get a "
         "digest listing what's outdated, each with a one-tap pull button._\n\n"
@@ -642,7 +661,10 @@ def _build_features_view(
             text="✅ Enable image updates", callback_data="feat:img:on",
         )
 
-    rows = [
+    rows: list[list[InlineKeyboardButton]] = []
+    if log_watch is not None:
+        rows.append([InlineKeyboardButton(text="👀 Configure log watching", callback_data="feat:logs")])
+    rows += [
         [image_button],
         [InlineKeyboardButton(text="🩹 Configure auto-heal", callback_data="feat:heal")],
     ]
@@ -685,6 +707,7 @@ def manage_features_callback(
     unraid_config: "UnraidConfig | None" = None,
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    log_watch: "LogWatchControl | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for the Features panel (manage:features)."""
 
@@ -693,7 +716,7 @@ def manage_features_callback(
         if callback.message:
             text, keyboard = _build_features_view(
                 image_update_monitor, auto_heal_config, memory_config, unraid_config,
-                nut_config, ups_monitor,
+                nut_config, ups_monitor, log_watch,
             )
             await safe_edit(callback.message, text, reply_markup=keyboard)
 
@@ -739,6 +762,7 @@ def feat_notifications_callback(
     restart_cb: Callable[[], Awaitable[None]] | None = None,
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    log_watch: "LogWatchControl | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for the notification relay buttons (feat:notif:on|off|level).
 
@@ -765,7 +789,7 @@ def feat_notifications_callback(
             if callback.message:
                 text, keyboard = _build_features_view(
                     image_update_monitor, auto_heal_config, memory_config, unraid_config,
-                    nut_config, ups_monitor,
+                    nut_config, ups_monitor, log_watch,
                 )
                 await safe_edit(callback.message, text, reply_markup=keyboard)
             return
@@ -812,16 +836,23 @@ def _build_container_picker(
     selected: set[str],
     toggle_prefix: str,
     save_data: str,
+    missing: set[str] | None = None,
+    empty_text: str = "_No controllable containers found._",
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Build a container toggle-picker: one row per candidate plus Save/Back."""
+    """Build a container toggle-picker: one row per candidate plus Save/Back.
+
+    Names in *missing* are listed but marked: still in the config, with no
+    such container on the host.
+    """
     text = intro
     buttons: list[list[InlineKeyboardButton]] = []
     if not candidates:
-        text += "\n\n_No controllable containers found._"
+        text += f"\n\n{empty_text}"
     for name in candidates:
         mark = "✅" if name in selected else "❌"
+        label = f"{mark} {name}" + (" (not found)" if missing and name in missing else "")
         buttons.append([
-            InlineKeyboardButton(text=f"{mark} {name}", callback_data=fit_callback(f"{toggle_prefix}:", name))
+            InlineKeyboardButton(text=label, callback_data=fit_callback(f"{toggle_prefix}:", name))
         ])
 
     buttons.append([
@@ -865,14 +896,21 @@ def _open_picker(
     protected_containers: list[str] | None,
     build_picker: Callable[[list[str], set[str]], tuple[str, InlineKeyboardMarkup]],
     current: Callable[[], list[str]],
+    candidates_fn: Callable[[], list[str]] | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Shared open handler for the Features container pickers."""
+    """Shared open handler for the Features container pickers.
+
+    candidates_fn replaces the default list (controllable containers only).
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         user_id = callback.from_user.id if callback.from_user else 0
         selection_state.init(user_id, current())
 
-        candidates = _picker_candidates(state, protected_containers)
+        candidates = (
+            candidates_fn() if candidates_fn is not None
+            else _picker_candidates(state, protected_containers)
+        )
         text, keyboard = build_picker(candidates, selection_state.get(user_id))
 
         await callback.answer()
@@ -888,15 +926,27 @@ def _save_picker(
     label: str,
     off_word: str,
     render_features: Callable[[], tuple[str, InlineKeyboardMarkup]],
+    require_open: bool = False,
+    note: Callable[[], str] | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Shared Save handler for the Features container pickers.
 
     apply persists the selection and returns what was actually saved. Both
     lists apply live: the running service shares the config object.
+
+    With require_open, a Save from a picker this run never opened (an old
+    message, tapped after a restart) is refused: its selection is empty,
+    and saving it would clear the whole list. note adds to the answer.
     """
 
     async def handler(callback: CallbackQuery) -> None:
         user_id = callback.from_user.id if callback.from_user else 0
+        if require_open and not selection_state.is_open(user_id):
+            await callback.answer("That list has expired. Open it again to make changes.", show_alert=True)
+            if callback.message:
+                text, keyboard = render_features()
+                await safe_edit(callback.message, text, reply_markup=keyboard)
+            return
         selected = sorted(selection_state.get(user_id))
         saved = apply(selected)
         selection_state.clear(user_id)
@@ -908,6 +958,8 @@ def _save_picker(
         dropped = len(selected) - len(saved)
         if dropped:
             answer += f" ({dropped} invalid name(s) skipped)"
+        if note is not None:
+            answer += note()
         await callback.answer(answer)
         if callback.message:
             text, keyboard = render_features()
@@ -936,8 +988,14 @@ def _toggle_in_picker(
     protected_containers: list[str] | None,
     build_picker: Callable[[list[str], set[str]], tuple[str, InlineKeyboardMarkup]],
     list_label: str,
+    candidates_fn: Callable[[], list[str]] | None = None,
+    current: Callable[[], list[str]] | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Shared toggle handler for the Features container pickers."""
+    """Shared toggle handler for the Features container pickers.
+
+    With *current*, a toggle on a picker this run never opened starts from
+    the saved list instead of an empty one.
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         data = callback.data or ""
@@ -948,7 +1006,10 @@ def _toggle_in_picker(
             return
         user_id = callback.from_user.id if callback.from_user else 0
 
-        candidates = _picker_candidates(state, protected_containers)
+        candidates = (
+            candidates_fn() if candidates_fn is not None
+            else _picker_candidates(state, protected_containers)
+        )
         container = resolve_cut_name(parts[1], candidates) or parts[1]
         if container not in candidates:
             # Spoofed or stale callback data — only real, non-protected
@@ -957,6 +1018,8 @@ def _toggle_in_picker(
             await callback.answer("Unknown container")
             return
 
+        if current is not None and not selection_state.is_open(user_id):
+            selection_state.init(user_id, current())
         selection_state.toggle(user_id, container)
         await callback.answer()
 
@@ -990,6 +1053,7 @@ def feat_heal_save_callback(
     unraid_config: "UnraidConfig | None" = None,
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    log_watch: "LogWatchControl | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for the picker Save button (fh_save).
 
@@ -1007,7 +1071,7 @@ def feat_heal_save_callback(
         selection_state, apply, "Auto-heal", "disabled",
         lambda: _build_features_view(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
-            nut_config, ups_monitor,
+            nut_config, ups_monitor, log_watch,
         ),
     )
 
@@ -1045,6 +1109,7 @@ def feat_memres_save_callback(
     unraid_config: "UnraidConfig | None" = None,
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
+    log_watch: "LogWatchControl | None" = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for the memory-restart picker Save button (mr_save).
 
@@ -1063,7 +1128,7 @@ def feat_memres_save_callback(
         selection_state, apply, "Memory restarts", "off",
         lambda: _build_features_view(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
-            nut_config, ups_monitor,
+            nut_config, ups_monitor, log_watch,
         ),
     )
 
@@ -1086,5 +1151,164 @@ def feat_ups_toggle_callback(
         enable = _toggle_is_on(callback)
         nut_config.set_enabled(enable)
         await _restart_to_apply(callback, enable, "UPS monitoring", restart_cb)
+
+    return handler
+
+
+# ---------------------------------------------------------------------------
+# Log watching: the Features picker and the new-container prompt buttons
+# ---------------------------------------------------------------------------
+
+
+def _log_watch_candidates(
+    state: "ContainerStateManager", log_watch: "LogWatchControl",
+) -> list[str]:
+    """Every known container, protected ones included (reading logs controls
+    nothing), plus watched names with no container, so they can be removed."""
+    return sorted(state.get_all_names() | set(log_watch.containers))
+
+
+def _build_logs_picker(
+    candidates: list[str],
+    selected: set[str],
+    present: set[str] | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the log-watching container picker text and toggle keyboard."""
+    missing = {n for n in candidates if present is not None and n not in present}
+    return _build_container_picker(
+        "👀 *Log watching*\n\n"
+        "Tap to choose whose logs I read. An error line in a watched "
+        "container's log sends you an alert. Saving applies at once, no restart.",
+        candidates, selected, "lw_tog", "lw_save",
+        missing=missing, empty_text="_No containers found._",
+    )
+
+
+def feat_logs_open_callback(
+    state: "ContainerStateManager",
+    log_watch: "LogWatchControl",
+    selection_state: ContainerSelectionState,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory that opens the log-watching container picker (feat:logs)."""
+    return _open_picker(
+        state, selection_state, None,
+        lambda c, s: _build_logs_picker(c, s, state.get_all_names()),
+        lambda: log_watch.containers,
+        candidates_fn=lambda: _log_watch_candidates(state, log_watch),
+    )
+
+
+def feat_logs_toggle_callback(
+    state: "ContainerStateManager",
+    log_watch: "LogWatchControl",
+    selection_state: ContainerSelectionState,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for log-watching picker toggle buttons (lw_tog:<container>)."""
+    return _toggle_in_picker(
+        state, selection_state, None,
+        lambda c, s: _build_logs_picker(c, s, state.get_all_names()),
+        "log-watching",
+        candidates_fn=lambda: _log_watch_candidates(state, log_watch),
+        current=lambda: log_watch.containers,
+    )
+
+
+def feat_logs_save_callback(
+    log_watch: "LogWatchControl",
+    selection_state: ContainerSelectionState,
+    image_update_monitor: "ImageUpdateMonitor | None" = None,
+    auto_heal_config: "AutoHealConfig | None" = None,
+    memory_config: "MemoryConfig | None" = None,
+    unraid_config: "UnraidConfig | None" = None,
+    nut_config: "NutConfig | None" = None,
+    ups_monitor: "UpsMonitor | None" = None,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for the log-watching picker Save button (lw_save).
+
+    Applies live: streams start for added containers and close for removed
+    ones, and the list is written to config.yaml.
+    """
+    saved = {"ok": True}
+
+    def apply(selected: list[str]) -> list[str]:
+        saved["ok"] = log_watch.set_containers(selected)
+        return log_watch.containers
+
+    return _save_picker(
+        selection_state, apply, "Log watching", "off",
+        lambda: _build_features_view(
+            image_update_monitor, auto_heal_config, memory_config, unraid_config,
+            nut_config, ups_monitor, log_watch,
+        ),
+        require_open=True,
+        note=lambda: "" if saved["ok"] else ". Live now, but config.yaml could not be saved",
+    )
+
+
+def _prompt_target(
+    callback: CallbackQuery,
+    prompter: "NewContainerPrompter",
+    state: "ContainerStateManager",
+) -> str | None:
+    """The container a prompt button names, or None if it cannot be placed."""
+    parts = (callback.data or "").split(":", 1)
+    if len(parts) < 2 or not parts[1]:
+        return None
+    return resolve_cut_name(parts[1], prompter.candidates(state.get_all_names()))
+
+
+def log_watch_add_callback(
+    prompter: "NewContainerPrompter",
+    state: "ContainerStateManager",
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for the prompt's Watch logs button (lw_add:<container>)."""
+
+    async def handler(callback: CallbackQuery) -> None:
+        name = _prompt_target(callback, prompter, state)
+        if name is None:
+            await callback.answer("I can't find that container any more")
+            return
+        if prompter.is_ignored(name):
+            await callback.answer(f"{name} is on the ignored list, so I leave it alone")
+            return
+        added, saved = prompter.accept(name)
+        await callback.answer("Watching its logs" if added else "Already watching it")
+        shown = escape_markdown(name)
+        if added:
+            text = f"👀 Watching *{shown}*. I'll alert you when an error shows up in its logs."
+        else:
+            text = f"👀 Already watching *{shown}*."
+        if not saved:
+            text += (
+                "\n\n⚠️ Live now, but I couldn't save it to config.yaml, "
+                "so it stops at the next restart."
+            )
+        if callback.message:
+            await safe_edit(callback.message, text)
+
+    return handler
+
+
+def log_watch_skip_callback(
+    prompter: "NewContainerPrompter",
+    state: "ContainerStateManager",
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for the prompt's Not now button (lw_skip:<container>)."""
+
+    async def handler(callback: CallbackQuery) -> None:
+        name = _prompt_target(callback, prompter, state)
+        if name is None:
+            await callback.answer("I can't find that container any more")
+            return
+        saved = prompter.dismiss(name)
+        await callback.answer()
+        text = (
+            f"Okay, not watching *{escape_markdown(name)}*. I won't ask again. "
+            "You can add it any time in /manage → Features."
+        )
+        if not saved:
+            text += "\n\n⚠️ I couldn't save that answer, so I may ask about it again."
+        if callback.message:
+            await safe_edit(callback.message, text)
 
     return handler

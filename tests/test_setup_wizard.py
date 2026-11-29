@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, AsyncMock, patch
 from aiogram.types import Message, CallbackQuery
 
 from src.bot.setup_wizard import (
+    DockerUnavailable,
     UnraidProbe,
     SetupWizard,
     WizardState,
@@ -280,7 +281,10 @@ class TestWizardHandlers:
                 mock_classify.return_value = []
                 await handler(message)
 
-        assert wizard_with_unraid.get_state(123) == WizardState.REVIEW_CONTAINERS
+        # Connected: the relay question comes before the container scan.
+        assert wizard_with_unraid.get_state(123) == WizardState.ASKING_RELAY
+        mock_classify.assert_not_awaited()
+        assert "Forward Unraid's own warnings?" in message.answer.call_args_list[-1][0][0]
 
     @pytest.mark.asyncio
     async def test_host_handler_connection_failure(self, wizard_with_unraid):
@@ -306,6 +310,7 @@ class TestWizardHandlers:
     @pytest.mark.asyncio
     async def test_confirm_callback_saves_config(self, wizard):
         wizard.start(user_id=123)
+        wizard.get_session_data(123).scanned = True
 
         on_complete = AsyncMock()
         handler = create_confirm_callback(wizard, on_complete=on_complete)
@@ -337,6 +342,7 @@ class TestWizardHandlers:
             docker_client=MagicMock(),
         )
         w.start(user_id=123)
+        w.get_session_data(123).scanned = True
 
         handler = create_confirm_callback(w)
         callback = AsyncMock()
@@ -356,6 +362,7 @@ class TestWizardHandlers:
     @pytest.mark.asyncio
     async def test_confirm_callback_without_on_complete(self, wizard):
         wizard.start(user_id=123)
+        wizard.get_session_data(123).scanned = True
 
         handler = create_confirm_callback(wizard, on_complete=None)
         callback = AsyncMock()
@@ -601,8 +608,9 @@ class TestDockerContainers:
             config_path=str(tmp_path / "config.yaml"),
             docker_client=mock_client,
         )
-        containers = w.get_docker_containers()
-        assert containers == []
+        # A failed scan is not an empty list: confirming one wiped the config.
+        with pytest.raises(DockerUnavailable):
+            w.get_docker_containers()
 
 
 class TestSaveConfig:

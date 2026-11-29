@@ -91,6 +91,7 @@ class WizardState(Enum):
     IDLE = "idle"
     AWAITING_HOST = "awaiting_host"
     CONNECTING = "connecting"
+    ASKING_RELAY = "asking_relay"
     REVIEW_CONTAINERS = "review_containers"
     ADJUSTING = "adjusting"
     SAVING = "saving"
@@ -121,6 +122,16 @@ class WizardSession:
     unraid_verify_ssl: bool = True
     classifications: list[ContainerClassification] = field(default_factory=list)
     adjusting_category: str | None = None
+    # The user's answer to the relay question; None leaves the config alone.
+    unraid_notifications: bool | None = None
+    # True only once a container scan got an answer from Docker. Confirm is
+    # refused without it, so a failed scan (or a stale "Looks Good" button
+    # from an old session) can never save an empty container list.
+    scanned: bool = False
+
+
+class DockerUnavailable(Exception):
+    """The container scan got no answer from Docker (not the same as no containers)."""
 
 
 # ---------------------------------------------------------------------------
@@ -162,12 +173,16 @@ class SetupWizard:
     def __init__(
         self,
         config_path: str,
-        docker_client: "docker.DockerClient",
+        docker_client: "docker.DockerClient | None",
         anthropic_client: "LLMProvider | None" = None,
         unraid_api_key: str | None = None,
+        docker_factory: "Callable[[], docker.DockerClient] | None" = None,
     ) -> None:
         self._config_path = config_path
+        # With a factory the client is built at scan time, so /setup works
+        # when Docker was down at boot and has come back since.
         self._docker_client = docker_client
+        self._docker_factory = docker_factory
         self._anthropic_client = anthropic_client
         self._unraid_api_key = unraid_api_key
         self._sessions: dict[int, WizardSession] = {}
@@ -228,6 +243,34 @@ class SetupWizard:
             session.state = WizardState.REVIEW_CONTAINERS
         else:
             session.state = WizardState.AWAITING_HOST
+
+    def ask_relay(self, user_id: int) -> None:
+        self._get_or_create_session(user_id).state = WizardState.ASKING_RELAY
+
+    def set_relay(self, user_id: int, enabled: bool) -> None:
+        session = self._get_or_create_session(user_id)
+        session.unraid_notifications = enabled
+        session.state = WizardState.REVIEW_CONTAINERS
+
+    def relay_already_on(self) -> bool:
+        """Whether config.yaml already turns the notification relay on.
+
+        Only "on" counts as a choice: every /manage threshold save writes
+        ``enabled: false`` back, so an explicit false proves nothing.
+        """
+        if not os.path.exists(self._config_path):
+            return False
+        try:
+            with open(self._config_path) as f:
+                data = yaml.safe_load(f) or {}
+        except Exception as e:
+            logger.debug(f"Could not read existing relay setting: {e}")
+            return False
+        unraid = data.get("unraid") if isinstance(data, dict) else None
+        notifications = unraid.get("notifications") if isinstance(unraid, dict) else None
+        if not isinstance(notifications, dict):
+            return False
+        return notifications.get("enabled") is True
 
     def confirm(self, user_id: int) -> None:
         session = self._get_or_create_session(user_id)
@@ -354,9 +397,21 @@ class SetupWizard:
     # -- docker containers ------------------------------------------------
 
     def get_docker_containers(self) -> list[tuple[str, str, str]]:
-        """List all Docker containers as (name, image, status)."""
+        """List all Docker containers as (name, image, status).
+
+        Raises:
+            DockerUnavailable: Docker did not answer. An empty list means it
+                answered and has no containers; the two must never look alike,
+                or confirming a failed scan wipes the watched containers.
+        """
         try:
-            containers = self._docker_client.containers.list(all=True)
+            client = self._docker_client
+            if client is None:
+                if self._docker_factory is None:
+                    raise DockerUnavailable("no Docker client")
+                client = self._docker_factory()
+                self._docker_client = client
+            containers = client.containers.list(all=True)
             results: list[tuple[str, str, str]] = []
             for c in containers:
                 name = c.name or ""
@@ -374,7 +429,10 @@ class SetupWizard:
             return results
         except Exception as e:
             logger.error(f"Failed to list Docker containers: {e}")
-            return []
+            if self._docker_factory is not None:
+                # Rebuilt on the next scan, in case the socket came back.
+                self._docker_client = None
+            raise DockerUnavailable(str(e)) from e
 
     # -- classification ---------------------------------------------------
 
@@ -417,7 +475,13 @@ class SetupWizard:
     async def classify_containers(
         self, user_id: int
     ) -> list[ContainerClassification]:
-        """Fetch and classify containers, storing results in session."""
+        """Fetch and classify containers, storing results in session.
+
+        Raises:
+            DockerUnavailable: the scan failed; the session is left unscanned.
+        """
+        session = self._get_or_create_session(user_id)
+        session.scanned = False
         containers = await asyncio.to_thread(self.get_docker_containers)
 
         # On re-run, use existing config categories instead of re-classifying
@@ -436,8 +500,8 @@ class SetupWizard:
         else:
             classifications = await self._classifier.classify_all(containers)
 
-        session = self._get_or_create_session(user_id)
         session.classifications = classifications
+        session.scanned = True
         return classifications
 
     # -- config save ------------------------------------------------------
@@ -480,6 +544,7 @@ class SetupWizard:
                 priority_containers=priority,
                 killable_containers=killable,
                 skip_unraid=session.unraid_host is None,
+                unraid_notifications=session.unraid_notifications,
             )
         else:
             writer.write(
@@ -492,6 +557,7 @@ class SetupWizard:
                 ignored_containers=ignored,
                 priority_containers=priority,
                 killable_containers=killable,
+                unraid_notifications=session.unraid_notifications,
             )
 
 
@@ -602,6 +668,55 @@ def build_adjust_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+RELAY_QUESTION = (
+    "🔔 *Forward Unraid's own warnings?* Recommended.\n\n"
+    "Unraid raises its own notifications for SMART disk errors, docker.img "
+    "filling up and parity errors. I can pass the warnings and alerts on here.\n\n"
+    "_You can change this later in /manage → Features._"
+)
+
+DOCKER_DOWN_TEXT = (
+    "⚠️ Docker is not answering, so I can't list your containers.\n\n"
+    "Nothing was saved. Run /setup again once Docker is back."
+)
+
+
+def build_relay_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Yes, forward them", callback_data="setup:relay:on"),
+        InlineKeyboardButton(text="No thanks", callback_data="setup:relay:off"),
+    ]])
+
+
+async def _scan_and_show(wizard: SetupWizard, user_id: int, message: Message) -> None:
+    """Scan containers and show the summary, or refuse when Docker is down.
+
+    A failed scan ends the session and offers no Confirm button: confirming
+    it used to save an empty container list over the user's config.
+    """
+    try:
+        classifications = await wizard.classify_containers(user_id)
+    except DockerUnavailable:
+        wizard.cancel(user_id)
+        await safe_reply(message, DOCKER_DOWN_TEXT)
+        return
+    summary = format_classification_summary(classifications)
+    await safe_reply(message, summary, reply_markup=build_summary_keyboard())
+
+
+async def _after_unraid_connected(
+    wizard: SetupWizard, user_id: int, message: Message, connected: str,
+) -> None:
+    """Ask the relay question unless the config already has the relay on."""
+    if wizard.relay_already_on():
+        await message.answer(f"{connected}\n\nNow scanning Docker containers...")
+        await _scan_and_show(wizard, user_id, message)
+        return
+    await message.answer(connected)
+    wizard.ask_relay(user_id)
+    await safe_reply(message, RELAY_QUESTION, reply_markup=build_relay_keyboard())
+
+
 # ---------------------------------------------------------------------------
 # Telegram handler factories
 # ---------------------------------------------------------------------------
@@ -650,14 +765,10 @@ def create_start_handler(
                     )
                     scheme = "HTTPS" if probe.use_ssl else "HTTP"
                     note = f"\n{probe.detail}" if probe.detail else ""
-                    await message.answer(
-                        f"Connected to Unraid via {scheme} on port {probe.port}.{note}\n\n"
-                        "Now scanning Docker containers..."
+                    await _after_unraid_connected(
+                        wizard, user_id, message,
+                        f"Connected to Unraid via {scheme} on port {probe.port}.{note}",
                     )
-                    classifications = await wizard.classify_containers(user_id)
-                    summary = format_classification_summary(classifications)
-                    keyboard = build_summary_keyboard()
-                    await safe_reply(message, summary, reply_markup=keyboard)
                     return
 
                 # Connection failed - fall through to ask for IP
@@ -680,11 +791,7 @@ def create_start_handler(
             welcome += ".\n\n"
             welcome += "Scanning Docker containers..."
             await message.answer(welcome)
-
-            classifications = await wizard.classify_containers(user_id)
-            summary = format_classification_summary(classifications)
-            keyboard = build_summary_keyboard()
-            await safe_reply(message, summary, reply_markup=keyboard)
+            await _scan_and_show(wizard, user_id, message)
 
     return handler
 
@@ -743,14 +850,10 @@ def create_host_handler(
         if probe.success:
             scheme = "HTTPS" if probe.use_ssl else "HTTP"
             note = f"\n{probe.detail}" if probe.detail else ""
-            await message.answer(
-                f"Connected to Unraid via {scheme} on port {probe.port}.{note}\n\n"
-                "Now scanning Docker containers..."
+            await _after_unraid_connected(
+                wizard, user_id, message,
+                f"Connected to Unraid via {scheme} on port {probe.port}.{note}",
             )
-            classifications = await wizard.classify_containers(user_id)
-            summary = format_classification_summary(classifications)
-            keyboard = build_summary_keyboard()
-            await safe_reply(message, summary, reply_markup=keyboard)
         else:
             await safe_reply(
                 message,
@@ -773,6 +876,15 @@ def create_confirm_callback(
             return
         user_id = callback.from_user.id
 
+        if not wizard.get_session_data(user_id).scanned:
+            # No container list from Docker in this session: saving would
+            # write empty roles over the config.
+            await callback.answer(
+                "Nothing to save: the container scan did not finish. Run /setup again.",
+                show_alert=True,
+            )
+            return
+
         await callback.answer("Saving configuration...")
 
         merge = os.path.exists(wizard._config_path)
@@ -789,6 +901,37 @@ def create_confirm_callback(
 
         if on_complete:
             await on_complete()
+
+    return handler
+
+
+def create_relay_callback(
+    wizard: SetupWizard,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Handle ``setup:relay:on|off``, then scan containers."""
+
+    async def handler(callback: CallbackQuery) -> None:
+        if not callback.from_user or not callback.data:
+            return
+        user_id = callback.from_user.id
+        if wizard.get_state(user_id) != WizardState.ASKING_RELAY:
+            await callback.answer("This question has expired. Run /setup again.")
+            return
+        enabled = callback.data == "setup:relay:on"
+        wizard.set_relay(user_id, enabled)
+        await callback.answer("Forwarding on" if enabled else "Forwarding off")
+        if not isinstance(callback.message, Message):
+            return
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception as e:
+            logger.debug(f"Could not remove the relay buttons: {e}")
+        answer = (
+            "✅ Unraid's warnings will be forwarded here."
+            if enabled else "Unraid's warnings will not be forwarded."
+        )
+        await callback.message.answer(f"{answer}\n\nNow scanning Docker containers...")
+        await _scan_and_show(wizard, user_id, callback.message)
 
     return handler
 

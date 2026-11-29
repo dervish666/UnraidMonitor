@@ -9,7 +9,15 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from src.constants import MUTE_MAINTENANCE_INTERVAL_SECONDS
+from src.constants import (
+    ALERT_KIND_ARRAY_CAPACITY,
+    ALERT_KIND_CACHE_USAGE,
+    ALERT_KIND_CPU_TEMP,
+    ALERT_KIND_CPU_USAGE,
+    ALERT_KIND_DISK_TEMP,
+    ALERT_KIND_MEMORY,
+    MUTE_MAINTENANCE_INTERVAL_SECONDS,
+)
 
 from src.alerts.manager import ChatIdStore
 from src.alerts.mute_manager import MuteManager
@@ -101,6 +109,32 @@ def make_log_error_handler(
     return LogErrorAlerts(mute_manager, rate_limiter, alert_manager)
 
 
+# Alert kind -> (threshold picker prefix, UnraidConfig attribute, unit). Keyed
+# on the kind the monitor passes, never the headline: matching "Capacity
+# Warning" in the title meant renaming an alert silently dropped its button.
+_THRESHOLD_BUTTONS: dict[str, tuple[str, str, str]] = {
+    ALERT_KIND_ARRAY_CAPACITY: ("arr_thresh", "array_usage_threshold", "%"),
+    ALERT_KIND_CACHE_USAGE: ("arr_thresh", "cache_usage_threshold", "%"),
+    ALERT_KIND_DISK_TEMP: ("arr_thresh", "disk_temp_threshold", "°C"),
+    ALERT_KIND_CPU_TEMP: ("srv_thresh", "cpu_temp_threshold", "°C"),
+    ALERT_KIND_CPU_USAGE: ("srv_thresh", "cpu_usage_threshold", "%"),
+}
+
+
+def _threshold_row(
+    kind: str | None, prefix: str, unraid_config: Any,
+) -> list[InlineKeyboardButton] | None:
+    """The Adjust Threshold row for an alert of this kind, or None."""
+    spec = _THRESHOLD_BUTTONS.get(kind) if kind else None
+    if spec is None or spec[0] != prefix or unraid_config is None:
+        return None
+    current = getattr(unraid_config, spec[1])
+    return [InlineKeyboardButton(
+        text=f"⚙️ Adjust Threshold ({current}{spec[2]})",
+        callback_data=f"{prefix}:{kind}:{current}",
+    )]
+
+
 def make_server_alert_handler(
     chat_id_store: ChatIdStore,
     bot: Bot,
@@ -110,13 +144,17 @@ def make_server_alert_handler(
     array_mute_manager: Any = None,
     server_mute_manager: Any = None,
     unraid_config: Any = None,
-) -> Callable[[str, str, str], Awaitable[bool]]:
+) -> Callable[..., Awaitable[bool]]:
     """Returns True when at least one chat received the alert.
 
     Monitors commit their dedup/cooldown state only on True, so an alert that
     hit a Telegram outage is retried on the next poll instead of lost.
+    ``kind`` (an ALERT_KIND_* constant) says what the alert is about and picks
+    its threshold and memory buttons; producers without one leave it out.
     """
-    async def on_server_alert(title: str, message: str, alert_type: str) -> bool:
+    async def on_server_alert(
+        title: str, message: str, alert_type: str, kind: str | None = None,
+    ) -> bool:
         chat_ids = chat_id_store.get_all_chat_ids()
         if not chat_ids:
             logger.warning("No chat ID yet, cannot send server alert")
@@ -133,7 +171,7 @@ def make_server_alert_handler(
         keyboard = None
 
         # Enhance memory alerts with per-container stats and kill buttons
-        if title == "Memory Critical" and resource_monitor_ref[0] is not None:
+        if kind == ALERT_KIND_MEMORY and resource_monitor_ref[0] is not None:
             try:
                 all_stats = await asyncio.wait_for(
                     resource_monitor_ref[0].get_all_stats(), timeout=5.0
@@ -177,19 +215,9 @@ def make_server_alert_handler(
                     InlineKeyboardButton(text="🔇 Mute 24h", callback_data="arr_mute:1440"),
                 ],
             ]
-            if unraid_config is not None:
-                if "Capacity Warning" in title:
-                    current = unraid_config.array_usage_threshold
-                    arr_buttons.append([InlineKeyboardButton(
-                        text=f"⚙️ Adjust Threshold ({current}%)",
-                        callback_data=f"arr_thresh:capacity:{current}",
-                    )])
-                elif "High Temperature" in title:
-                    current = unraid_config.disk_temp_threshold
-                    arr_buttons.append([InlineKeyboardButton(
-                        text=f"⚙️ Adjust Threshold ({current}°C)",
-                        callback_data=f"arr_thresh:disk_temp:{current}",
-                    )])
+            arr_row = _threshold_row(kind, "arr_thresh", unraid_config)
+            if arr_row is not None:
+                arr_buttons.append(arr_row)
             keyboard = InlineKeyboardMarkup(inline_keyboard=arr_buttons)
 
         # Add mute and threshold buttons to CPU server alerts. srv_mute is only
@@ -198,7 +226,7 @@ def make_server_alert_handler(
         # "notification" and get none: Unraid's feed is not muted by a system mute.
         if (
             alert_type == "server" and server_mute_manager is not None
-            and title != "Memory Critical" and keyboard is None
+            and kind != ALERT_KIND_MEMORY and keyboard is None
         ):
             srv_buttons: list[list[InlineKeyboardButton]] = [
                 [
@@ -206,19 +234,9 @@ def make_server_alert_handler(
                     InlineKeyboardButton(text="🔇 Mute 24h", callback_data="srv_mute:1440"),
                 ],
             ]
-            if unraid_config is not None:
-                if "Temperature" in title:
-                    current = unraid_config.cpu_temp_threshold
-                    srv_buttons.append([InlineKeyboardButton(
-                        text=f"⚙️ Adjust Threshold ({current}°C)",
-                        callback_data=f"srv_thresh:cpu_temp:{current}",
-                    )])
-                elif "CPU Usage" in title:
-                    current = unraid_config.cpu_usage_threshold
-                    srv_buttons.append([InlineKeyboardButton(
-                        text=f"⚙️ Adjust Threshold ({current}%)",
-                        callback_data=f"srv_thresh:cpu_usage:{current}",
-                    )])
+            srv_row = _threshold_row(kind, "srv_thresh", unraid_config)
+            if srv_row is not None:
+                srv_buttons.append(srv_row)
             keyboard = InlineKeyboardMarkup(inline_keyboard=srv_buttons)
 
         delivered = 0

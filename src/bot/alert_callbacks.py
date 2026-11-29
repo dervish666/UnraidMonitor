@@ -19,6 +19,7 @@ from src.constants import (
     MEMORY_THRESHOLD_STEPS,
     cpu_threshold_steps,
     UNRAID_ARRAY_USAGE_THRESHOLD,
+    UNRAID_CACHE_USAGE_THRESHOLD,
     UNRAID_CPU_TEMP_THRESHOLD,
     UNRAID_CPU_USAGE_THRESHOLD,
     UNRAID_DISK_TEMP_THRESHOLD,
@@ -608,6 +609,7 @@ def mem_restart_no_callback(
 _UNRAID_METRICS: dict[str, tuple[list[int], str, str, int, str]] = {
     # metric_key: (steps, unit, label, default, config_attr)
     "capacity":  ([80, 85, 90, 95, 98], "%", "Array Capacity", UNRAID_ARRAY_USAGE_THRESHOLD, "array_usage_threshold"),
+    "cache_usage": ([75, 80, 85, 90, 95], "%", "Cache Pool Capacity", UNRAID_CACHE_USAGE_THRESHOLD, "cache_usage_threshold"),
     "disk_temp": ([45, 50, 55, 60, 65, 70], "°C", "Disk Temperature", UNRAID_DISK_TEMP_THRESHOLD, "disk_temp_threshold"),
     "cpu_temp":  ([70, 80, 85, 90, 95, 100], "°C", "CPU Temperature", UNRAID_CPU_TEMP_THRESHOLD, "cpu_temp_threshold"),
     "cpu_usage": ([80, 85, 90, 95, 98], "%", "CPU Usage", UNRAID_CPU_USAGE_THRESHOLD, "cpu_usage_threshold"),
@@ -615,6 +617,7 @@ _UNRAID_METRICS: dict[str, tuple[list[int], str, str, int, str]] = {
 
 _METRIC_TO_SET_KEY: dict[str, str] = {
     "capacity": "array_usage",
+    "cache_usage": "cache_usage",
     "disk_temp": "disk_temp",
     "cpu_temp": "cpu_temp",
     "cpu_usage": "cpu_usage",
@@ -910,7 +913,7 @@ def array_threshold_callback(
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for array threshold adjustment button — shows options."""
 
-    return _threshold_picker_callback("arr_set", {"capacity", "disk_temp"})
+    return _threshold_picker_callback("arr_set", {"capacity", "cache_usage", "disk_temp"})
 
 
 def array_set_threshold_callback(
@@ -918,7 +921,7 @@ def array_set_threshold_callback(
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for applying a selected array threshold."""
 
-    return _threshold_set_callback(unraid_config, {"array_usage", "disk_temp"})
+    return _threshold_set_callback(unraid_config, {"array_usage", "cache_usage", "disk_temp"})
 
 
 def server_mute_callback(

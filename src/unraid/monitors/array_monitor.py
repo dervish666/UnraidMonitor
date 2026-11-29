@@ -2,7 +2,17 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from typing import Any, Callable, Awaitable, TYPE_CHECKING
+
+from src.alerts.episodes import EpisodeTracker, Notice
+from src.constants import (
+    ALERT_KIND_ARRAY_CAPACITY,
+    ALERT_KIND_CACHE_USAGE,
+    ALERT_KIND_DISK_TEMP,
+    CAPACITY_RECOVERY_MARGIN_PERCENT,
+)
+from src.utils.formatting import escape_markdown
 
 if TYPE_CHECKING:
     from src.config import UnraidConfig
@@ -17,7 +27,6 @@ logger = logging.getLogger(__name__)
 # rebuilt" flag in the API -- a running parity operation is the only signal that
 # these are expected rather than a fault. Every other status (DISK_DSBL,
 # DISK_WRONG, DISK_NP_MISSING...) still alerts, sync or no sync.
-_DISK_TEMP_HYSTERESIS = 2  # °C below threshold before a hot disk re-arms
 _REBUILD_EXPECTED_STATUSES = {"DISK_INVALID", "DISK_NEW"}
 
 # Measured against a live server mid-sync on 2026-08-02: `running`, `paused` and
@@ -41,6 +50,94 @@ def parity_writing(array_status: dict[str, Any]) -> bool:
     """
     parity_check = array_status.get("parityCheckStatus") or {}
     return parity_operation_active(array_status) and parity_check.get("correcting") is not False
+
+
+_KIB_PER_GIB = 1024**2
+_KIB_PER_TIB = 1024**3
+
+
+def _kib(value: Any) -> int | None:
+    """A filesystem size field (KiB) as an int, or None when absent or junk."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        # Live servers send integers; a float or numeric string still counts.
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _fs_scale(size_kib: int) -> tuple[int, str, str]:
+    """(KiB per unit, unit, number format): TB from 1 TB up, GB below it."""
+    if size_kib >= _KIB_PER_TIB:
+        return _KIB_PER_TIB, "TB", ".1f"
+    return _KIB_PER_GIB, "GB", ".0f"
+
+
+def format_fs_amount(used_kib: int, size_kib: int) -> str:
+    """``used/size UNIT``, both figures in the unit the size calls for."""
+    per, unit, fmt = _fs_scale(size_kib)
+    return f"{used_kib / per:{fmt}}/{size_kib / per:{fmt}} {unit}"
+
+
+def format_fs_usage(used_kib: int, size_kib: int) -> str:
+    """``used/size UNIT (NN%)``."""
+    pct = used_kib / size_kib * 100 if size_kib > 0 else 0.0
+    return f"{format_fs_amount(used_kib, size_kib)} ({pct:.0f}%)"
+
+
+def format_fs_free(used_kib: int, size_kib: int) -> str:
+    per, unit, fmt = _fs_scale(size_kib)
+    return f"{(size_kib - used_kib) / per:{fmt}} {unit} free"
+
+
+def fs_usage(device: dict[str, Any]) -> tuple[int, int] | None:
+    """(used, size) in KiB from a disk's fs fields, or None without a usable size.
+
+    Parity disks, unassigned slots and devices whose filesystem the API could
+    not read have no fsSize; inventing 0% for them would read as "empty".
+    """
+    size = _kib(device.get("fsSize"))
+    used = _kib(device.get("fsUsed"))
+    if size is None or size <= 0 or used is None or used < 0:
+        return None
+    return used, size
+
+
+@dataclass(frozen=True)
+class PoolUsage:
+    """One cache pool's filesystem, named after its first device."""
+
+    name: str
+    used_kib: int
+    size_kib: int
+    devices: tuple[str, ...]
+
+    @property
+    def percent(self) -> float:
+        return self.used_kib / self.size_kib * 100
+
+
+def cache_pools(caches: list[dict[str, Any]]) -> list[PoolUsage]:
+    """Group ``array.caches`` (one entry per pool device) into pools.
+
+    Every device of a multi-device pool reports the pool's one filesystem, so
+    devices with the same fsSize and fsUsed in one poll are taken as one pool
+    and named after the first. Not yet seen on a live multi-device pool.
+    """
+    pools: dict[tuple[int, int], PoolUsage] = {}
+    for device in caches:
+        usage = fs_usage(device)
+        if usage is None:
+            continue
+        used, size = usage
+        name = str(device.get("name") or "cache")
+        held = pools.get((size, used))
+        if held is None:
+            pools[(size, used)] = PoolUsage(name, used, size, (name,))
+        else:
+            pools[(size, used)] = PoolUsage(held.name, used, size, (*held.devices, name))
+    return list(pools.values())
 
 
 def disk_status_verdict(status: str, rebuilding: bool) -> str:
@@ -82,7 +179,14 @@ class ArrayMonitor:
         self._availability = availability
         self._running = False
         self._task: asyncio.Task[None] | None = None
-        self._alerted_disks: set[str] = set()  # Track disks that have been alerted
+        # Disk statuses already reported. A status is a state, not a reading,
+        # so it alerts once and re-arms when the disk is OK again.
+        self._alerted_disks: set[str] = set()
+        # Array capacity, cache pool capacity and disk temperature episodes.
+        self._episodes = EpisodeTracker()
+        # Set when a poll's checks were skipped by the array mute, so the
+        # first poll after it (expiry or early unmute) re-arms.
+        self._skipped_while_muted = False
         self._parity_active = False  # Whether a parity op was running last poll
         self._parity_read_only = False  # The running op is a non-correcting check
 
@@ -157,10 +261,15 @@ class ArrayMonitor:
         # Check if muted
         if self._mute_manager.is_array_muted():
             logger.debug("Array alerts muted, skipping checks")
+            self._skipped_while_muted = True
             return status
+        if self._skipped_while_muted:
+            # The mute ended, by expiry or early: re-report what is true now.
+            self._skipped_while_muted = False
+            self.clear_alert_state()
 
-        # Check array capacity
         await self._check_capacity(status)
+        await self._check_cache_pools(status.get("caches") or [])
 
         # Resolve this first: a running sync/rebuild explains disk statuses that
         # would otherwise read as faults.
@@ -245,52 +354,99 @@ class ArrayMonitor:
         return active and not read_only
 
     async def _check_capacity(self, status: dict[str, Any]) -> None:
-        """Check array capacity and alert if threshold exceeded.
-
-        Args:
-            status: Array status dict.
-        """
-        capacity = status.get("capacity", {})
-        kilobytes = capacity.get("kilobytes", {})
-        capacity_key = "array:capacity"
-
+        """Alert once per episode while the array is past its usage threshold."""
+        kilobytes = (status.get("capacity") or {}).get("kilobytes") or {}
         try:
             used = int(kilobytes.get("used", 0))
-            total = int(kilobytes.get("total", 1))  # Avoid division by zero
-
-            if total == 0:
-                return
-
-            usage_percent = (used / total) * 100
-
-            if usage_percent <= self._config.array_usage_threshold:
-                # Re-arm so the next genuine crossing alerts again.
-                self._alerted_disks.discard(capacity_key)
-                return
-
-            # Disk temp and status both remember what they've alerted on;
-            # capacity didn't, so a full array texted the user on every poll
-            # (every 5 minutes by default) until someone freed space.
-            if capacity_key in self._alerted_disks:
-                return
-
-            used_tb = used / (1024**3)  # Convert KB to TB
-            total_tb = total / (1024**3)
-            free_tb = (total - used) / (1024**3)
-
-            sent = await self._on_alert(
-                title="💾 Array Capacity Warning",
-                message=(
-                    f"Usage: {usage_percent:.1f}% (threshold: {self._config.array_usage_threshold}%)\n"
-                    f"Used: {used_tb:.2f} TB / {total_tb:.2f} TB\n"
-                    f"Free: {free_tb:.2f} TB"
-                ),
-                alert_type="array",
-            )
-            if sent:
-                self._alerted_disks.add(capacity_key)
+            total = int(kilobytes.get("total", 0))
         except (ValueError, TypeError) as e:
             logger.warning(f"Failed to parse capacity: {e}")
+            return
+        if total <= 0:
+            return
+
+        usage_percent = used / total * 100
+        threshold = self._config.array_usage_threshold
+        used_tb = used / _KIB_PER_TIB
+        total_tb = total / _KIB_PER_TIB
+        free_tb = (total - used) / _KIB_PER_TIB
+
+        async def alert(notice: Notice) -> bool:
+            body = (
+                f"Usage: {usage_percent:.1f}% (threshold: {threshold}%)\n"
+                f"Used: {used_tb:.2f} TB / {total_tb:.2f} TB\n"
+                f"Free: {free_tb:.2f} TB"
+            )
+            if notice.reminder:
+                body += f"\n\nStill over after {notice.open_seconds / 3600:.0f}h."
+            return await self._send(
+                "💾 Array Capacity Warning", body, kind=ALERT_KIND_ARRAY_CAPACITY,
+            )
+
+        async def recover() -> bool:
+            return await self._send(
+                "Array Capacity Normal",
+                f"Usage: {usage_percent:.1f}% (threshold: {threshold}%)\n"
+                f"Free: {free_tb:.2f} TB",
+                alert_type="recovery",
+            )
+
+        await self._episodes.observe(
+            "array:capacity", usage_percent, threshold,
+            alert=alert, recover=recover, margin=CAPACITY_RECOVERY_MARGIN_PERCENT,
+        )
+
+    async def _check_cache_pools(self, caches: list[dict[str, Any]]) -> None:
+        """Alert once per episode while a cache pool is past its usage threshold.
+
+        The array total says nothing about a pool: a full cache stops Docker
+        writes while the array sits half empty. Data disks get no capacity
+        alert, because Unraid's fill-up allocation runs them near full on
+        purpose.
+        """
+        for pool in cache_pools(caches):
+            await self._check_pool(pool)
+
+    async def _check_pool(self, pool: PoolUsage) -> None:
+        threshold = self._config.cache_usage_threshold
+        name = escape_markdown(pool.name)
+        pct = pool.percent
+
+        async def alert(notice: Notice) -> bool:
+            body = (
+                f"Pool: {name}\n"
+                f"Usage: {pct:.1f}% (threshold: {threshold}%)\n"
+                f"Used: {format_fs_amount(pool.used_kib, pool.size_kib)}, "
+                f"{format_fs_free(pool.used_kib, pool.size_kib)}\n"
+                f"Containers writing to it fail once it is full. "
+                f"Run the mover or free some space."
+            )
+            if notice.reminder:
+                body += f"\n\nStill over after {notice.open_seconds / 3600:.0f}h."
+            return await self._send(
+                "💾 Cache Pool Capacity Warning", body, kind=ALERT_KIND_CACHE_USAGE,
+            )
+
+        async def recover() -> bool:
+            return await self._send(
+                "Cache Pool Capacity Normal",
+                f"Pool: {name}\nUsage: {pct:.1f}% (threshold: {threshold}%)",
+                alert_type="recovery",
+            )
+
+        await self._episodes.observe(
+            f"cache:{pool.name}", pct, threshold,
+            alert=alert, recover=recover, margin=CAPACITY_RECOVERY_MARGIN_PERCENT,
+        )
+
+    async def _send(
+        self, title: str, message: str, alert_type: str = "array", kind: str | None = None,
+    ) -> bool:
+        if kind is None:
+            return bool(await self._on_alert(title=title, message=message, alert_type=alert_type))
+        return bool(await self._on_alert(
+            title=title, message=message, alert_type=alert_type, kind=kind,
+        ))
 
     async def _check_disks(
         self,
@@ -310,28 +466,14 @@ class ArrayMonitor:
             disk_name = disk.get("name", "Unknown")
             disk_key = f"{disk_type}:{disk_name}"
 
-            # Check temperature
             temp = disk.get("temp")
             if temp is not None:
                 try:
                     temp_value = int(temp)
-                    if temp_value > self._config.disk_temp_threshold:
-                        # Only alert if we haven't already alerted for this disk
-                        if disk_key not in self._alerted_disks and await self._on_alert(
-                                title=f"💾 {disk_type} High Temperature",
-                                message=(
-                                    f"Disk: {disk_name}\n"
-                                    f"Temperature: {temp_value}°C (threshold: {self._config.disk_temp_threshold}°C)"
-                                ),
-                                alert_type="array",
-                        ):
-                            self._alerted_disks.add(disk_key)
-                    elif temp_value <= self._config.disk_temp_threshold - _DISK_TEMP_HYSTERESIS:
-                        # Re-arm only once clearly cooler, so a disk sitting
-                        # at the threshold doesn't alert on every poll.
-                        self._alerted_disks.discard(disk_key)
                 except (ValueError, TypeError):
                     logger.warning(f"Invalid temperature for {disk_name}: {temp}")
+                else:
+                    await self._check_disk_temp(disk_type, disk_name, temp_value)
 
             # Check disk status
             status = disk.get("status", "")
@@ -363,10 +505,37 @@ class ArrayMonitor:
                 # Status recovered - allow re-alerting
                 self._alerted_disks.discard(status_key)
 
-    def clear_alert_state(self) -> None:
-        """Clear the alerted disks tracking.
+    async def _check_disk_temp(self, disk_type: str, disk_name: str, temp: int) -> None:
+        """One alert per hot-disk episode, a reminder, and one "normal" message."""
+        threshold = self._config.disk_temp_threshold
+        name = escape_markdown(disk_name)
 
-        Should be called when array is unmuted to allow re-alerting.
+        async def alert(notice: Notice) -> bool:
+            body = f"Disk: {name}\nTemperature: {temp}°C (threshold: {threshold}°C)"
+            if notice.reminder:
+                body += f"\n\nStill hot after {notice.open_seconds / 3600:.0f}h."
+            return await self._send(
+                f"💾 {disk_type} High Temperature", body, kind=ALERT_KIND_DISK_TEMP,
+            )
+
+        async def recover() -> bool:
+            return await self._send(
+                f"{disk_type} Temperature Normal",
+                f"Disk: {name} at {temp}°C (threshold: {threshold}°C)",
+                alert_type="recovery",
+            )
+
+        await self._episodes.observe(
+            f"temp:{disk_type}:{disk_name}", temp, threshold, alert=alert, recover=recover,
+        )
+
+    def clear_alert_state(self) -> None:
+        """Re-arm after a mute ends, so the next poll re-reports what is true now.
+
+        Disk statuses alert again. Open capacity and temperature episodes stay
+        open but alert at once while still over: one that ended during the
+        mute still gets its recovery message.
         """
         self._alerted_disks.clear()
+        self._episodes.rearm_all()
         logger.debug("Cleared array alert state")

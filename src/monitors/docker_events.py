@@ -252,6 +252,13 @@ class DockerEventMonitor:
         self._stopped_at: dict[str, float] = {}
         self._oom_at: dict[str, float] = {}
         self._auto_healer: "AutoHealer | None" = None
+        # Names whose latest crash alert reached the chat. "Recovered" is only
+        # true news after a crash the user was told about; a crash during a
+        # mute, or one the rate limiter held back, gets no recovery message.
+        self._crash_announced: set[str] = set()
+        # Called (on the alert task) with the name of a container that is
+        # created or started while the bot runs and had no state before.
+        self._on_new_container: Callable[[str], Awaitable[bool]] | None = None
 
     @property
     def is_running(self) -> bool:
@@ -269,6 +276,10 @@ class DockerEventMonitor:
     def set_auto_healer(self, auto_healer: "AutoHealer") -> None:
         """Late-bind the AutoHealer (created after the ContainerController exists)."""
         self._auto_healer = auto_healer
+
+    def set_new_container_hook(self, hook: Callable[[str], Awaitable[bool]]) -> None:
+        """Late-bind the new-container prompt (it needs the log watcher)."""
+        self._on_new_container = hook
 
     def connect(self) -> None:
         """Connect to Docker socket.
@@ -480,15 +491,24 @@ class DockerEventMonitor:
 
                 if event is None:
                     break  # Sentinel: shutdown requested
-                alert_type = event.get("_alert_type")
-                if alert_type == "recovery":
-                    await self._handle_recovery_event(event)
-                elif alert_type == "health":
-                    await self._handle_health_event(event)
-                else:
-                    await self._handle_crash_event(event)
+                await self._dispatch_alert(event)
             except Exception as e:
                 logger.error(f"Error processing alert: {e}")
+
+    async def _dispatch_alert(self, event: dict[str, Any]) -> None:
+        """Hand one queued event to its handler."""
+        alert_type = event.get("_alert_type")
+        if alert_type == "recovery":
+            await self._handle_recovery_event(event)
+        elif alert_type == "health":
+            await self._handle_health_event(event)
+        elif alert_type == "new_container":
+            if self._on_new_container is not None:
+                await self._on_new_container(
+                    event.get("Actor", {}).get("Attributes", {}).get("name", ""),
+                )
+        else:
+            await self._handle_crash_event(event)
 
     async def stop_async(self) -> None:
         """Stop monitoring and drain pending alerts."""
@@ -553,6 +573,23 @@ class DockerEventMonitor:
                     # a crash within 30s of /restart read as intentional.
                     self._stopped_at.pop(container_name, None)
                     self._oom_at.pop(container_name, None)
+
+                # Judged before _handle_event, which puts a started container
+                # into the state. The startup snapshot fills the state before
+                # this loop runs, and a container recreated under its old name
+                # (/pull, an Unraid template update) keeps its entry, so only
+                # a name never seen before gets through.
+                if (
+                    action in ("create", "start")
+                    and self._on_new_container is not None
+                    and self.alert_manager
+                    and container_name
+                    and self.state_manager.get(container_name) is None
+                ):
+                    self._queue_alert({
+                        "Actor": {"Attributes": {"name": container_name}},
+                        "_alert_type": "new_container",
+                    }, "new container")
 
                 oom_killed = False
                 if action in ("start", "die", "health_status"):
@@ -649,8 +686,10 @@ class DockerEventMonitor:
 
         # Always track the crash for restart loop detection (even if muted/rate-limited)
         self._crash_tracker.record_crash(container_name)
-        # A held "recovered" for the previous crash is no longer true.
+        # A held "recovered" for the previous crash is no longer true, and
+        # this crash earns one only once its own alert is delivered.
         self._recovery_pending.pop(container_name, None)
+        self._crash_announced.discard(container_name)
 
         # Check if muted
         if self.mute_manager and self.mute_manager.is_muted(container_name):
@@ -705,6 +744,7 @@ class DockerEventMonitor:
         assert self.alert_manager is not None
         if await self.alert_manager.send_crash_alert(container_name=container_name, **kwargs):
             self._crash_pending.pop(container_name, None)
+            self._crash_announced.add(container_name)
             if escalation:
                 self._crash_tracker.record_escalation(container_name)
             elif self.rate_limiter:
@@ -751,12 +791,18 @@ class DockerEventMonitor:
             logger.debug(f"Suppressed recovery alert for muted container: {container_name}")
             return
 
-        logger.info(f"Container {container_name} recovered after crash")
         if container_name in self._crash_pending:
             # The crash alert is still waiting for Telegram. Sent ahead of it,
             # "recovered" would be followed by "crashed" and read as down.
+            logger.info(f"Container {container_name} recovered after crash")
             self._hold_recovery(container_name)
             return
+        if container_name not in self._crash_announced:
+            # Crashed during a mute, or held back by the rate limiter: the
+            # user never heard of the crash, so "recovered" is noise.
+            logger.debug(f"No recovery alert for {container_name}: its crash was not announced")
+            return
+        logger.info(f"Container {container_name} recovered after crash")
         await self._deliver_recovery(container_name)
 
     def _is_muted(self, container_name: str) -> bool:
@@ -780,6 +826,7 @@ class DockerEventMonitor:
         assert self.alert_manager is not None
         if await self.alert_manager.send_recovery_alert(container_name):
             self._recovery_pending.pop(container_name, None)
+            self._crash_announced.discard(container_name)
             self._crash_tracker.record_recovery_alert(container_name)
             return True
         logger.warning(f"Recovery alert for {container_name} not delivered; will retry")
@@ -796,6 +843,10 @@ class DockerEventMonitor:
                 continue
             if name in self._crash_pending:
                 continue  # still behind its crash alert
+            if name not in self._crash_announced:
+                # Its crash alert was dropped rather than delivered.
+                self._recovery_pending.pop(name, None)
+                continue
             if not await self._deliver_recovery(name):
                 return False
         return True

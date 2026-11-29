@@ -5,7 +5,13 @@ import logging
 import time
 from typing import Any, Callable, Awaitable, TYPE_CHECKING
 
-from src.constants import ALERT_REMINDER_SECONDS, EPISODE_RECOVERY_RATIO
+from src.alerts.episodes import EpisodeTracker, Notice
+from src.constants import (
+    ALERT_KIND_CPU_TEMP,
+    ALERT_KIND_CPU_USAGE,
+    ALERT_KIND_MEMORY,
+    EPISODE_RECOVERY_RATIO,
+)
 
 if TYPE_CHECKING:
     from src.config import UnraidConfig
@@ -54,11 +60,11 @@ class UnraidSystemMonitor:
         self._availability = availability
         self._running = False
         self._memory_alerts = memory_alerts
-        # Open episodes: key -> monotonic time of the last delivered alert,
-        # and when the episode began (for the reminder text).
-        self._episodes: dict[str, float] = {}
-        self._episode_started: dict[str, float] = {}
+        self._episodes = EpisodeTracker()
         self._cpu_over_polls = 0
+        # Set when a poll's checks were skipped by the system mute, so the
+        # first poll after it (expiry or early unmute) re-arms.
+        self._skipped_while_muted = False
         self._cached_metrics: dict[str, Any] | None = None
         self._cached_array: dict[str, Any] | None = None
         self._metrics_cache_time: float = 0.0
@@ -118,23 +124,30 @@ class UnraidSystemMonitor:
         # Check if muted
         if self._mute_manager.is_server_muted():
             logger.debug("Server alerts muted, skipping checks")
+            self._skipped_while_muted = True
             return metrics
+        if self._skipped_while_muted:
+            # The mute ended, by expiry or early: what the episodes remember
+            # is from before it, so re-report what is true now.
+            self._skipped_while_muted = False
+            self.clear_alert_state()
 
         # Check CPU temperature (None when not available from GraphQL schema)
         cpu_temp = metrics.get("cpu_temperature")
         if cpu_temp is not None:
             threshold = self._config.cpu_temp_threshold
-            if cpu_temp > threshold:
-                await self._episode_alert(
-                    key="cpu_temp",
-                    title="High CPU Temperature",
-                    message=f"Temperature: {cpu_temp:.1f}°C (threshold: {threshold}°C)\n"
-                            f"Current load: {metrics.get('cpu_percent', 0):.1f}%",
-                )
-            elif cpu_temp <= threshold * EPISODE_RECOVERY_RATIO:
-                await self._episode_recover(
-                    "cpu_temp", "CPU Temp Normal", f"CPU at {cpu_temp:.1f}°C (threshold {threshold}°C)."
-                )
+            await self._episodes.observe(
+                "cpu_temp", cpu_temp, threshold,
+                alert=self._sender(
+                    "High CPU Temperature",
+                    f"Temperature: {cpu_temp:.1f}°C (threshold: {threshold}°C)\n"
+                    f"Current load: {metrics.get('cpu_percent', 0):.1f}%",
+                    ALERT_KIND_CPU_TEMP,
+                ),
+                recover=self._recovery(
+                    "CPU Temp Normal", f"CPU at {cpu_temp:.1f}°C (threshold {threshold}°C)."
+                ),
+            )
 
         # Check CPU usage
         cpu_percent = metrics.get("cpu_percent", 0)
@@ -145,14 +158,20 @@ class UnraidSystemMonitor:
             self._cpu_over_polls = 0
         if self._cpu_over_polls >= _CPU_SUSTAINED_POLLS:
             temp_info = f"\nTemperature: {cpu_temp:.1f}°C" if cpu_temp is not None else ""
-            await self._episode_alert(
-                key="cpu_usage",
-                title="High CPU Usage",
-                message=f"Usage: {cpu_percent:.1f}% (threshold: {cpu_threshold}%){temp_info}",
+            await self._episodes.problem(
+                "cpu_usage",
+                self._sender(
+                    "High CPU Usage",
+                    f"Usage: {cpu_percent:.1f}% (threshold: {cpu_threshold}%){temp_info}",
+                    ALERT_KIND_CPU_USAGE,
+                ),
             )
         elif cpu_percent <= cpu_threshold * EPISODE_RECOVERY_RATIO:
-            await self._episode_recover(
-                "cpu_usage", "CPU Load Normal", f"CPU at {cpu_percent:.1f}% (threshold {cpu_threshold}%)."
+            await self._episodes.clear(
+                "cpu_usage",
+                self._recovery(
+                    "CPU Load Normal", f"CPU at {cpu_percent:.1f}% (threshold {cpu_threshold}%)."
+                ),
             )
 
         # Check memory usage. With memory management on, MemoryMonitor owns
@@ -160,49 +179,51 @@ class UnraidSystemMonitor:
         # did, so the user got both with contradictory severity).
         memory_percent = metrics.get("memory_percent", 0)
         mem_threshold = self._config.memory_usage_threshold
-        if self._memory_alerts and memory_percent > mem_threshold:
+        if self._memory_alerts:
             memory_gb = metrics.get("memory_used", 0) / (1024**3)
             memory_total_gb = metrics.get("memory_total", 0) / (1024**3)
             used_line = (
                 f"Used: {memory_gb:.1f} of {memory_total_gb:.1f} GB"
                 if memory_total_gb else f"Used: {memory_gb:.1f} GB"
             )
-            await self._episode_alert(
-                key="memory",
-                title="Memory Critical",
-                message=f"Usage: {memory_percent:.1f}% (threshold: {mem_threshold}%)\n"
-                        f"{used_line}",
-            )
-        elif self._memory_alerts and memory_percent <= mem_threshold * EPISODE_RECOVERY_RATIO:
-            await self._episode_recover(
-                "memory", "Memory Normal", f"Memory at {memory_percent:.1f}% (threshold {mem_threshold}%)."
+            await self._episodes.observe(
+                "memory", memory_percent, mem_threshold,
+                alert=self._sender(
+                    "Memory Critical",
+                    f"Usage: {memory_percent:.1f}% (threshold: {mem_threshold}%)\n{used_line}",
+                    ALERT_KIND_MEMORY,
+                ),
+                recover=self._recovery(
+                    "Memory Normal",
+                    f"Memory at {memory_percent:.1f}% (threshold {mem_threshold}%).",
+                ),
             )
 
         return metrics
 
-    async def _episode_alert(self, key: str, title: str, message: str) -> None:
-        """Alert once per episode, then remind every ALERT_REMINDER_SECONDS.
+    def _sender(self, title: str, message: str, kind: str) -> Callable[[Notice], Awaitable[bool]]:
+        """The send for one episode alert; a reminder says how long it has run."""
+        async def send(notice: Notice) -> bool:
+            body = message
+            if notice.reminder:
+                body += f"\n\nStill going after {notice.open_seconds / 3600:.0f}h."
+            return bool(await self._on_alert(
+                title=title, message=body, alert_type="server", kind=kind,
+            ))
+        return send
 
-        The episode (and its timer) starts only on delivery: a send lost to a
-        Telegram outage is retried next poll.
+    def _recovery(self, title: str, message: str) -> Callable[[], Awaitable[bool]]:
+        async def send() -> bool:
+            return bool(await self._on_alert(title=title, message=message, alert_type="recovery"))
+        return send
+
+    def clear_alert_state(self) -> None:
+        """Re-arm after a mute ends, so a problem still there is announced again.
+
+        Open episodes stay open: one that ended during the mute still gets its
+        recovery message.
         """
-        now = time.monotonic()
-        last = self._episodes.get(key)
-        if last is not None and now - last < ALERT_REMINDER_SECONDS:
-            return
-        if last is not None:
-            message += f"\n\nStill going after {(now - self._episode_started[key]) / 3600:.0f}h."
-        if await self._on_alert(title=title, message=message, alert_type="server"):
-            self._episodes[key] = now
-            self._episode_started.setdefault(key, now)
-
-    async def _episode_recover(self, key: str, title: str, message: str) -> None:
-        """Close an open episode with one "back to normal" message."""
-        if key not in self._episodes:
-            return
-        if await self._on_alert(title=title, message=message, alert_type="recovery"):
-            del self._episodes[key]
-            self._episode_started.pop(key, None)
+        self._episodes.rearm_all()
 
     async def get_current_metrics(self) -> dict[str, Any] | None:
         """Get current metrics, using cache if fresh.

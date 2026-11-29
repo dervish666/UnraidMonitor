@@ -79,6 +79,11 @@ from src.bot.manage_command import (
     feat_memres_open_callback,
     feat_memres_toggle_callback,
     feat_memres_save_callback,
+    feat_logs_open_callback,
+    feat_logs_toggle_callback,
+    feat_logs_save_callback,
+    log_watch_add_callback,
+    log_watch_skip_callback,
     ContainerSelectionState,
 )
 from src.bot.resources_command import resources_command
@@ -121,6 +126,7 @@ if TYPE_CHECKING:
     from src.monitors.resource_monitor import ResourceMonitor
     from src.nut.monitor import UpsMonitor
     from src.services.llm.registry import ProviderRegistry
+    from src.services.log_watch_control import LogWatchControl, NewContainerPrompter
     from src.services.nl_processor import NLProcessor
     from src.unraid.monitors.array_monitor import ArrayMonitor
     from src.unraid.monitors.system_monitor import UnraidSystemMonitor
@@ -374,6 +380,7 @@ def _register_manage_commands(
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
     array_monitor: "ArrayMonitor | None" = None,
+    log_watch: "LogWatchControl | None" = None,
 ) -> None:
     """Register /manage dashboard command and all its sub-callbacks."""
     dp.message.register(manage_command(unraid_system_monitor), Command("manage"))
@@ -401,7 +408,7 @@ def _register_manage_commands(
     dp.callback_query.register(
         manage_features_callback(
             image_update_monitor, auto_heal_config, memory_config, unraid_config,
-            nut_config, ups_monitor,
+            nut_config, ups_monitor, log_watch,
         ),
         F.data == "manage:features",
     )
@@ -414,7 +421,7 @@ def _register_manage_commands(
     dp.callback_query.register(
         feat_notifications_callback(
             unraid_config, image_update_monitor, auto_heal_config, memory_config, restart_cb,
-            nut_config, ups_monitor,
+            nut_config, ups_monitor, log_watch,
         ),
         F.data.startswith("feat:notif:"),
     )
@@ -429,7 +436,7 @@ def _register_manage_commands(
     dp.callback_query.register(
         feat_heal_save_callback(
             auto_heal_config, heal_selection, image_update_monitor, memory_config,
-            unraid_config, nut_config, ups_monitor,
+            unraid_config, nut_config, ups_monitor, log_watch,
         ),
         F.data == "fh_save",
     )
@@ -444,10 +451,27 @@ def _register_manage_commands(
     dp.callback_query.register(
         feat_memres_save_callback(
             memory_config, memres_selection, image_update_monitor, auto_heal_config,
-            unraid_config, nut_config, ups_monitor,
+            unraid_config, nut_config, ups_monitor, log_watch,
         ),
         F.data == "mr_save",
     )
+    # The Features panel shows its log-watching button only with a control,
+    # so these are registered under exactly that condition.
+    if log_watch is not None:
+        logs_selection = ContainerSelectionState()
+        dp.callback_query.register(
+            feat_logs_open_callback(state, log_watch, logs_selection), F.data == "feat:logs",
+        )
+        dp.callback_query.register(
+            feat_logs_toggle_callback(state, log_watch, logs_selection), F.data.startswith("lw_tog:"),
+        )
+        dp.callback_query.register(
+            feat_logs_save_callback(
+                log_watch, logs_selection, image_update_monitor, auto_heal_config,
+                memory_config, unraid_config, nut_config, ups_monitor,
+            ),
+            F.data == "lw_save",
+        )
 
 
 def register_commands(
@@ -478,6 +502,8 @@ def register_commands(
     nut_config: "NutConfig | None" = None,
     ups_monitor: "UpsMonitor | None" = None,
     restart_cb: Callable[[], Awaitable[None]] | None = None,
+    log_watch: "LogWatchControl | None" = None,
+    new_container_prompter: "NewContainerPrompter | None" = None,
 ) -> tuple[ContainerController | None, DiagnosticService | None]:
     """Register all command handlers.
 
@@ -524,6 +550,9 @@ def register_commands(
 
         # Alert action button callbacks
         dp.callback_query.register(restart_callback(state, controller), F.data.startswith("restart:"))
+        # Start buttons on the "did not come back" alert: ask, then ctrl_confirm:.
+        from src.bot.offline_report import START_PREFIX, start_ask_callback
+        dp.callback_query.register(start_ask_callback(state, controller), F.data.startswith(START_PREFIX))
         dp.callback_query.register(pull_callback(state, controller), F.data.startswith("pull:"))
         dp.callback_query.register(
             logs_callback(state, docker_client, max_lines=_log_max_lines, max_chars=_log_max_chars),
@@ -532,6 +561,15 @@ def register_commands(
         dp.callback_query.register(diagnose_callback(state, diagnostic_service), F.data.startswith("diagnose:"))
         if mute_manager is not None:
             dp.callback_query.register(mute_callback(state, mute_manager), F.data.startswith("mute:"))
+        # The prompter is built whenever log watching is, prompting or not,
+        # so a prompt left in the chat from an earlier run still answers.
+        if new_container_prompter is not None:
+            dp.callback_query.register(
+                log_watch_add_callback(new_container_prompter, state), F.data.startswith("lw_add:"),
+            )
+            dp.callback_query.register(
+                log_watch_skip_callback(new_container_prompter, state), F.data.startswith("lw_skip:"),
+            )
 
         if resource_config is not None:
             cpu_cores = host_cpu_cores(docker_client)
@@ -563,6 +601,7 @@ def register_commands(
                 nut_config=nut_config,
                 ups_monitor=ups_monitor,
                 array_monitor=array_monitor,
+                log_watch=log_watch,
             )
 
         if registry is not None:
@@ -623,6 +662,7 @@ def register_setup_wizard(
         create_toggle_callback,
         create_adjust_callback,
         create_adjust_done_callback,
+        create_relay_callback,
     )
 
     # Middleware blocks non-wizard commands while setup is active
@@ -658,4 +698,8 @@ def register_setup_wizard(
     dp.callback_query.register(
         create_adjust_done_callback(wizard),
         F.data == "setup:adjust_done",
+    )
+    dp.callback_query.register(
+        create_relay_callback(wizard),
+        F.data.startswith("setup:relay:"),
     )

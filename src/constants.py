@@ -286,3 +286,51 @@ PULL_STABLE_SECONDS = 10
 PULL_READY_POLL_SECONDS = 1.0
 # Output kept in the bot log from a replacement that failed, before it is removed.
 PULL_FAILED_LOG_TAIL_LINES = 20
+
+# B3: "while I was away" report, off-host heartbeat.
+# The bot writes what it was doing (time, version, running containers) this
+# often, so a restart can tell how long it was gone and what was running.
+LAST_ALIVE_PATH = "data/last_alive.json"
+LAST_ALIVE_WRITE_SECONDS = 300
+# A gap between that record and the next start longer than this is reported
+# on the startup message. Shorter ones are an ordinary restart or update.
+OFFLINE_GAP_REPORT_SECONDS = 600
+# Autostart brings containers up in order, some with delays, so the "did not
+# come back" check waits this long after Docker first answers.
+OFFLINE_CENSUS_GRACE_SECONDS = 300
+OFFLINE_CENSUS_MAX_BUTTONS = 20
+OFFLINE_CENSUS_MAX_LISTED = 30
+# Bounds the container list kept in last_alive.json.
+LAST_ALIVE_MAX_CONTAINERS = 500
+# The server's boot time is asked for once, at startup.
+BOOT_TIME_LOOKUP_TIMEOUT_SECONDS = 10
+# One GET per heartbeat to bot.heartbeat_url, never retried within a beat.
+HEARTBEAT_URL_TIMEOUT_SECONDS = 10
+
+# B1: Unraid capacity episodes and explicit alert kinds.
+# A cache pool past this share of its filesystem gets an alert: a full pool
+# stops Docker writes while the array can still sit half empty.
+UNRAID_CACHE_USAGE_THRESHOLD = 85
+# Array and cache capacity episodes close this many percentage points under
+# the threshold. A ratio of the threshold (85 -> 76.5) would make the user
+# free several terabytes before hearing the problem is over.
+CAPACITY_RECOVERY_MARGIN_PERCENT = 5
+# What an Unraid alert is about, passed as on_alert(kind=...) so its threshold
+# buttons do not depend on the headline's wording. Each value is also the
+# metric key of the arr_thresh:/srv_thresh: picker it opens.
+ALERT_KIND_CPU_TEMP = "cpu_temp"
+ALERT_KIND_CPU_USAGE = "cpu_usage"
+ALERT_KIND_MEMORY = "memory"
+ALERT_KIND_ARRAY_CAPACITY = "capacity"
+ALERT_KIND_DISK_TEMP = "disk_temp"
+ALERT_KIND_CACHE_USAGE = "cache_usage"
+
+# B2: live log-watching list and the new-container prompt.
+NEW_CONTAINER_DISMISSED_PATH = "data/log_watch_dismissed.json"  # names answered "Not now"
+# Oldest "Not now" answers are forgotten past this, so a host that churns
+# through generated names cannot grow the file without bound.
+NEW_CONTAINER_DISMISSED_MAX = 500
+# Prompts a Telegram outage swallowed, retried on the Docker reconcile pass.
+NEW_CONTAINER_PENDING_MAX = 20
+# Names already asked about (or seen at startup) in this run, never asked again.
+NEW_CONTAINER_SEEN_MAX = 2000

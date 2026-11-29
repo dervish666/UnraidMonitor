@@ -1,0 +1,255 @@
+"""The "did not come back" alert: grace period, delivery commit, no repeat, Start buttons."""
+
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiogram.types import CallbackQuery, Message
+
+from src.bot.control_commands import create_ctrl_confirm_callback
+from src.bot.offline_report import (
+    OfflineCensus,
+    build_missing_report,
+    start_ask_callback,
+)
+from src.models import ContainerInfo
+from src.state import ContainerStateManager
+from src.utils.last_alive import LastAlive
+
+UTC = timezone.utc
+START = datetime(2026, 11, 29, 3, 20, tzinfo=UTC)
+LONG = "binhex-qbittorrentvpn-wireguard-media-stack-primary-0001-xyz"
+
+
+@pytest.fixture(autouse=True)
+def _utc(monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _state(**containers: str) -> ContainerStateManager:
+    state = ContainerStateManager()
+    for name, status in containers.items():
+        state.update(ContainerInfo(name, status, None, "img:latest", None))
+    return state
+
+
+def _after_gap(tmp_path, before=("plex", "sonarr", "vpn")):
+    """A LastAlive whose previous run ended an hour ago, census opened."""
+    path = tmp_path / "last_alive.json"
+    path.write_text(json.dumps({
+        "timestamp": (START - timedelta(hours=1)).isoformat(),
+        "version": "0.24.0",
+        "containers": list(before),
+    }))
+    store = LastAlive(path=str(path), version="0.24.0", clock=lambda: START)
+    gap = store.gap()
+    assert gap is not None
+    store.open_census(gap)
+    return store, path
+
+
+def _census(store, state, *, chats=(555,), protected=(), connected=True, clock=None, send=None):
+    bot = MagicMock()
+    bot.send_message = send or AsyncMock()
+    chat_store = MagicMock()
+    chat_store.get_all_chat_ids.return_value = set(chats)
+    hook = OfflineCensus(
+        store, state, chat_store, bot,
+        protected=protected, ignored=("dozzle",),
+        docker_connected=lambda: connected, grace=300, clock=clock or Clock(),
+    )
+    return hook, bot
+
+
+def _buttons(kb):
+    return [b for row in kb.inline_keyboard for b in row] if kb else []
+
+
+async def test_waits_for_the_grace_period_then_sends_one_alert(tmp_path):
+    store, _ = _after_gap(tmp_path)
+    clock = Clock()
+    state = _state(plex="running", sonarr="exited", vpn="exited")
+    hook, bot = _census(store, state, clock=clock)
+
+    assert await hook() is True  # first pass with Docker: the grace starts here
+    clock.t += 299
+    assert await hook() is True
+    bot.send_message.assert_not_awaited()
+
+    clock.t += 2
+    assert await hook() is True
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.call_args.kwargs["text"]
+    assert "2 containers did not come back" in text
+    assert "sonarr" in text and "vpn" in text and "plex" not in text
+    assert "went offline at 02:20" in text
+
+
+async def test_grace_starts_when_docker_first_answers(tmp_path):
+    store, _ = _after_gap(tmp_path)
+    clock = Clock()
+    state = _state(sonarr="exited")
+    hook, bot = _census(store, state, clock=clock, connected=False)
+    for _ in range(20):
+        clock.t += 60
+        assert await hook() is True
+    bot.send_message.assert_not_awaited()
+
+
+async def test_failed_send_keeps_it_open_then_delivers_once_and_never_repeats(tmp_path):
+    store, path = _after_gap(tmp_path)
+    clock = Clock()
+    state = _state(plex="running", sonarr="exited", vpn="running")
+    send = AsyncMock(side_effect=[RuntimeError("telegram down"), None])
+    hook, bot = _census(store, state, clock=clock, send=send)
+
+    await hook()
+    clock.t += 301
+    assert await hook() is False  # the failure ends the reconcile pass
+    assert "census" in json.loads(path.read_text())  # nothing committed
+
+    assert await hook() is True
+    assert send.await_count == 2
+    assert "census" not in json.loads(path.read_text())
+
+    assert await hook() is True
+    assert send.await_count == 2  # done: no repeat this run
+
+    # And none after a restart: the next start reads a closed census.
+    again = LastAlive(path=str(path), version="0.24.0", clock=lambda: START + timedelta(minutes=8))
+    assert again.gap() is None and again.census is None
+
+
+async def test_everything_back_sends_nothing_and_closes(tmp_path):
+    store, path = _after_gap(tmp_path)
+    clock = Clock()
+    state = _state(plex="running", sonarr="running", vpn="running")
+    hook, bot = _census(store, state, clock=clock)
+    await hook()
+    clock.t += 301
+    assert await hook() is True
+    bot.send_message.assert_not_awaited()
+    assert hook.done
+    assert "census" not in json.loads(path.read_text())
+
+
+async def test_no_chat_yet_is_not_a_failure_and_waits(tmp_path):
+    store, path = _after_gap(tmp_path)
+    clock = Clock()
+    hook, bot = _census(store, _state(sonarr="exited"), clock=clock, chats=())
+    await hook()
+    clock.t += 301
+    assert await hook() is True  # must not end the pass for other hooks
+    bot.send_message.assert_not_awaited()
+    assert "census" in json.loads(path.read_text())
+
+
+async def test_protected_container_is_listed_without_a_button(tmp_path):
+    store, _ = _after_gap(tmp_path, before=("sonarr", "vpn"))
+    clock = Clock()
+    hook, bot = _census(store, _state(sonarr="exited", vpn="exited"), clock=clock, protected=("vpn",))
+    await hook()
+    clock.t += 301
+    await hook()
+    kwargs = bot.send_message.call_args.kwargs
+    assert "vpn (exited). 🛡️ Protected" in kwargs["text"]
+    datas = [b.callback_data for b in _buttons(kwargs["reply_markup"])]
+    assert datas == ["start:sonarr"]
+
+
+def test_gone_restarting_paused_and_ignored():
+    state = _state(sonarr="restarting", radarr="paused", lidarr="created", dozzle="exited")
+    report = build_missing_report(
+        ["sonarr", "radarr", "lidarr", "removed-one", "dozzle"], START, state, ignored=["dozzle"], now=START,
+    )
+    assert report is not None
+    text, kb = report
+    assert "2 containers did not come back" in text
+    assert "lidarr (created)" in text
+    assert "removed-one: no longer exists" in text
+    assert "sonarr" not in text and "radarr" not in text and "dozzle" not in text
+    assert [b.callback_data for b in _buttons(kb)] == ["start:lidarr"]
+
+
+def test_nothing_missing_is_none():
+    assert build_missing_report(["plex"], START, _state(plex="running")) is None
+
+
+def test_long_name_button_fits_and_markdown_is_escaped():
+    name = "my_app"
+    state = _state(**{LONG: "exited", name: "exited"})
+    text, kb = build_missing_report([LONG, name], START, state, now=START)
+    assert "my\\_app" in text
+    for b in _buttons(kb):
+        assert len(b.callback_data.encode()) <= 64
+
+
+# ---------------------------------------------------------------------------
+# Start button: asks first, then the shared ctrl_confirm: handler starts it
+# ---------------------------------------------------------------------------
+
+
+def _callback(data, message=None):
+    cb = MagicMock(spec=CallbackQuery)
+    cb.data = data
+    cb.answer = AsyncMock()
+    cb.message = message
+    cb.from_user = SimpleNamespace(id=1)
+    return cb
+
+
+def _message():
+    msg = MagicMock(spec=Message)
+    msg.answer = AsyncMock()
+    msg.edit_text = AsyncMock()
+    msg.bot = None
+    return msg
+
+
+@pytest.mark.parametrize("name", ["sonarr", LONG])
+async def test_start_button_asks_then_ctrl_confirm_starts(name):
+    state = _state(**{name: "exited", "binhex-qbittorrentvpn": "exited"})
+    text, kb = build_missing_report([name], START, state, now=START)
+    data = _buttons(kb)[0].callback_data
+
+    controller = MagicMock()
+    controller.is_protected = MagicMock(return_value=False)
+    controller.start = AsyncMock(return_value="✅ started")
+
+    tap = _message()
+    await start_ask_callback(state, controller)(_callback(data, tap))
+    controller.start.assert_not_awaited()  # one tap never acts
+    confirm_kb = tap.answer.call_args.kwargs["reply_markup"]
+    confirm = _buttons(confirm_kb)[0].callback_data
+    assert confirm.startswith("ctrl_confirm:start:")
+    assert "Start" in tap.answer.call_args.args[0]
+
+    await create_ctrl_confirm_callback(state, controller)(_callback(confirm, _message()))
+    controller.start.assert_awaited_once_with(name)
+
+
+async def test_start_button_refuses_protected_and_running():
+    state = _state(vpn="exited", plex="running")
+    controller = MagicMock()
+    controller.is_protected = MagicMock(side_effect=lambda n: n == "vpn")
+    handler = start_ask_callback(state, controller)
+
+    cb = _callback("start:vpn", _message())
+    await handler(cb)
+    assert "protected" in cb.answer.call_args.args[0]
+    cb.message.answer.assert_not_awaited()
+
+    cb = _callback("start:plex", _message())
+    await handler(cb)
+    assert "already running" in cb.answer.call_args.args[0]
+    cb.message.answer.assert_not_awaited()

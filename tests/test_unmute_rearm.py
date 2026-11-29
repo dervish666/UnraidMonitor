@@ -38,7 +38,7 @@ class Recorder:
     def __init__(self) -> None:
         self.titles: list[str] = []
 
-    async def __call__(self, title: str, message: str, alert_type: str) -> bool:
+    async def __call__(self, title: str, message: str, alert_type: str, kind: str | None = None) -> bool:
         self.titles.append(title)
         return True
 
@@ -59,7 +59,7 @@ def _array(mutes: ServerMuteManager, readings: list[dict]) -> tuple[ArrayMonitor
     config = SimpleNamespace(disk_temp_threshold=50, array_usage_threshold=85)
     rec = Recorder()
 
-    async def on_alert(title: str, message: str, alert_type: str) -> bool:
+    async def on_alert(title: str, message: str, alert_type: str, kind: str | None = None) -> bool:
         return await rec(title, message, alert_type)
 
     return ArrayMonitor(client, config, on_alert, mutes), rec  # type: ignore[arg-type]

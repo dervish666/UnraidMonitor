@@ -42,7 +42,7 @@ class FlakyBot:
 def _handler_over(results: list[bool]):
     calls: list[str] = []
 
-    async def on_alert(title, message, alert_type):
+    async def on_alert(title, message, alert_type, kind=None):
         calls.append(title)
         return results[min(len(calls), len(results)) - 1]
 

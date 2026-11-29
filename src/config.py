@@ -46,6 +46,7 @@ from src.constants import (
     RESOURCE_POLL_INTERVAL_SECONDS,
     RESOURCE_SUSTAINED_THRESHOLD_SECONDS,
     UNRAID_ARRAY_USAGE_THRESHOLD,
+    UNRAID_CACHE_USAGE_THRESHOLD,
     UNRAID_CPU_TEMP_THRESHOLD,
     UNRAID_CPU_USAGE_THRESHOLD,
     UNRAID_DISK_TEMP_THRESHOLD,
@@ -304,6 +305,9 @@ class BotConfig:
     nl_log_max_chars: int = NL_LOG_MAX_CHARS
     diagnose_max_lines: int = DIAGNOSE_MAX_LINES
     error_display_max_chars: int = ERROR_DISPLAY_MAX_CHARS
+    # Off-host push monitor (healthchecks.io, Uptime Kuma) pinged every
+    # heartbeat. It holds a token, so it is never logged in full.
+    heartbeat_url: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BotConfig":
@@ -313,12 +317,20 @@ class BotConfig:
     @classmethod
     def _read(cls, sec: "_Section") -> "BotConfig":
         log_display = sec.section("log_display")
+        heartbeat_url = sec.get_str("heartbeat_url", "") or None
+        if heartbeat_url and not heartbeat_url.lower().startswith(("http://", "https://")):
+            logger.warning(
+                "bot.heartbeat_url must start with http:// or https://; "
+                "the off-host heartbeat is off"
+            )
+            heartbeat_url = None
         return cls(
             log_max_lines=log_display.get_int("max_lines", LOG_MAX_LINES, lo=1),
             log_max_chars=log_display.get_int("max_chars", LOG_MAX_CHARS, lo=100),
             nl_log_max_chars=log_display.get_int("nl_max_chars", NL_LOG_MAX_CHARS, lo=100),
             diagnose_max_lines=log_display.get_int("diagnose_max_lines", DIAGNOSE_MAX_LINES, lo=1),
             error_display_max_chars=sec.get_int("error_display_max_chars", ERROR_DISPLAY_MAX_CHARS, lo=20),
+            heartbeat_url=heartbeat_url,
         )
 
 
@@ -620,6 +632,8 @@ class UnraidConfig:
     memory_usage_threshold: int = UNRAID_MEMORY_USAGE_THRESHOLD
     disk_temp_threshold: int = UNRAID_DISK_TEMP_THRESHOLD
     array_usage_threshold: int = UNRAID_ARRAY_USAGE_THRESHOLD
+    # Per cache pool, of the pool's own filesystem.
+    cache_usage_threshold: int = UNRAID_CACHE_USAGE_THRESHOLD
 
     # Relay of Unraid's own notification feed. Off by default: Unraid emits a
     # lot of INFO chatter (backup done, parity tuning pause/resume), so this is
@@ -676,19 +690,24 @@ class UnraidConfig:
             memory_usage_threshold=thresholds.get_int("memory_usage", UNRAID_MEMORY_USAGE_THRESHOLD, lo=1, hi=100),
             disk_temp_threshold=thresholds.get_int("disk_temp", UNRAID_DISK_TEMP_THRESHOLD, lo=20, hi=100),
             array_usage_threshold=thresholds.get_int("array_usage", UNRAID_ARRAY_USAGE_THRESHOLD, lo=1, hi=100),
+            cache_usage_threshold=thresholds.get_int("cache_usage", UNRAID_CACHE_USAGE_THRESHOLD, lo=1, hi=100),
         )
 
     def set_threshold(self, metric: str, value: int) -> None:
         """Set a threshold and persist to config.yaml.
 
         Args:
-            metric: "array_usage", "disk_temp", "cpu_temp", or "cpu_usage".
+            metric: "array_usage", "cache_usage", "disk_temp", "cpu_temp", or "cpu_usage".
             value: New threshold value, or 0 to reset to default.
         """
         if metric == "array_usage":
             if value == 0:
                 value = UNRAID_ARRAY_USAGE_THRESHOLD
             self.array_usage_threshold = max(1, min(value, 100))
+        elif metric == "cache_usage":
+            if value == 0:
+                value = UNRAID_CACHE_USAGE_THRESHOLD
+            self.cache_usage_threshold = max(1, min(value, 100))
         elif metric == "disk_temp":
             if value == 0:
                 value = UNRAID_DISK_TEMP_THRESHOLD
@@ -711,6 +730,7 @@ class UnraidConfig:
             unraid = config_section(data, "unraid")
             thresholds = config_section(unraid, "thresholds")
             thresholds["array_usage"] = self.array_usage_threshold
+            thresholds["cache_usage"] = self.cache_usage_threshold
             thresholds["disk_temp"] = self.disk_temp_threshold
             thresholds["cpu_temp"] = self.cpu_temp_threshold
             thresholds["cpu_usage"] = self.cpu_usage_threshold
@@ -962,6 +982,9 @@ def _read_log_watching(sec: _Section) -> dict[str, Any]:
         "ignore_patterns": sec.str_list("ignore_patterns") if "ignore_patterns" in present
         else list(DEFAULT_IGNORE_PATTERNS),
         "cooldown_seconds": sec.get_int("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS, lo=1),
+        # Ask once, when a container appears while the bot runs, whether to
+        # watch its logs. Off stops the asking; the list stays editable.
+        "new_container_prompt": sec.get_bool("new_container_prompt", True),
         "container_ignores": {},
     }
     for name, patterns in sec.mapping("container_ignores").items():
@@ -973,6 +996,18 @@ def _read_log_watching(sec: _Section) -> dict[str, Any]:
             )
         config["container_ignores"][str(name)] = [str(p) for p in patterns]
     return config
+
+
+def save_watched_containers(config_path: str | None, containers: list[str]) -> None:
+    """Write log_watching.containers to config.yaml, leaving the rest alone.
+
+    The wizard reads this list back when /setup is run again, so a live edit
+    is what a later merge starts from.
+    """
+    def _update(data: dict[str, Any]) -> None:
+        config_section(data, "log_watching")["containers"] = list(containers)
+
+    update_yaml_config(config_path, _update)
 
 
 class AppConfig:
@@ -1145,6 +1180,7 @@ class ConfigWriter:
         ignored_containers: list[str],
         priority_containers: list[str],
         killable_containers: list[str],
+        unraid_notifications: bool | None = None,
     ) -> None:
         """Write a fresh config.yaml from wizard results + defaults."""
         config = self._build_config(
@@ -1157,6 +1193,7 @@ class ConfigWriter:
             ignored_containers=ignored_containers,
             priority_containers=priority_containers,
             killable_containers=killable_containers,
+            unraid_notifications=unraid_notifications,
         )
         self._write_yaml(config)
 
@@ -1173,6 +1210,7 @@ class ConfigWriter:
         priority_containers: list[str],
         killable_containers: list[str],
         skip_unraid: bool = False,
+        unraid_notifications: bool | None = None,
     ) -> None:
         """Merge wizard results into an existing config.yaml.
 
@@ -1192,6 +1230,7 @@ class ConfigWriter:
                 ignored_containers=ignored_containers,
                 priority_containers=priority_containers,
                 killable_containers=killable_containers,
+                unraid_notifications=unraid_notifications,
             )
             return
 
@@ -1213,6 +1252,12 @@ class ConfigWriter:
             unraid_section["use_ssl"] = unraid_use_ssl
             unraid_section["verify_ssl"] = unraid_verify_ssl
 
+        # Only the wizard's explicit answer changes the relay; None (no
+        # question asked) leaves whatever the config says.
+        if unraid_notifications is not None:
+            relay = config_section(config_section(existing, "unraid"), "notifications")
+            relay["enabled"] = unraid_notifications
+
         self._write_yaml(existing)
 
     # ------------------------------------------------------------------
@@ -1231,10 +1276,11 @@ class ConfigWriter:
         ignored_containers: list[str],
         priority_containers: list[str],
         killable_containers: list[str],
+        unraid_notifications: bool | None = None,
     ) -> dict[str, Any]:
         """Build a complete config dict from wizard results + defaults."""
         unraid_enabled = unraid_host is not None
-        return {
+        config: dict[str, Any] = {
             "ai": {
                 "models": {
                     "pattern_analyzer": DEFAULT_HAIKU_MODEL,
@@ -1313,6 +1359,12 @@ class ConfigWriter:
                 },
             },
         }
+        if unraid_notifications is not None:
+            config["unraid"]["notifications"] = {
+                "enabled": unraid_notifications,
+                "min_importance": UNRAID_NOTIFICATION_MIN_IMPORTANCE,
+            }
+        return config
 
     def _write_yaml(self, config: dict[str, Any]) -> None:
         """Write config dict to the YAML file atomically."""
