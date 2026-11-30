@@ -379,9 +379,10 @@ def unmute_array_command(
 
 
 # A fault gets the disk alert's mark, so the view and the alert agree. An
-# empty slot (DISK_NP) is neither healthy nor a fault, so it gets a neutral mark.
+# empty slot (DISK_NP) is neither healthy nor a fault, so it gets a neutral mark,
+# and ranks below OK: tied, whichever member came first stood for the pool.
 _VERDICT_ICON = {"ok": "✅", "empty": "⚪", "rebuilding": "🔄", "fault": "🔴"}
-_VERDICT_RANK = {"ok": 0, "empty": 0, "rebuilding": 1, "fault": 2}
+_VERDICT_RANK = {"empty": 0, "ok": 1, "rebuilding": 2, "fault": 3}
 
 
 def _status_text(disk: dict[str, Any], rebuilding: bool) -> str:
@@ -399,7 +400,7 @@ def _status_text(disk: dict[str, Any], rebuilding: bool) -> str:
 
 
 def _worst_device(devices: list[dict[str, Any]], rebuilding: bool) -> dict[str, Any]:
-    """The member whose status says most: a fault, then a rebuild, then OK."""
+    """The member whose status says most: a fault, then a rebuild, then OK, then an empty slot."""
     return max(
         devices,
         key=lambda d: _VERDICT_RANK[disk_status_verdict(str(d.get("status") or ""), rebuilding)],

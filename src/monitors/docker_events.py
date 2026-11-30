@@ -252,7 +252,8 @@ class DockerEventMonitor:
         self.poll_health = PollHealth(noun="event")
         # Containers already announced unhealthy, one alert per episode, by
         # name with the ID of the container that was announced (None for an
-        # entry from the 0.23 file, which kept names only). Kept in a file so
+        # entry in the earlier list format, from branch builds before round 2,
+        # which kept names only). Kept in a file so
         # a bot restart (every /manage feature toggle is one) does not
         # announce, and auto-heal again, everything still unhealthy; the ID
         # tells a container recreated under the same name from the one that
@@ -271,6 +272,11 @@ class DockerEventMonitor:
         # event on a status change, so without this a container that stays
         # unhealthy past its mute stays silent.
         self._unhealthy_pending: dict[str, str | None] = {}
+        # Bumped by every connect() that commits. A health event queued from
+        # an older stream is stale: that connect's list already re-derived
+        # the pending set, and the container may since have been replaced
+        # under the same name.
+        self._generation = 0
         self._last_reconcile = time.monotonic()
         # Crash alerts a send failed to deliver: name -> (send kwargs, escalation).
         # Retried every reconcile pass; bounded, oldest dropped first.
@@ -299,7 +305,11 @@ class DockerEventMonitor:
         return self._running
 
     def _load_alerted(self) -> dict[str, str | None]:
-        """Read name -> container ID; the 0.23 list of names loads with unknown IDs."""
+        """Read name -> container ID.
+
+        The earlier list format (branch builds before round 2) kept names
+        only; those load with unknown IDs.
+        """
         if not self._alerted_path:
             return {}
         label = "unhealthy_alerted.json"
@@ -400,13 +410,10 @@ class DockerEventMonitor:
             raise
         try:
             containers = client.containers.list(all=True)
-            current_names = {c.name for c in containers}
-            for name in list(self.state_manager.get_all_names()):
-                if name not in current_names:
-                    self.state_manager.remove(name)
-            # Also resyncs the unhealthy sets: transitions missed while the
-            # stream was down come back through the pending set.
-            self.load_initial_state(containers=containers)
+            # Every Docker call (one image lookup per container) happens
+            # here, before anything changes: a list that fails halfway must
+            # not leave a partial state at boot or strip one on a reconnect.
+            snapshot = self._read_snapshot(containers)
         except Exception as e:
             self.poll_health.failed(e)
             try:
@@ -414,8 +421,16 @@ class DockerEventMonitor:
             except Exception as close_err:
                 logger.debug(f"Error closing the unused Docker client: {close_err}")
             raise
+        current_names = {c.name for c in containers}
+        for name in list(self.state_manager.get_all_names()):
+            if name not in current_names:
+                self.state_manager.remove(name)
+        # Also resyncs the unhealthy sets: transitions missed while the
+        # stream was down come back through the pending set.
+        self._apply_snapshot(*snapshot, total=len(containers))
         old = self._client
         self._client = client
+        self._generation += 1
         # Every consumer holds the wrapper, so they all see the new client.
         self._shared_client.replace(client)
         if old is not None and old is not client:
@@ -445,15 +460,35 @@ class DockerEventMonitor:
             if not self._client:
                 raise RuntimeError("Not connected to Docker")
             containers = self._client.containers.list(all=True)
+        self._apply_snapshot(*self._read_snapshot(containers), total=len(containers))
+
+    def _read_snapshot(
+        self, containers: list[Any],
+    ) -> tuple[list[ContainerInfo], dict[str, str | None]]:
+        """Parse a container list without touching any state.
+
+        Returns each watched container's info and the running, unhealthy ones
+        by ID. ``parse_container`` asks Docker for each image, so this can
+        raise partway; nothing has changed when it does.
+        """
+        infos: list[ContainerInfo] = []
         unhealthy: dict[str, str | None] = {}
         for container in containers:
-            if container.name not in self.ignored_containers:
-                info = parse_container(container)
-                self.state_manager.update(info)
-                if info.status == "running" and info.health == "unhealthy":
-                    unhealthy[info.name] = container_id(container)
+            if container.name in self.ignored_containers:
+                continue
+            info = parse_container(container)
+            infos.append(info)
+            if info.status == "running" and info.health == "unhealthy":
+                unhealthy[info.name] = container_id(container)
+        return infos, unhealthy
 
-        logger.info(f"Loaded {len(containers)} containers into state")
+    def _apply_snapshot(
+        self, infos: list[ContainerInfo], unhealthy: dict[str, str | None], total: int,
+    ) -> None:
+        """Put a complete snapshot into the state and resync the unhealthy sets."""
+        for info in infos:
+            self.state_manager.update(info)
+        logger.info(f"Loaded {total} containers into state")
         self._resync_unhealthy(unhealthy)
 
     def _resync_unhealthy(self, unhealthy: dict[str, str | None]) -> None:
@@ -476,9 +511,10 @@ class DockerEventMonitor:
                 continue
             current = unhealthy[name]
             if announced is None:
-                # A name from the 0.23 file: take it as this container, as
-                # that version did, so the upgrade restart stays quiet. From
-                # now on the entry carries the ID.
+                # A name from the earlier list format (branch builds before
+                # round 2): take it as this container, as those builds did,
+                # so the upgrade restart stays quiet. From now on the entry
+                # carries the ID.
                 if current is not None:
                     self._unhealthy_alerted[name] = current
             elif current is not None and current != announced:
@@ -537,25 +573,32 @@ class DockerEventMonitor:
 
                 self.poll_health.failed(e)
                 logger.error(f"Docker event monitor error: {e}")
-                logger.info(f"Reconnecting in {self._backoff_seconds} seconds...")
+                await self._reconnect_until_done()
 
-                await asyncio.sleep(self._backoff_seconds)
+    async def _reconnect_until_done(self) -> None:
+        """Retry the reconnect with backoff until it lands or ``stop()`` is called.
 
-                # Exponential backoff with cap
-                self._backoff_seconds = min(
-                    self._backoff_seconds * 2,
-                    self.MAX_BACKOFF_SECONDS
-                )
-
-                # Attempt to reconnect
-                try:
-                    # 1 + 2N blocking Docker calls; keep them off the event loop.
-                    await asyncio.to_thread(self._reconnect)
-                    self._backoff_seconds = self.INITIAL_BACKOFF_SECONDS
-                    logger.info("Reconnected to Docker")
-                except Exception as reconnect_error:
-                    # Recorded on poll_health by connect(); the old client stays.
-                    logger.error(f"Reconnection failed: {reconnect_error}")
+        Reopening the old client's stream after a failed reconnect left the
+        container list unreloaded, and on a quiet daemon no event came to
+        clear ``poll_health``, so the offline census and ``last_alive`` kept
+        reading Docker as down.
+        """
+        while self._running:
+            logger.info(f"Reconnecting in {self._backoff_seconds} seconds...")
+            await asyncio.sleep(self._backoff_seconds)
+            self._backoff_seconds = min(self._backoff_seconds * 2, self.MAX_BACKOFF_SECONDS)
+            if not self._running:
+                return
+            try:
+                # 1 + 2N blocking Docker calls; keep them off the event loop.
+                await asyncio.to_thread(self._reconnect)
+            except Exception as reconnect_error:
+                # Recorded on poll_health by connect(); the old client stays.
+                logger.error(f"Reconnection failed: {reconnect_error}")
+                continue
+            self._backoff_seconds = self.INITIAL_BACKOFF_SECONDS
+            logger.info("Reconnected to Docker")
+            return
 
     def _queue_alert(self, item: dict[str, Any], kind: str) -> None:
         """Hand an event to the alert queue from the events thread.
@@ -730,7 +773,10 @@ class DockerEventMonitor:
                 # Queue health_status events for unhealthy alerts
                 if action == "health_status" and self.alert_manager:
                     if detail == "unhealthy":
-                        self._queue_alert({**event, "_alert_type": "health"}, "unhealthy")
+                        self._queue_alert(
+                            {**event, "_alert_type": "health", "_gen": self._generation},
+                            "unhealthy",
+                        )
                     elif detail == "healthy":
                         # Clear the alerted flag so we re-alert if it goes unhealthy
                         # again. Plain dict ops from the events thread; the GIL makes
@@ -1006,6 +1052,13 @@ class DockerEventMonitor:
         container_name = event.get("Actor", {}).get("Attributes", {}).get("name", "")
         if not container_name or container_name in self.ignored_containers:
             return True
+        gen = event.get("_gen")
+        if isinstance(gen, int) and gen < self._generation:
+            # From a stream before the last connect, whose list re-derived the
+            # pending set. Acting on it would treat a same-name replacement's
+            # alert as a predecessor's and announce it again.
+            logger.debug(f"Dropped a stale unhealthy event for {container_name}")
+            return True
         cid = event_container_id(event)
 
         # Only alert once per unhealthy transition of this container. An
@@ -1024,9 +1077,19 @@ class DockerEventMonitor:
         # out of the file until the send has resolved.
         self._unhealthy_inflight.add(container_name)
         self._unhealthy_alerted[container_name] = cid
+        resolved = False
         try:
-            return await self._announce_unhealthy(container_name, cid, notify)
+            outcome = await self._announce_unhealthy(container_name, cid, notify)
+            resolved = True
+            return outcome
         finally:
+            if not resolved:
+                # Cancelled (shutdown) or raised mid-send: nothing is known to
+                # have reached the chat, so it is owed, not announced. The
+                # outer save would otherwise record it and a restart would
+                # never send it.
+                self._unhealthy_alerted.pop(container_name, None)
+                self._unhealthy_pending[container_name] = cid
             self._unhealthy_inflight.discard(container_name)
 
     async def _announce_unhealthy(self, container_name: str, cid: str | None, notify: bool) -> bool:

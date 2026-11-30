@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from typing import Callable
 
 
 # Pre-compile patterns for performance
@@ -79,8 +80,20 @@ def sanitize_for_prompt(text: str, max_length: int = 10000) -> str:
     return text
 
 
+def _redact_key_value(match: re.Match[str]) -> str:
+    """Keep the key and the shape of its separator; drop the value.
+
+    A quoted key (JSON, a Python dict repr) reads back as ``"password": ***``,
+    a bare one as ``password=***``.
+    """
+    key, quote = match.group(1), match.group(2)
+    if quote:
+        return f"{key}{quote}: ***REDACTED***"
+    return f"{key}=***REDACTED***"
+
+
 # Pre-compile patterns for sensitive data redaction
-_SENSITIVE_DATA_PATTERNS = [
+_SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # Chat/webhook URLs carry their secret in the path
     (re.compile(r"(?i)https?://(?:hooks\.slack\.com/services|(?:\w+\.)?discord(?:app)?\.com/api/webhooks)/\S+"), "***WEBHOOK_REDACTED***"),
     # Telegram Bot API URLs: /bot<id>:<token>/ has no word boundary before the id
@@ -91,8 +104,11 @@ _SENSITIVE_DATA_PATTERNS = [
     (re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,})"), "***API_KEY_REDACTED***"),
     # AWS-style keys
     (re.compile(r"(?i)(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}"), "***AWS_KEY_REDACTED***"),
-    # key=value / key: value credentials, including base64 values
-    (re.compile(r"(?i)\b([\w.-]*(?:api[_-]?key|access[_-]?key|token|secret|pass(?:word|wd|phrase)?|pwd|credentials?|dsn|webhook[_-]?url|auth[_-]?key)[\w.-]*)\s*[=:]\s*[\"']?[\w\-.+/=~:@]{6,}[\"']?"), r"\1=***REDACTED***"),
+    # key=value / key: value credentials, including base64 values. The key
+    # may be quoted ("password": "x" in JSON logs), and a quoted value is
+    # taken whole, spaces included. A separator is required, so prose such
+    # as "password authentication failed" is left alone.
+    (re.compile(r"(?i)\b([\w.-]*(?:api[_-]?key|access[_-]?key|token|secret|pass(?:word|wd|phrase)?|pwd|credentials?|dsn|webhook[_-]?url|auth[_-]?key)[\w.-]*)([\"']?)\s*[=:]\s*(?:\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"), _redact_key_value),
     # A key in URL userinfo with no password (Sentry DSN style: https://KEY@host)
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]{6,}@"), r"\1***@"),
     # Bearer tokens

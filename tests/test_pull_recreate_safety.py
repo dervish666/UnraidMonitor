@@ -86,7 +86,10 @@ class FakeContainer:
                 if script == "unhealthy" and n >= 3:
                     status = "unhealthy"
                 state["Health"] = {"Status": status, "FailingStreak": 0, "Log": []}
-        return {"Id": self.id, "State": state, "RestartCount": restart_count}
+        return {
+            "Id": self.id, "State": state, "RestartCount": restart_count,
+            "HostConfig": dict(self.attrs.get("HostConfig") or {}),
+        }
 
     def rename(self, new_name: str) -> None:
         if self.removed:
@@ -125,7 +128,7 @@ class FakeApi:
         self._by_id(cid).remove(force=force)
 
     def inspect_container(self, cid: str) -> dict[str, Any]:
-        if self._docker.unreadable_after_start:
+        if self._docker.unreadable_after_start or cid in self._docker.inspect_errors:
             raise docker.errors.APIError("500 Server Error: context deadline exceeded")
         return self._by_id(cid).inspect()
 
@@ -139,6 +142,10 @@ class FakeApi:
         if restart_policy:
             c.attrs.setdefault("HostConfig", {})["RestartPolicy"] = dict(restart_policy)
         self._docker.updated.append((cid, restart_policy))
+        if self._docker.update_response_lost:
+            # The daemon made the change; the reply never reached the client.
+            self._docker.update_response_lost = False
+            raise docker.errors.APIError("500 Server Error: context deadline exceeded")
         return {"Warnings": []}
 
     def logs(self, cid: str, tail: int | str = "all", **_: Any) -> bytes:
@@ -177,6 +184,8 @@ class FakeDocker:
         self.unreadable_after_start = False
         self.logs_read: list[str] = []
         self.update_error = False
+        self.update_response_lost = False
+        self.inspect_errors: set[str] = set()
         self.updated: list[tuple[str, dict[str, Any] | None]] = []
         self.created: list[dict[str, Any]] = []
         self._next_id = 0
@@ -707,18 +716,89 @@ async def test_backup_kept_because_removal_failed_will_not_start_itself():
     assert _restart_policy(fake.by_name["radarr"])["Name"] == "always"
 
 
-async def test_a_failed_policy_change_is_reported_and_the_backup_still_kept():
+async def test_a_refused_policy_change_replaces_nothing():
+    """Docker keeps the set-aside original on "always" and says so on inspect.
+
+    Carrying on would leave two "always" copies on one appdata the moment the
+    bot exits mid-wait, so the pull stops before anything is created.
+    """
     fake = FakeDocker()
-    fake.replacement_script = "starting"
     fake.update_error = True
     original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
 
-    result = await _controller(fake, healthy_timeout=0.05).pull_and_recreate("radarr")
+    result = await _controller(fake).pull_and_recreate("radarr")
 
-    assert result.startswith("⏳ radarr was recreated")
-    assert "Docker may start it again after a reboot" in result
-    assert not original.removed
+    assert result == (
+        "❌ Failed to update radarr: Docker would not turn off the old container's restart "
+        "policy, so it was not replaced. Container unchanged."
+    )
+    assert fake.created == []
+    assert fake.by_name == {"radarr": original}
+    assert original.status == "running" and not original.removed
     assert _restart_policy(original) == {"Name": "always"}
+
+
+async def test_a_policy_change_whose_reply_was_lost_carries_on_and_rolls_back_fully():
+    """The update raised, but Docker had made the change.
+
+    Inspect reads "no", so the pull carries on; a rollback must then put
+    "always" back rather than call the original unchanged with it left at "no".
+    """
+    fake = FakeDocker()
+    fake.update_response_lost = True
+    fake.replacement_script = "exits"
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert len(fake.created) == 1
+    _assert_rolled_back(fake, original, result)
+    assert _restart_policy(original) == {"Name": "always"}
+    assert fake.updated == [(original.id, {"Name": "no"}), (original.id, {"Name": "always"})]
+
+
+async def test_a_policy_change_docker_cannot_confirm_replaces_nothing():
+    """The update raised and the read-back failed too: nothing is created.
+
+    Whether the change took is unknown, so the rollback puts the original
+    policy back anyway (a no-op if it never changed).
+    """
+    fake = FakeDocker()
+    fake.update_response_lost = True
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+    fake.inspect_errors.add(original.id)
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert "Docker would not turn off the old container's restart policy" in result
+    assert "Container unchanged." in result
+    assert fake.created == []
+    assert fake.by_name == {"radarr": original} and original.status == "running"
+    assert _restart_policy(original) == {"Name": "always"}
+    assert fake.updated == [(original.id, {"Name": "no"}), (original.id, {"Name": "always"})]
+
+
+async def test_unconfirmed_policy_whose_restore_is_refused_says_to_check_it():
+    fake = FakeDocker()
+    fake.update_response_lost = True
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+    fake.inspect_errors.add(original.id)
+    api = fake.containers.client.api
+    real_update = api.update_container
+
+    def refuse_restore(cid: str, restart_policy: dict | None = None, **kw: Any) -> Any:
+        if restart_policy and restart_policy.get("Name") != "no":
+            raise docker.errors.APIError("500 Server Error: update failed")
+        return real_update(cid, restart_policy=restart_policy, **kw)
+
+    api.update_container = refuse_restore
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert fake.created == []
+    assert fake.by_name == {"radarr": original} and original.status == "running"
+    assert "Container unchanged" not in result
+    assert "check it is `always`" in result
 
 
 async def test_a_clean_update_leaves_the_replacement_policy_alone():
@@ -804,23 +884,35 @@ async def test_failed_replacement_that_cannot_be_removed_leaves_the_original_off
 
     assert result.startswith("❌ CRITICAL: the new radarr failed")
     assert f"stopped as `{backup}`" in result
-    assert "restart policy was set to `no` for the update (it was `always`)" in result
+    assert "restart policy was set to `no` for the update" in result
+    assert "set it back to `always` once it is running again" in result
     assert fake.by_name[backup] is original and original.status == "exited"
     assert _restart_policy(original) == {"Name": "no"}
 
 
-async def test_unremovable_replacement_with_a_refused_policy_change_warns_about_a_reboot():
+async def test_original_that_cannot_be_renamed_back_says_to_restore_its_policy():
+    """The other CRITICAL reply: the user renames it back by hand, policy too."""
     fake = FakeDocker()
-    fake.replacement_script = "exits"
-    fake.update_error = True
-    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
-    _refuse_removal(fake)
+    fake.start_error = True
+    original = fake.add(
+        "radarr", _attrs(RestartPolicy={"Name": "on-failure", "MaximumRetryCount": 5}),
+    )
+    backup = f"radarr-pre-update-{original.id[:8]}"
+    real_rename = original.rename
+
+    def rename(new_name: str) -> None:
+        if new_name == "radarr":
+            raise docker.errors.APIError("Conflict: name radarr in use")
+        real_rename(new_name)
+
+    original.rename = rename  # type: ignore[method-assign]
 
     result = await _controller(fake).pull_and_recreate("radarr")
 
-    assert result.startswith("❌ CRITICAL")
-    assert "Docker may start it again after a reboot" in result
-    assert _restart_policy(original) == {"Name": "always"}
+    assert result.startswith("❌ CRITICAL: radarr could not be updated or restored")
+    assert f"stopped as `{backup}`" in result
+    assert "set it back to `on-failure:5` once it is running again" in result
+    assert _restart_policy(original) == {"Name": "no"}
 
 
 @pytest.mark.parametrize("policy", [

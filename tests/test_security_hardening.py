@@ -228,6 +228,27 @@ async def test_nl_array_tool_reports_invalid_disk_outside_a_sync_as_a_fault():
     assert "1 disk(s) have issues" in text and "FAULT" in text
 
 
+async def test_nl_array_tool_counts_assigned_disks_as_array_does():
+    """An empty slot (DISK_NP) holds no disk; /array leaves it out of the count."""
+    array = _array("IDLE", "DISK_OK")
+    array["disks"] = [
+        {"name": "disk1", "status": "DISK_OK", "temp": 30},
+        {"name": "disk2", "status": "DISK_NP", "temp": 0},
+        {"name": "disk3", "status": "DISK_OK", "temp": 31},
+    ]
+    array["parities"].append({"name": "parity2", "status": "DISK_NP", "temp": 0})
+    unraid = MagicMock()
+    unraid.get_array_status = AsyncMock(return_value=array)
+    executor = NLToolExecutor(ContainerStateManager(), MagicMock(), unraid_system_monitor=unraid)
+
+    text = await executor.execute("get_array_status", {})
+
+    assert "Data Disks: 2 assigned, 1 empty slot" in text
+    assert "Parity Disks: 1 assigned, 1 empty slot" in text
+    assert "3 total" not in text
+    assert "No disk faults" in text
+
+
 # -- token usage ------------------------------------------------------------------------------
 
 

@@ -255,3 +255,36 @@ class TestSanitizeLogsForDisplay:
         result = sanitize_logs_for_display(logs)
         assert "secret12345678" not in result
         assert "tok123456789abc" not in result
+
+
+class TestRedactQuotedKeys:
+    """JSON and Python-repr logs quote the key; the closing quote hid it."""
+
+    @pytest.mark.parametrize("line, secret, shown", [
+        ('{"password": "hunter2xyz"}', "hunter2xyz", '"password": ***REDACTED***'),
+        ('"api_key":"abcd1234efgh"', "abcd1234efgh", '"api_key": ***REDACTED***'),
+        ("{'token': 'abc123456789'}", "abc123456789", "'token': ***REDACTED***"),
+        ('{"db_password": "correct horse battery"}', "horse", '"db_password": ***REDACTED***'),
+    ])
+    def test_quoted_key_is_redacted(self, line, secret, shown):
+        from src.utils.sanitize import redact_secrets
+
+        result = redact_secrets(line)
+        assert secret not in result
+        assert shown in result
+
+    def test_unquoted_forms_keep_their_shape(self):
+        from src.utils.sanitize import redact_secrets
+
+        assert redact_secrets("token=abc123456789 ok") == "token=***REDACTED*** ok"
+        assert redact_secrets("password: hunter2xyz") == "password=***REDACTED***"
+
+    @pytest.mark.parametrize("line", [
+        "FATAL: password authentication failed for user \"plex\"",
+        "The token expired, requesting a new one",
+        '{"level": "info", "msg": "password reset email sent"}',
+    ])
+    def test_prose_about_credentials_is_left_alone(self, line):
+        from src.utils.sanitize import redact_secrets
+
+        assert redact_secrets(line) == line

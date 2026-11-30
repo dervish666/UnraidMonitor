@@ -381,8 +381,12 @@ class UpsMonitor:
         previous = self._known_flags
         appeared = set(flags) if self._rearm else flags - previous
 
-        # Back on mains after a run on battery.
-        if "OB" in previous and "OB" not in flags:
+        # Back on mains after a run on battery. Only OL says so: OFF (the UPS
+        # cut its output) or a reading with neither flag is not mains, so OB
+        # stays known and the recovery waits for OL.
+        if "OB" in previous and "OB" not in flags and "OL" not in flags:
+            flags = flags | {"OB"}
+        elif "OB" in previous and "OB" not in flags:
             if self._on_battery_since is not None:
                 elapsed = format_duration(time.monotonic() - self._on_battery_since)
                 body = f"Mains is back after {elapsed}."

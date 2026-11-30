@@ -244,6 +244,31 @@ async def test_ignores_command_redacts_saved_patterns(tmp_path):
     assert "token=***REDACTED***" in text
 
 
+JSON_SECRET = "hunter2xyz"
+JSON_PATTERN = f'{{"password": "{JSON_SECRET}", "user": "admin"}} login rejected'
+
+
+async def test_ignores_and_manage_panel_redact_a_json_password(tmp_path):
+    """A JSON log line quotes its keys; the redaction must still find them."""
+    ignores = IgnoreManager({}, str(tmp_path / "ignores.json"))
+    ignores.add_ignore_pattern("plex", JSON_PATTERN)
+
+    msg = _message("/ignores")
+    await ignores_command(ignores)(msg)
+    text = msg.answer.call_args.args[0]
+    assert JSON_SECRET not in text
+    assert '"password": ***REDACTED***' in text
+
+    panel = _message()
+    await manage_ignores_container_callback(ignores)(_callback("manage:ignores:plex", panel))
+    assert JSON_SECRET not in panel.edit_text.call_args.args[0]
+    buttons = _buttons(panel.edit_text.call_args.kwargs["reply_markup"])
+    assert len(buttons) == 2  # the delete button and Back
+    for button in buttons:
+        assert JSON_SECRET not in button.text
+        assert JSON_SECRET not in (button.callback_data or "")
+
+
 async def test_manage_ignores_detail_redacts_and_still_deletes_by_key(tmp_path):
     ignores = _secret_ignores(tmp_path)
     panel = _message()
@@ -535,3 +560,16 @@ async def test_pool_line_names_the_faulty_member_and_a_lone_device_stays_plain()
     assert lone[0].endswith("30°C • disabled (DSBL)")
     healthy = await _detailed(_disk("cache", "DISK_OK"), _disk("cache2", "DISK_OK"))
     assert healthy[0].endswith("• OK")
+
+
+async def test_an_empty_slot_never_stands_for_a_healthy_pool():
+    """An unassigned slot (DISK_NP) beside a healthy member: the pool is OK, either order."""
+    empty_first = await _detailed(_disk("cache", "DISK_NP"), _disk("cache2", "DISK_OK"))
+    ok_first = await _detailed(_disk("cache", "DISK_OK"), _disk("cache2", "DISK_NP"))
+    assert empty_first[0].endswith("• OK"), empty_first
+    assert ok_first[0].endswith("• OK"), ok_first
+    # A real fault still outranks both.
+    faulty = await _detailed(
+        _disk("cache", "DISK_NP"), _disk("cache2", "DISK_OK"), _disk("cache3", "DISK_DSBL"),
+    )
+    assert faulty[0].endswith("Cache disk 3 disabled (DSBL)"), faulty

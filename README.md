@@ -793,7 +793,8 @@ data/
 ├── announced_notifications.json  # Relayed Unraid notification ids (no repeats after a restart)
 ├── dead_monitor_restart.json     # Last self-restart after every monitor died (at most one per 30 minutes)
 ├── last_alive.json               # Time, version and running containers, for the offline report
-└── log_watch_dismissed.json      # Containers you answered "Not now" for
+├── log_watch_dismissed.json      # Containers you answered "Not now" for
+└── unhealthy_alerted.json        # Unhealthy containers already announced (no repeats after a restart)
 ```
 
 ---

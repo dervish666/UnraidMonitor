@@ -493,10 +493,21 @@ class NLToolExecutor:
                 label += " (FAULT)"
             return label
 
+        def assigned(devices: list[dict[str, Any]]) -> str:
+            # Counted as /array counts them: an empty slot (DISK_NP) holds no disk.
+            empty = sum(
+                1 for d in devices
+                if disk_status_verdict(str(d.get("status") or ""), rebuilding) == "empty"
+            )
+            text = f"{len(devices) - empty} assigned"
+            if empty:
+                text += f", {empty} empty slot" + ("s" if empty != 1 else "")
+            return text
+
         # Parity info
         parities = status.get("parities", [])
         if parities:
-            lines.append(f"  Parity Disks: {len(parities)}")
+            lines.append(f"  Parity Disks: {assigned(parities)}")
             for p in parities:
                 name = p.get("name", "unknown")
                 temp = p.get("temp", 0)
@@ -505,7 +516,7 @@ class NLToolExecutor:
         # Data disk info (status values are like "DISK_OK", "DISK_NP", etc.)
         disks = status.get("disks", [])
         if disks:
-            lines.append(f"  Data Disks: {len(disks)} total")
+            lines.append(f"  Data Disks: {assigned(disks)}")
             flagged = [
                 d for d in disks
                 if disk_status_verdict(str(d.get("status") or ""), rebuilding) != "ok"
@@ -525,7 +536,7 @@ class NLToolExecutor:
         # Cache info
         caches = status.get("caches", [])
         if caches:
-            lines.append(f"  Cache Disks: {len(caches)}")
+            lines.append(f"  Cache Disks: {assigned(caches)}")
             for cache in caches:
                 name = cache.get("name", "unknown")
                 c_status = cache.get("status", "unknown").replace("DISK_", "")

@@ -129,6 +129,31 @@ async def test_returning_to_mains_sends_a_recovery():
     assert "UPS back on mains" in rec.titles
 
 
+UPS_OFF = {"ups.status": "OFF", "battery.charge": "5", "battery.runtime": "0", "ups.load": "0"}
+
+
+async def test_output_off_after_battery_is_not_back_on_mains():
+    """OB, then OFF (the UPS cut its output), then OL: mains is back only at OL."""
+    monitor, rec = build([ONLINE, ON_BATTERY, UPS_OFF, UPS_OFF, ONLINE, ONLINE])
+    await monitor.check_once()
+    await monitor.check_once()
+    await monitor.check_once()
+    await monitor.check_once()
+    assert "UPS back on mains" not in rec.titles
+
+    await monitor.check_once()
+    await monitor.check_once()
+    assert rec.titles.count("UPS back on mains") == 1
+    assert rec.titles[-1] == "UPS back on mains"
+
+
+async def test_battery_then_mains_still_recovers_once():
+    monitor, rec = build([ONLINE, ON_BATTERY, ONLINE, ONLINE])
+    for _ in range(4):
+        await monitor.check_once()
+    assert rec.titles.count("UPS back on mains") == 1
+
+
 async def test_low_battery_alerts_separately_from_on_battery():
     monitor, rec = build([ONLINE, ON_BATTERY, LOW_BATTERY])
     for _ in range(3):
