@@ -344,13 +344,15 @@ def ignore_done_callback(
                 added.append((error, ""))
 
         if added:
-            lines = [f"\u2705 *Ignored for {container}:*\n"]
+            lines = [f"\u2705 {bold_markdown(f'Ignored for {container}:')}\n"]
             for pattern, explanation in added:
                 shown = redact_secrets(pattern)
                 display = shown[:60] + "..." if len(shown) > 60 else shown
                 lines.append(f"  \u2022 `{display}`")
                 if explanation:
-                    lines.append(f"    _{escape_markdown(explanation)}_")
+                    # Plain, not italic: V1 reads no escapes inside an entity,
+                    # so an underscore in the text broke the whole reply.
+                    lines.append(f"    {escape_markdown(explanation)}")
             text = "\n".join(lines)
         else:
             text = "Those errors are already ignored."
@@ -403,11 +405,14 @@ def ignores_command(
             if ignores:
                 lines.append(f"{container} ({len(ignores)}):")
                 for pattern, source, explanation in ignores:
-                    display = pattern[:50] + "..." if len(pattern) > 50 else pattern
+                    # A pattern is a copy of a log line and can hold the
+                    # credential it printed, so redact it before cutting.
+                    shown = redact_secrets(pattern)
+                    display = shown[:50] + "..." if len(shown) > 50 else shown
                     source_tag = " (config)" if source == "config" else ""
                     lines.append(f"  * {display}{source_tag}")
                     if explanation:
-                        lines.append(f"    ({explanation})")
+                        lines.append(f"    ({redact_secrets(explanation)})")
                 lines.append("")
 
         lines.append("Use /ignore to add more")

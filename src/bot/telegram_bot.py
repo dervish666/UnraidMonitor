@@ -584,7 +584,9 @@ def register_commands(
     # /help reads the dispatcher when asked, so it lists only what is registered
     # by then, /health (registered later in start_monitoring) included.
     dp.message.register(help_command(dp), Command("help"))
-    has_ai = (lambda: registry.get_provider() is not None) if registry is not None else None
+    # resolved_model() only reads the route; get_provider() would build a
+    # provider client just to answer whether one exists.
+    has_ai = (lambda: registry.resolved_model() is not None) if registry is not None else None
     dp.callback_query.register(
         help_section_callback(dp, has_ai), F.data.startswith("help:") & (F.data != "help:back"),
     )

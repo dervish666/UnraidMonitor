@@ -45,7 +45,7 @@ _HELP: dict[str, tuple[str, str, list[_HelpLine], list[_HelpNote]]] = {
             ("status", "/status [name] · Container status summary or details"),
             ("resources", "/resources [name] · CPU & memory usage"),
             ("logs", "/logs <name> [n] · View recent container logs"),
-            ("diagnose", "/diagnose <name> · Container state and recent logs (AI analysis with a key)"),
+            ("diagnose", "/diagnose <name> · Container state and recent logs (AI analysis when a provider is set up)"),
             ("restart", "/restart <name> · Restart a container"),
             ("stop", "/stop <name> · Stop a container"),
             ("start", "/start <name> · Start a container"),

@@ -283,9 +283,11 @@ class UpsMonitor:
         ):
             self._outage_announced = False
 
-        await self._check_status(variables)
+        status_read = await self._check_status(variables)
         await self._check_thresholds(variables)
-        self._rearm = False
+        if status_read:
+            # A re-arm waits for a poll that reports flags to compare.
+            self._rearm = False
         self._prune_cooldowns()
         return variables
 
@@ -364,9 +366,18 @@ class UpsMonitor:
     # Checks
     # ------------------------------------------------------------------
 
-    async def _check_status(self, variables: dict[str, str]) -> None:
-        """Alert on flags that have just appeared, and on the return to mains."""
-        flags = parse_status(variables.get("ups.status"))
+    async def _check_status(self, variables: dict[str, str]) -> bool:
+        """Alert on flags that have just appeared, and on the return to mains.
+
+        Returns False when the reading has no ``ups.status``. No status is not
+        "no flags": read as an empty set, it sent "back on mains" mid-outage.
+        The known flags stay as they were until a reading reports them.
+        """
+        raw_status = variables.get("ups.status")
+        if not raw_status or not raw_status.strip():
+            logger.debug("UPS reading has no ups.status; keeping the last known flags")
+            return False
+        flags = parse_status(raw_status)
         previous = self._known_flags
         appeared = set(flags) if self._rearm else flags - previous
 
@@ -410,6 +421,7 @@ class UpsMonitor:
 
         # A flag whose alert did not go out stays "new" for the next poll.
         self._known_flags = flags - undelivered
+        return True
 
     async def _check_thresholds(self, variables: dict[str, str]) -> None:
         """Warn on a draining battery and on a UPS carrying too much load."""

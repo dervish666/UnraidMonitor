@@ -48,7 +48,7 @@ Once running, the bot immediately begins:
 - Polling resource usage (CPU/memory) at configured intervals
 - Monitoring Unraid server health (if configured)
 
-You'll receive a startup message: anything that needs a look comes first, then one summary line. If the bot was offline for more than 10 minutes, or the server rebooted, it also says for how long. Once Docker has answered for five minutes and Unraid's autostart has stopped bringing containers back (15 minutes at most), one alert lists any container that was running before the gap and is not running now, each with a ▶️ Start button that asks before it starts anything. Protected containers are listed without a button.
+You'll receive a startup message: anything that needs a look comes first, then one summary line. If the bot was offline for more than 10 minutes, or the server rebooted, it also says for how long. Once Docker has answered for five minutes and Unraid's autostart has stopped bringing containers back (decided within 15 minutes of Docker answering), one alert lists any container that was running before the gap and is not running now, each with a ▶️ Start button that asks before it starts anything. Protected containers are listed without a button.
 
 ### Re-Running Setup
 
@@ -203,7 +203,7 @@ Tap **✅ Confirm** to proceed, or **❌ Cancel** to abort. The same pattern app
 
 **`/pull radarr`** pulls the image tag the container follows and recreates the container with the same configuration. This is effectively an update. The bot preserves all container settings (volumes, ports, environment variables, networks, etc.) during recreation.
 
-The old container is kept, stopped and renamed, until the new one proves itself: healthy within 90 seconds, or, without a healthcheck, still running 10 seconds later with no restarts. So a pull takes up to about 90 seconds longer than the download. If the new container exits, restarts or turns unhealthy, the bot removes it and puts the old one back. If the new one is still starting after 90 seconds, both are kept and the reply names the old one; its restart policy is set to `no` so a reboot cannot start both copies. A container pinned to a digest (`image@sha256:…`) is refused, because there is no newer tag to pull, and so is one started with `--rm`, because stopping it would delete the rollback.
+The old container is kept, stopped and renamed, until the new one proves itself: healthy within 90 seconds, or, without a healthcheck, still running 10 seconds later with no restarts. So a pull takes up to about 90 seconds longer than the download. If the new container exits, restarts or turns unhealthy, the bot removes it and puts the old one back. If the new one is still starting after 90 seconds, both are kept and the reply names the old one. While the old container is set aside its restart policy is `no`, so a reboot cannot start both copies; a rollback puts its own policy back. A container pinned to a digest (`image@sha256:…`) is refused, because there is no newer tag to pull, and so is one started with `--rm`, because stopping it would delete the rollback.
 
 **Protected containers** (listed in `config.yaml`) cannot be controlled via Telegram — this prevents accidentally stopping critical services like databases.
 
@@ -217,7 +217,7 @@ These commands require `UNRAID_API_KEY` to be configured.
 
 **`/server`** gives a quick overview of CPU usage, memory and uptime.
 
-**`/server detailed`** adds memory used and total, the reclaimable disk cache, and an array summary.
+**`/server detailed`** adds memory used and total, the reclaimable disk cache, an array summary, and one line per cache pool with its usage, temperature and status.
 
 Unraid's API does not report CPU temperature, so neither view shows it and the `cpu_temp` threshold has nothing to compare against yet.
 
@@ -225,7 +225,7 @@ Unraid's API does not report CPU temperature, so neither view shows it and the `
 
 **`/array`** shows array state (started/stopped), total capacity, usage, and a summary of disk health.
 
-**`/disks`** lists each disk's capacity, usage, temperature and array status (`OK`, `DSBL` and so on). Disks are named the way Unraid's web UI names them ("Disk 3", "Parity disk"), and a fault is spelled out with its code, such as "🔴 Disk 3: 4.0TB • disabled (DSBL)". During a parity sync or rebuild, the disk being written shows as being rebuilt instead of a fault. SMART attributes are not read.
+**`/disks`** lists each disk's capacity, usage, temperature and array status (`OK`, `DSBL` and so on). Disks are named the way Unraid's web UI names them ("Disk 3", "Parity disk"), and a fault is spelled out with its code, such as "🔴 Disk 3: 4.0TB • disabled (DSBL)". During a parity sync or rebuild, the disk being written shows as being rebuilt instead of a fault. A slot with no disk assigned shows as "⚪ Disk 2: empty (NP)" and never alerts; a missing or emulated disk still does. SMART attributes are not read.
 
 ### Server Alerts
 
@@ -411,7 +411,7 @@ You can also manage ignores through the `/manage` dashboard (see below).
 - **📝 Manage Ignores** to browse and delete ignore patterns
 - **🔕 Manage Mutes** to browse and remove active mutes
 - **⚙️ Features** to turn optional monitors on or off and choose watched logs (see [Optional Features](#optional-features))
-- **🎚️ Thresholds**, every server, array and UPS threshold with its current value. Tap one for a picker; the change applies at once and is saved. Shown when Unraid or UPS monitoring is on
+- **🎚️ Thresholds**, the server, array, cache and UPS thresholds with their current values (CPU temperature is not reported by Unraid's API, Memory is hidden while memory management is on, and UPS rows appear once a NUT server has answered). Tap one for a picker; the change applies at once and is saved. Shown when Unraid or UPS monitoring is on
 
 Each sub-view includes per-item **🗑** delete buttons and a **⬅️ Back** button to return to the dashboard.
 

@@ -172,7 +172,15 @@ async def format_server_detailed(system_monitor: "UnraidSystemMonitor") -> str |
             ]
             if temps:
                 parts.append(f"{max(temps)}°C")
-            parts.append(escape_markdown(_status_text(_worst_device(devices, rebuilding), rebuilding)))
+            worst = _worst_device(devices, rebuilding)
+            status_text = _status_text(worst, rebuilding)
+            worst_verdict = disk_status_verdict(str(worst.get("status") or ""), rebuilding)
+            if len(devices) > 1 and worst_verdict not in ("ok", "empty"):
+                # Name the member: "Cache: disabled (DSBL)" did not say that
+                # it was cache2, the device to go and check.
+                member = disk_label(str(worst.get("name") or name), "cache")
+                status_text = f"{member} {status_text}"
+            parts.append(escape_markdown(status_text))
             lines.append(bold_markdown(f"{name.title()}:") + " " + " • ".join(parts))
 
     return "\n".join(lines)
@@ -370,9 +378,10 @@ def unmute_array_command(
     return handler
 
 
-# A fault gets the disk alert's mark, so the view and the alert agree.
-_VERDICT_ICON = {"ok": "✅", "rebuilding": "🔄", "fault": "🔴"}
-_VERDICT_RANK = {"ok": 0, "rebuilding": 1, "fault": 2}
+# A fault gets the disk alert's mark, so the view and the alert agree. An
+# empty slot (DISK_NP) is neither healthy nor a fault, so it gets a neutral mark.
+_VERDICT_ICON = {"ok": "✅", "empty": "⚪", "rebuilding": "🔄", "fault": "🔴"}
+_VERDICT_RANK = {"ok": 0, "empty": 0, "rebuilding": 1, "fault": 2}
 
 
 def _status_text(disk: dict[str, Any], rebuilding: bool) -> str:
@@ -471,23 +480,35 @@ def array_command(
         parities = array.get("parities", [])
         caches = array.get("caches", [])
 
-        data_disk_count = len(disks)
-        parity_count = len(parities)
-        cache_count = len(caches)
-
         # Check for issues, with the array monitor's parity-aware verdict: a
         # disk being rebuilt reads DISK_INVALID and is not a fault.
         rebuilding = parity_writing(array)
+
+        def assigned(devices: list[dict[str, Any]]) -> int:
+            # An empty slot (DISK_NP) holds no disk, so it is not counted.
+            return sum(
+                1 for d in devices
+                if disk_status_verdict(str(d.get("status") or ""), rebuilding) != "empty"
+            )
+
+        data_disk_count = assigned(disks)
+        parity_count = assigned(parities)
+        cache_count = assigned(caches)
+
         issues = []
         for device in [*disks, *parities, *caches]:
             d_status = str(device.get("status") or "UNKNOWN")
             verdict = disk_status_verdict(d_status, rebuilding)
-            if verdict == "ok":
+            if verdict in ("ok", "empty"):
                 continue
             label = d_status.replace("DISK_", "")
             icon = "🔄" if verdict == "rebuilding" else "⚠️"
             suffix = " (being rebuilt)" if verdict == "rebuilding" else ""
-            issues.append(f"  {icon} {device.get('name', 'unknown')}: {label}{suffix}")
+            # Escaped: NP_MISSING's underscore broke the Markdown of the reply.
+            issues.append(
+                f"  {icon} {escape_markdown(str(device.get('name', 'unknown')))}: "
+                f"{escape_markdown(label)}{suffix}"
+            )
 
         # Build response
         lines = [

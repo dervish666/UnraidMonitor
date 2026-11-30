@@ -143,6 +143,7 @@ def _docker_with(status: str | None, health: str | None = None) -> tuple[MagicMo
     ("exited", "unhealthy"),   # stopped by the user; keeps its last health status
     ("running", "healthy"),    # recovered on its own
     ("running", "starting"),   # already restarted by someone else
+    ("running", None),         # recreated under the same name without a healthcheck
     (None, None),              # removed
 ])
 async def test_restart_if_unhealthy_leaves_a_container_that_no_longer_needs_it(status, health):
@@ -156,11 +157,10 @@ async def test_restart_if_unhealthy_leaves_a_container_that_no_longer_needs_it(s
     container.start.assert_not_called()
 
 
-@pytest.mark.parametrize("health", ["unhealthy", None])
-async def test_restart_if_unhealthy_restarts_a_running_unhealthy_container(health):
+async def test_restart_if_unhealthy_restarts_a_running_unhealthy_container():
     from src.services.container_control import ContainerController
 
-    client, container = _docker_with("running", health)
+    client, container = _docker_with("running", "unhealthy")
     controller = ContainerController(docker_client=client, protected_containers=[])
 
     result = await controller.restart_if_unhealthy("radarr")

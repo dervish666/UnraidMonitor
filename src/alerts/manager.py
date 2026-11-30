@@ -6,10 +6,11 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 
 from src.alerts.loudness import Loudness
+from src.alerts.severity import bold_markdown
 from src.constants import HEAL_ADD_PREFIX, IMAGE_UPDATE_MAX_SHOWN
 from src.utils.formatting import (
-    escape_markdown, fit_callback, fit_name_and_text, format_bytes, format_uptime, parse_int,
-    strip_log_timestamps,
+    escape_markdown, fit_callback, fit_name_and_text, format_bytes, format_uptime, keyed_callback,
+    parse_int, strip_log_timestamps,
 )
 from src.utils.telegram_retry import send_with_retry
 from src.utils.sanitize import redact_secrets
@@ -385,7 +386,7 @@ Exceeded for: {duration_str}
         """Close a resource episode: the container is back under its threshold."""
         label = "CPU" if metric == "cpu" else "Memory"
         text = (
-            f"✅ *{escape_markdown(container_name)}* {label} back to normal: "
+            f"✅ {bold_markdown(container_name)} {label} back to normal: "
             f"{current_value:.0f}% (threshold {threshold}%)."
         )
         return await self._deliver(
@@ -403,7 +404,7 @@ Exceeded for: {duration_str}
         ]
         if self.heal_offer is not None and self.heal_offer(container_name):
             quiet_row.append(InlineKeyboardButton(
-                text="🩹 Auto-heal this", callback_data=fit_callback(HEAL_ADD_PREFIX, container_name),
+                text="🩹 Auto-heal this", callback_data=keyed_callback(HEAL_ADD_PREFIX, container_name),
             ))
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -468,7 +469,7 @@ Exceeded for: {duration_str}
 
     async def send_recovery_alert(self, container_name: str) -> bool:
         """Send a brief recovery notification when a crashed container starts."""
-        text = f"✅ *{escape_markdown(container_name)}* recovered and is running again."
+        text = f"✅ {bold_markdown(container_name)} recovered and is running again."
         return await self._deliver(
             text, None, f"Sent recovery alert for {container_name}", "Failed to send recovery alert",
             loudness=Loudness.SILENT,

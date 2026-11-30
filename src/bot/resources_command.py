@@ -4,7 +4,8 @@ from aiogram.types import Message
 from aiogram.enums import ChatAction
 
 from src.bot.control_commands import resolve_container
-from src.utils.formatting import escape_markdown, truncate_message, safe_reply
+from src.alerts.severity import bold_markdown
+from src.utils.formatting import truncate_message, safe_reply
 
 if TYPE_CHECKING:
     from src.monitors.resource_monitor import ResourceMonitor
@@ -124,7 +125,7 @@ def resources_command(
             cpu_bar = format_progress_bar(stats.cpu_percent, max_percent=cpu_max)
             mem_bar = format_progress_bar(stats.memory_percent)
 
-            response = f"""📊 *Resources: {escape_markdown(stats.name)}*
+            response = f"""📊 {bold_markdown(f'Resources: {stats.name}')}
 
 CPU:    {stats.cpu_percent:5.1f}% `{cpu_bar}` of {cpu_max}% ({stats.cpu_cores} cores, threshold: {cpu_threshold}%)
 Memory: {stats.memory_percent:5.1f}% `{mem_bar}` (threshold: {mem_threshold}%)

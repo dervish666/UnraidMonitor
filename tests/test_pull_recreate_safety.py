@@ -590,8 +590,8 @@ async def test_replacement_restarted_before_the_first_look_rolls_back():
     _assert_rolled_back(fake, original, result)
     assert "crashed and was restarted" in result
     assert not any(c.attrs.get("_replacement") for c in fake.by_name.values())
-    # A restored original keeps its own policy.
-    assert fake.updated == []
+    # Set to "no" while it was aside, and its own policy back once restored.
+    assert fake.updated == [(original.id, {"Name": "no"}), (original.id, {"Name": "always"})]
     assert original.attrs["HostConfig"]["RestartPolicy"] == {"Name": "always"}
 
 
@@ -721,15 +721,146 @@ async def test_a_failed_policy_change_is_reported_and_the_backup_still_kept():
     assert _restart_policy(original) == {"Name": "always"}
 
 
-async def test_a_clean_update_changes_no_restart_policy():
+async def test_a_clean_update_leaves_the_replacement_policy_alone():
+    """Only the set-aside original is switched to "no", and it is then removed."""
     fake = FakeDocker()
-    fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
 
     result = await _controller(fake).pull_and_recreate("radarr")
 
     assert result.startswith("✅ radarr updated")
     assert "pre-update" not in result
+    assert original.removed
+    assert _restart_policy(fake.by_name["radarr"])["Name"] == "always"
+    assert [cid for cid, _ in fake.updated] == [original.id]
+
+
+async def test_a_container_with_no_restart_policy_is_not_touched():
+    fake = FakeDocker()
+    fake.start_error = True
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "no", "MaximumRetryCount": 0}))
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
     assert fake.updated == []
+
+
+async def test_bot_exiting_during_the_readiness_wait_leaves_one_copy_that_starts_itself():
+    """The bot restarts (or dies) while the replacement is being watched.
+
+    Nothing after that await runs: no rollback, no keep message. The
+    original was set to "no" before the replacement existed, so the next
+    reboot starts the replacement only, not both on the same appdata.
+    """
+    import asyncio
+
+    fake = FakeDocker()
+    fake.replacement_script = "healthy"
+    fake.healthy_after = 10_000
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+    backup = f"radarr-pre-update-{original.id[:8]}"
+
+    task = asyncio.create_task(_controller(fake, healthy_timeout=60).pull_and_recreate("radarr"))
+    for _ in range(300):
+        await asyncio.sleep(0.01)
+        current = fake.by_name.get("radarr")
+        if current is not None and current is not original and current.inspected_after_start:
+            break
+    else:
+        pytest.fail("the replacement was never watched")
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake.by_name[backup] is original
+    assert original.status == "exited" and not original.removed
+    assert _restart_policy(original) == {"Name": "no"}
+    replacement = fake.by_name["radarr"]
+    assert replacement.status == "running"
+    assert _restart_policy(replacement)["Name"] == "always"
+
+
+def _refuse_removal(fake: FakeDocker) -> None:
+    def refuse(cid: str, force: bool = False) -> None:
+        raise docker.errors.APIError("removal of container is already in progress")
+
+    fake.containers.client.api.remove_container = refuse
+
+
+async def test_failed_replacement_that_cannot_be_removed_leaves_the_original_off():
+    """The CRITICAL path: both copies exist, and only the user can sort it out.
+
+    Until then a reboot must not start the stopped original beside the
+    replacement Docker would not remove.
+    """
+    fake = FakeDocker()
+    fake.replacement_script = "exits"
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+    backup = f"radarr-pre-update-{original.id[:8]}"
+    _refuse_removal(fake)
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert result.startswith("❌ CRITICAL: the new radarr failed")
+    assert f"stopped as `{backup}`" in result
+    assert "restart policy was set to `no` for the update (it was `always`)" in result
+    assert fake.by_name[backup] is original and original.status == "exited"
+    assert _restart_policy(original) == {"Name": "no"}
+
+
+async def test_unremovable_replacement_with_a_refused_policy_change_warns_about_a_reboot():
+    fake = FakeDocker()
+    fake.replacement_script = "exits"
+    fake.update_error = True
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "always"}))
+    _refuse_removal(fake)
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    assert result.startswith("❌ CRITICAL")
+    assert "Docker may start it again after a reboot" in result
+    assert _restart_policy(original) == {"Name": "always"}
+
+
+@pytest.mark.parametrize("policy", [
+    {"Name": "always", "MaximumRetryCount": 0},
+    {"Name": "unless-stopped", "MaximumRetryCount": 0},
+    {"Name": "on-failure", "MaximumRetryCount": 5},
+])
+async def test_rollback_restores_the_original_restart_policy_exactly(policy):
+    fake = FakeDocker()
+    fake.replacement_script = "exits"
+    original = fake.add("radarr", _attrs(RestartPolicy=dict(policy)))
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    _assert_rolled_back(fake, original, result)
+    assert _restart_policy(original) == policy
+    assert fake.updated == [(original.id, {"Name": "no"}), (original.id, policy)]
+
+
+async def test_rollback_says_so_when_docker_will_not_restore_the_policy():
+    fake = FakeDocker()
+    fake.replacement_script = "exits"
+    original = fake.add("radarr", _attrs(RestartPolicy={"Name": "on-failure", "MaximumRetryCount": 3}))
+    api = fake.containers.client.api
+    real_update = api.update_container
+
+    def refuse_restore(cid: str, restart_policy: dict | None = None, **kw: Any) -> Any:
+        if restart_policy and restart_policy.get("Name") != "no":
+            raise docker.errors.APIError("500 Server Error: update failed")
+        return real_update(cid, restart_policy=restart_policy, **kw)
+
+    api.update_container = refuse_restore
+
+    result = await _controller(fake).pull_and_recreate("radarr")
+
+    # Still started: a running original with the wrong policy beats a stopped one.
+    assert fake.by_name == {"radarr": original} and original.status == "running"
+    assert "restored unchanged" not in result
+    assert "would not put its restart policy back to `on-failure:3`" in result
+    assert _restart_policy(original) == {"Name": "no"}
 
 
 async def test_a_second_pull_of_the_same_container_is_refused_while_the_first_runs():

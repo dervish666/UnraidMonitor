@@ -22,7 +22,7 @@ from src.constants import (
 )
 
 from src.alerts.loudness import Loudness
-from src.alerts.severity import Severity, default_severity, headline
+from src.alerts.severity import Severity, bold_markdown, default_severity, headline
 from src.alerts.manager import ChatIdStore
 from src.alerts.mute_manager import MuteManager
 from src.alerts.rate_limiter import RateLimiter
@@ -285,7 +285,7 @@ def make_memory_alert_handler(
             return
 
         emoji = "\U0001f534" if "Critical" in title else "⚠️"
-        alert_text = f"{emoji} *{escape_markdown_fn(title)}*\n\n{message}"
+        alert_text = f"{emoji} {bold_markdown(title, escape_markdown_fn)}\n\n{message}"
         keyboard = None
         # Critical starts a kill countdown the user may want to cancel, so it
         # rings through quiet hours; a warning and the kill result ring only
@@ -351,9 +351,9 @@ def make_ask_restart_handler(
     escape_markdown_fn: Callable[[str], str],
 ) -> Callable[[str], Awaitable[None]]:
     async def on_ask_restart(container: str) -> None:
-        safe_name = escape_markdown_fn(container)
+        bold_name = bold_markdown(container, escape_markdown_fn)
         for cid in chat_id_store.get_all_chat_ids():
-            text = f"\U0001f4be Memory now at safe levels. Restart *{safe_name}*?"
+            text = f"\U0001f4be Memory now at safe levels. Restart {bold_name}?"
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="✅ Yes", callback_data=fit_callback("mem_restart_yes:", container)),

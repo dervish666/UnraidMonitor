@@ -33,7 +33,10 @@ from src.state import ContainerStateManager
 from src.services.container_control import ContainerController
 from src.bot.control_commands import build_confirmation
 from src.services.diagnostic import DiagnosticService
-from src.utils.formatting import validate_container_name, extract_alert_container, fit_callback, format_duration_minutes, format_bytes, safe_edit, safe_reply, resolve_cut_name
+from src.utils.formatting import (
+    escape_markdown, validate_container_name, extract_alert_container, fit_callback,
+    format_duration_minutes, format_bytes, keyed_callback, safe_edit, safe_reply, resolve_cut_name,
+)
 from src.bot.diagnose_command import diagnosis_reply
 from src.utils.sanitize import sanitize_logs_for_display
 from src.services.docker_client import DockerClientLike
@@ -351,6 +354,8 @@ def diagnose_callback(
 # The 🔔 Unmute button on a mute confirmation: mdu:<type>:<key>, the same
 # type and key scheme as the /manage → Mutes mdm: buttons, but its handler
 # edits the confirmation into "Unmuted" instead of opening the Mutes panel.
+# A container's key comes from keyed_callback(): a confirmation sits in the
+# chat for days, and a cut name could unmute a different long-named container.
 UNMUTE_PREFIX = "mdu:"
 
 
@@ -398,7 +403,7 @@ def mute_callback(
                 f"Every alert for it is silenced, crashes included."
                 f"{save_note_of(mute_manager)}",
                 reply_markup=(
-                    unmute_keyboard(fit_callback(f"{UNMUTE_PREFIX}container:", actual_name))
+                    unmute_keyboard(keyed_callback(f"{UNMUTE_PREFIX}container:", actual_name))
                     if offer_unmute else None
                 ),
             )
@@ -924,7 +929,9 @@ def category_mute_callback(
     whose only command would undo more than this mute.
     """
     keyboard = unmute_keyboard(unmute_data) if unmute_data else None
-    undo = undo_text or f"Use `{unmute_command}` to unmute early."
+    # Not in a code span: Telegram makes a bare /command tappable, and the
+    # underscore in /unmute_array needs escaping outside one.
+    undo = undo_text or f"Use {escape_markdown(unmute_command)} to unmute early."
     undo_plain = undo_text or f"Use {unmute_command} to unmute early."
 
     async def handler(callback: CallbackQuery) -> None:

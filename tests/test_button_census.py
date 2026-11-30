@@ -92,7 +92,7 @@ from src.monitor_callbacks import (
 )
 from src.state import ContainerStateManager
 from src.unraid.monitors.notification_monitor import NOTIFICATION_ALERT_TYPE
-from src.utils.formatting import escape_markdown, fit_callback
+from src.utils.formatting import escape_markdown, fit_callback, name_key
 
 SHORT = "sonarr"
 LONG = "binhex-qbittorrentvpn-wireguard-media-stack-primary-0001-xyz"
@@ -696,9 +696,9 @@ async def _probe(world: World, data: str) -> str | None:
 
 
 def _carries(data: str, name: str) -> bool:
-    """Whether *data* names this container, whole or cut ("abc…")."""
+    """Whether *data* names this container, whole, cut ("abc…") or keyed ("#" + name_key)."""
     for field in data.split(":"):
-        if field == name:
+        if field == name or field == f"#{name_key(name)}":
             return True
         if field.endswith("…") and len(field) > 6 and name.startswith(field[:-1]):
             return True
@@ -770,6 +770,24 @@ async def test_every_button_fits_reaches_a_handler_and_names_the_full_container(
 
     assert seen > 80, f"census rendered only {seen} buttons; a renderer stopped producing keyboards"
     assert not problems, "\n".join(problems)
+
+
+# Buttons that act on a container long after they were sent. A cut name on
+# one of these resolves to whichever container shares its prefix at tap time.
+_KEYED_PREFIXES = ("mdu:container:", "mdm:container:", "heal_add:", "heal_yes:")
+
+
+async def test_late_acting_buttons_carry_a_key_never_a_cut_name(tmp_path):
+    world = World(tmp_path, LONG)
+    keyboards = await _census(world, tmp_path)
+    keyed = [
+        b.callback_data for _, kb in keyboards if kb for row in kb.inline_keyboard for b in row
+        if b.callback_data and b.callback_data.startswith(_KEYED_PREFIXES)
+    ]
+    assert {d.split(":")[0] for d in keyed} >= {"mdu", "mdm", "heal_add", "heal_yes"}
+    for data in keyed:
+        assert "…" not in data, data
+        assert data.endswith(f"#{name_key(LONG)}"), data
 
 
 async def test_relayed_notification_gets_no_system_mute_buttons(tmp_path):

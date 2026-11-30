@@ -174,8 +174,8 @@ async def test_server_detailed_shows_one_line_per_pool_whatever_the_order():
     assert text is not None
     pool_lines = [ln for ln in text.splitlines() if ln.startswith("*Cache")]
     # Named after the pool, hottest member's temperature, and the fault on
-    # cache2 is not hidden behind cache.
-    assert pool_lines == ["*Cache:* 515/953 GB (54%) • 41°C • disabled (DSBL)"]
+    # cache2 is not hidden behind cache: the line names the member at fault.
+    assert pool_lines == ["*Cache:* 515/953 GB (54%) • 41°C • Cache disk 2 disabled (DSBL)"]
 
 
 # -- B2: an incomplete capacity reading is no reading --------------------------

@@ -9,7 +9,11 @@ from src.constants import (
     NOTIFICATION_IMPORTANCE_LEVELS,
     UNRAID_NOTIFICATION_MIN_IMPORTANCE,
 )
-from src.utils.formatting import escape_markdown, fit_callback, format_mute_expiry, resolve_cut_name, safe_edit
+from src.utils.formatting import (
+    escape_markdown, fit_callback, format_mute_expiry, keyed_callback, resolve_cut_name,
+    resolve_keyed_name, safe_edit,
+)
+from src.utils.sanitize import redact_secrets
 from src.bot.alert_callbacks import PANEL_SUFFIX, _UNRAID_METRICS
 from src.bot.commands import status_summary_view
 from src.bot.resources_command import format_resources_summary
@@ -300,10 +304,16 @@ def _build_ignore_detail_keyboard(
     buttons = []
 
     for i, (actual_index, pattern, explanation) in enumerate(ignores, 1):
-        display = pattern[:60] + "..." if len(pattern) > 60 else pattern
-        lines.append(f"`{i}.` {display}")
+        # A pattern is a copy of a log line, so it can hold the credential the
+        # line printed. Redact before cutting; the key stays on the raw
+        # pattern, which is what remove_runtime_ignore_by_key() matches.
+        shown = redact_secrets(pattern)
+        display = shown[:60] + "..." if len(shown) > 60 else shown
+        lines.append(f"`{i}.` {escape_markdown(display)}")
         if explanation:
-            lines.append(f"    _{explanation}_")
+            # Plain, not italic: V1 reads no escapes inside an entity, so an
+            # underscore in the text would break the whole panel.
+            lines.append(f"    {escape_markdown(redact_secrets(explanation))}")
         buttons.append([
             InlineKeyboardButton(
                 text=f"❌ {i}. {display[:30]}",
@@ -396,6 +406,9 @@ def manage_delete_ignore_callback(
 
 # The system, array and UPS mute categories, as the Mutes panel names them.
 _CATEGORY_LABELS = {"server": "System alerts", "array": "Array alerts", "ups": "UPS alerts"}
+# The same categories mid-sentence ("Unmuted UPS alerts"). Lowercasing the
+# panel labels turned UPS into "ups".
+_CATEGORY_NAMES = {"server": "system alerts", "array": "array alerts", "ups": "UPS alerts"}
 
 
 def _build_mutes_keyboard(
@@ -410,7 +423,7 @@ def _build_mutes_keyboard(
         buttons.append([
             InlineKeyboardButton(
                 text=f"❌ {display[:40]}",
-                callback_data=fit_callback(f"mdm:{mute_type}:", key),
+                callback_data=keyed_callback(f"mdm:{mute_type}:", key),
             )
         ])
 
@@ -477,18 +490,23 @@ def _lift_mute(
 ) -> tuple[bool, str, object]:
     """Lift one mute named by an mdm:/mdu: button. Returns (lifted, label, owner).
 
-    A container key may be cut to fit the button; it resolves against the
-    active container mutes. "server" is the system category alone, never the
-    /mute_server everything switch. The label is the container name, or the
-    category's, for the reply; owner is the store, for its save note.
+    A container key is the name, or its ``keyed_callback()`` key when the name
+    is too long for the button; it resolves against the active container
+    mutes only, so a stale button whose container is no longer muted lifts
+    nothing. "server" is the system category alone, never the /mute_server
+    everything switch. The label is the container name, or the category's
+    mid-sentence name, for the reply ("" when the button names no container
+    it can show); owner is the store, for its save note.
     """
     store = server_mute_manager or array_mute_manager
     if mute_type == "container":
-        container = resolve_cut_name(key, [name for name, _ in mute_manager.get_active_mutes()])
+        container = resolve_keyed_name(key, [name for name, _ in mute_manager.get_active_mutes()])
         if container is None:
-            return False, key, mute_manager
+            # A key or a cut name from an older button is no name to show.
+            shown = "" if key.startswith("#") or key.endswith("…") else key
+            return False, shown, mute_manager
         return mute_manager.remove_mute(container), container, mute_manager
-    label = _CATEGORY_LABELS.get(mute_type, "")
+    label = _CATEGORY_NAMES.get(mute_type, "")
     if mute_type == "server" and server_mute_manager:
         return server_mute_manager.unmute_system(), label, server_mute_manager
     if mute_type == "array" and store is not None:
@@ -579,16 +597,21 @@ def confirmation_unmute_callback(
             mute_type, key, mute_manager, server_mute_manager, array_mute_manager,
         )
         if not success:
-            if mute_type == "container":
+            if mute_type == "container" and label:
                 await callback.answer(f"{label} is already unmuted.")
+            elif mute_type == "container":
+                await callback.answer(
+                    "That container is no longer muted. /mutes lists the current mutes.",
+                )
             else:
-                await callback.answer(f"{label or 'Those alerts'} are already unmuted.")
+                subject = label[:1].upper() + label[1:] if label else "Those alerts"
+                await callback.answer(f"{subject} are already unmuted.")
             return
 
         rearm_unmuted((mute_type,), array_monitor, ups_monitor, system_monitor)
         await _answer_unmuted(callback, label, owner)
 
-        shown = bold_markdown(label) if mute_type == "container" else label.lower()
+        shown = bold_markdown(label) if mute_type == "container" else label
         if callback.message:
             # No reply_markup: the edit drops the Unmute button with the mute.
             await safe_edit(callback.message, f"🔔 Unmuted {shown}.{save_note_of(owner)}")

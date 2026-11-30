@@ -212,7 +212,7 @@ _DISK_STATUS_WORDS: dict[str, tuple[str, str]] = {
         "Unraid stopped using it after a write failed. Its contents are "
         "emulated from parity until it is rebuilt or replaced.",
     ),
-    "DISK_NP": ("not present", "No disk is in this slot."),
+    "DISK_NP": ("empty", "No disk is assigned to this slot."),
     "DISK_NP_MISSING": (
         "missing",
         "Unraid expects a disk in this slot and cannot see it. Check its "
@@ -266,13 +266,18 @@ def disk_label(name: str, disk_type: str) -> str:
 
 
 def disk_status_verdict(status: str, rebuilding: bool) -> str:
-    """Classify one disk status: "ok", "rebuilding" (expected mid-sync) or "fault".
+    """Classify one disk status: "ok", "empty", "rebuilding" (expected mid-sync) or "fault".
 
-    The one interpretation shared by the array monitor, /array and the NL
-    array tool, so none of them calls a disk being rebuilt broken.
+    The one interpretation shared by the array monitor, /array, /disks and
+    the NL array tool, so none of them calls a disk being rebuilt broken.
+    "empty" is DISK_NP, a slot with no disk assigned: not a fault, so it never
+    alerts. An assigned disk that is gone is DISK_NP_MISSING or DISK_NP_DSBL,
+    and those are faults.
     """
     if not status or status == "DISK_OK":
         return "ok"
+    if status == "DISK_NP":
+        return "empty"
     if rebuilding and status in _REBUILD_EXPECTED_STATUSES:
         return "rebuilding"
     return "fault"

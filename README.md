@@ -25,7 +25,7 @@ A Telegram bot for monitoring Docker containers and Unraid servers. Get real-tim
 - **Offline Report** - After the bot has been down, the startup message says for how long, and one alert lists the containers that did not come back, with Start buttons
 - **Off-Host Heartbeat** - Optional push URL (Healthchecks.io, Uptime Kuma) pinged every minute, so a dead bot or host gets noticed somewhere else
 - **Natural Language Chat** - Ask questions naturally instead of using commands
-- **Interactive Dashboard** - `/manage` hub for status, resources, server, disks, ignores, mutes, a Thresholds panel for every alert threshold, and a Features panel to toggle optional monitors
+- **Interactive Dashboard** - `/manage` hub for status, resources, server, disks, ignores, mutes, a Thresholds panel for the server, array, cache and UPS thresholds, and a Features panel to toggle optional monitors
 - **Sectioned Help** - `/help` with navigable category buttons instead of a text wall
 
 ## Screenshots
@@ -551,7 +551,7 @@ bot:
 | Command | Description |
 |---------|-------------|
 | `/server` | Server overview (CPU, memory, uptime) |
-| `/server detailed` | Full metrics: memory breakdown, disk cache and array summary |
+| `/server detailed` | Full metrics: memory breakdown, disk cache, array summary and one line per cache pool |
 | `/array` | Array status and disk health |
 | `/disks` | Detailed disk information |
 | `/ups` | UPS status, battery, runtime and load |

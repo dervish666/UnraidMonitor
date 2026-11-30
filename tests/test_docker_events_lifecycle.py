@@ -282,9 +282,16 @@ async def test_muted_unhealthy_at_boot_alerts_once_the_mute_ends(tmp_path):
 # -- 1b. The announced set survives a bot restart -----------------------------------
 
 
-def _saved(path) -> list[str]:
+def _saved_ids(path) -> dict[str, str | None]:
+    """The file as written: name -> ID of the container that was announced."""
     import json
-    return json.loads(path.read_text())
+    data = json.loads(path.read_text())
+    assert isinstance(data, dict), data
+    return data
+
+
+def _saved(path) -> list[str]:
+    return sorted(_saved_ids(path))
 
 
 async def test_restart_does_not_reannounce_or_reheal_what_was_already_announced(tmp_path):
@@ -384,6 +391,127 @@ async def test_unchanged_set_is_not_rewritten(tmp_path):
         ])
         assert write.call_count == 1
     assert _saved(path) == ["sonarr"]
+
+
+async def test_container_recreated_while_the_bot_was_down_is_announced(tmp_path):
+    """sonarr was announced, then recreated (an Unraid template edit) while the
+    bot was down, and the new container is unhealthy too: a new episode."""
+    import json
+
+    path = tmp_path / "unhealthy_alerted.json"
+    path.write_text(json.dumps({"sonarr": "old111", "radarr": "bbb222"}))
+    monitor, bot, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy", cid="new222")
+    fake.put("radarr", health="unhealthy", cid="bbb222")  # the same container: stays quiet
+    monitor.RESYNC_RECONCILE_DELAY_SECONDS = 0.0
+
+    monitor.load_initial_state()
+    await _alert_task_tick(monitor)
+
+    unhealthy = [t for t in bot.texts if "UNHEALTHY" in t]
+    assert len(unhealthy) == 1 and "sonarr" in unhealthy[0]
+    assert _saved_ids(path) == {"radarr": "bbb222", "sonarr": "new222"}
+
+
+async def test_container_recreated_while_the_bot_runs_is_announced(tmp_path):
+    """The old sonarr's entry does not silence the replacement's first failure."""
+    path = tmp_path / "unhealthy_alerted.json"
+    monitor, bot, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy", cid="old111")
+    await _pump(monitor, [_health("sonarr", "unhealthy", "old111")])
+    assert _saved_ids(path) == {"sonarr": "old111"}
+
+    fake.put("sonarr", health="unhealthy", cid="new222")
+    await _pump(monitor, [
+        _event("sonarr", "create", cid="new222"), _event("sonarr", "start", cid="new222"),
+        _health("sonarr", "unhealthy", "new222"),
+    ])
+
+    assert _count(bot, "UNHEALTHY") == 2
+    assert _saved_ids(path) == {"sonarr": "new222"}
+    # And the same container repeating its status is still one episode.
+    await _pump(monitor, [_health("sonarr", "unhealthy", "new222")])
+    assert _count(bot, "UNHEALTHY") == 2
+
+
+async def test_names_from_the_old_file_stay_quiet_once_and_then_carry_the_id(tmp_path):
+    """The 0.23 file holds names only. The upgrade restart must not announce
+    (or auto-heal) everything still unhealthy; from then on the ID counts."""
+    import json
+
+    path = tmp_path / "unhealthy_alerted.json"
+    path.write_text(json.dumps(["sonarr"]))
+    monitor, bot, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy", cid="aaa111")
+    monitor.RESYNC_RECONCILE_DELAY_SECONDS = 0.0
+
+    monitor.load_initial_state()
+    await _alert_task_tick(monitor)
+    assert bot.texts == []
+    assert _saved_ids(path) == {"sonarr": "aaa111"}
+
+    # The next start finds a different sonarr: announced.
+    again, bot2, _, fake2, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake2.put("sonarr", health="unhealthy", cid="ccc333")
+    again.RESYNC_RECONCILE_DELAY_SECONDS = 0.0
+    again.load_initial_state()
+    await _alert_task_tick(again)
+    assert _count(bot2, "UNHEALTHY") == 1
+
+
+class _GatedBot(FakeBot):
+    """A Telegram that holds every send until ``gate`` opens."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.waiting = 0
+
+    async def _send(self, **kwargs):
+        self.waiting += 1
+        await self.gate.wait()
+        return await super()._send(**kwargs)
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_an_alert_still_being_sent_is_not_saved_as_announced(tmp_path, delivered):
+    """Another event saves the file while sonarr's alert waits on Telegram.
+
+    A bot restart at that moment must not find sonarr recorded as announced:
+    its alert may never land.
+    """
+    import json
+
+    path = tmp_path / "unhealthy_alerted.json"
+    path.write_text(json.dumps({"plex": "bbb222"}))
+    monitor, _, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    bot = _GatedBot()
+    monitor.alert_manager = AlertManager(bot, chat_id=1)  # type: ignore[arg-type]
+    fake.put("plex", health="unhealthy", cid="bbb222")
+    fake.put("sonarr", health="unhealthy", cid="aaa111")
+    monitor.load_initial_state()
+
+    sending = asyncio.create_task(monitor._handle_health_event(_health("sonarr", "unhealthy")))
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if bot.waiting:
+            break
+    assert bot.waiting == 1
+
+    # plex recovers meanwhile; its healthy event rewrites the file.
+    fake.put("plex", health="healthy", cid="bbb222")
+    await _pump(monitor, [_health("plex", "healthy", "bbb222")])
+    assert _saved_ids(path) == {}
+
+    bot.down = not delivered
+    bot.gate.set()
+    await asyncio.wait_for(sending, timeout=30)
+
+    if delivered:
+        assert _saved_ids(path) == {"sonarr": "aaa111"}
+    else:
+        assert _saved_ids(path) == {}
+        assert "sonarr" in monitor._unhealthy_pending
 
 
 async def test_unreadable_saved_set_is_quarantined_and_boot_announces(tmp_path):
@@ -623,6 +751,31 @@ async def test_auto_heal_does_not_restart_a_container_healthy_again_by_then(tmp_
 
     original.restart.assert_not_called()
     assert bot.texts == []
+
+
+async def test_auto_heal_leaves_a_same_name_replacement_without_a_healthcheck(tmp_path):
+    """sonarr is recreated (/pull, a template edit) while its unhealthy event waits.
+
+    The new container has no healthcheck, so no health status at all. The old
+    event is about its predecessor and is no reason to restart it.
+    """
+    monitor, bot, _, fake, controller = _monitor(tmp_path, heal=("sonarr",))
+    fake.put("sonarr", health="unhealthy", cid="old111")
+
+    def recreated_without_healthcheck() -> None:
+        fake.put("sonarr", health=None, cid="new222")
+
+    await _queue_then_dispatch(
+        monitor, [_health("sonarr", "unhealthy", cid="old111")], recreated_without_healthcheck,
+    )
+
+    controller.restart_if_unhealthy.assert_awaited_once_with("sonarr")
+    fake.by_name["sonarr"].restart.assert_not_called()
+    assert bot.texts == []
+    healer = monitor._auto_healer
+    assert healer is not None and healer._prune_and_count("sonarr", time.monotonic()) == 0
+    assert "sonarr" not in monitor._unhealthy_alerted
+    assert await healer.heal("sonarr") == "skipped"
 
 
 async def test_auto_heal_still_restarts_a_container_that_stays_unhealthy(tmp_path):

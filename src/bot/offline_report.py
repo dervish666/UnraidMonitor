@@ -78,7 +78,9 @@ def build_missing_report(
     noun = "container" if total == 1 else "containers"
     lines = [
         f"⚠️ *{total} {noun} did not come back*",
-        f"Running before the bot went offline at {when}, not running now:",
+        # Parenthesised because the time can read "yesterday 23:40" or
+        # "Nov 3 08:00", and "at yesterday" is not English.
+        f"Running before the bot went offline ({when}), not running now:",
         "",
     ]
     entries: list[str] = []
@@ -133,6 +135,7 @@ class OfflineCensus:
         clock: Callable[[], float] = time.monotonic,
         settle: float = OFFLINE_CENSUS_SETTLE_SECONDS,
         cap: float = OFFLINE_CENSUS_CAP_SECONDS,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self._last_alive = last_alive
         self._state = state
@@ -145,6 +148,9 @@ class OfflineCensus:
         self._clock = clock
         self._settle = settle
         self._cap = max(cap, grace)
+        # Wall clock for "yesterday 23:40"; ``clock`` is monotonic and only
+        # times the grace and settle windows.
+        self._now = now
         self._first_seen: float | None = None
         # The missing list at the last pass and when it last changed.
         self._missing: frozenset[str] | None = None
@@ -188,6 +194,7 @@ class OfflineCensus:
 
         report = build_missing_report(
             census.containers, census.since, self._state, self._protected, self._ignored,
+            now=self._now(),
         )
         if report is None:
             self._finish()

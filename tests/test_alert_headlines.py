@@ -346,7 +346,7 @@ def test_every_server_alert_producer_passes_a_severity(module):
 
 @pytest.mark.parametrize("status,rebuilding,phrase", [
     ("DISK_DSBL", False, "disabled"),
-    ("DISK_NP", False, "not present"),
+    ("DISK_NP", False, "empty"),
     ("DISK_NP_MISSING", False, "missing"),
     ("DISK_NP_DSBL", False, "disabled and missing"),
     ("DISK_DSBL_NEW", False, "disabled, replacement fitted"),

@@ -22,7 +22,8 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from src.alerts.severity import bold_markdown
 from src.constants import HEAL_ADD_PREFIX, HEAL_NO_CALLBACK, HEAL_YES_PREFIX
 from src.utils.formatting import (
-    escape_markdown, fit_callback, resolve_cut_name, safe_edit, safe_reply, truncate_message,
+    escape_markdown, fit_callback, keyed_callback, resolve_keyed_name, safe_edit, safe_reply,
+    truncate_message,
 )
 
 if TYPE_CHECKING:
@@ -88,10 +89,20 @@ class HealOffer:
 
 
 def _resolve(callback: CallbackQuery, prefix: str, state: "ContainerStateManager") -> str | None:
+    """The container a heal_add:/heal_yes: button names, by name or ``keyed_callback()`` key.
+
+    Never by a cut name: once the original was removed, a cut name resolved
+    to the one other container sharing its prefix and enrolled that instead.
+    """
     raw = (callback.data or "")[len(prefix):]
     if not raw:
         return None
-    return resolve_cut_name(raw, state.get_all_names())
+    return resolve_keyed_name(raw, state.get_all_names())
+
+
+# A key or cut name that matches nothing: the container was removed or
+# renamed after the alert, or the button predates keys.
+_GONE = "That container is gone or was renamed. Check /status."
 
 
 def _is_unhealthy(state: "ContainerStateManager", name: str) -> bool:
@@ -107,7 +118,7 @@ def heal_add_callback(
     async def handler(callback: CallbackQuery) -> None:
         name = _resolve(callback, HEAL_ADD_PREFIX, state)
         if name is None:
-            await callback.answer("Container not found")
+            await callback.answer(_GONE, show_alert=True)
             return
         refusal = offer.refusal(name)
         if refusal is not None:
@@ -124,7 +135,7 @@ def heal_add_callback(
             f"stops and tells you."
         )
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="✅ Confirm", callback_data=fit_callback(HEAL_YES_PREFIX, name)),
+            InlineKeyboardButton(text="✅ Confirm", callback_data=keyed_callback(HEAL_YES_PREFIX, name)),
             InlineKeyboardButton(text="❌ Cancel", callback_data=HEAL_NO_CALLBACK),
         ]])
         await safe_reply(callback.message, text, reply_markup=keyboard)
@@ -140,7 +151,7 @@ def heal_yes_callback(
     async def handler(callback: CallbackQuery) -> None:
         name = _resolve(callback, HEAL_YES_PREFIX, state)
         if name is None:
-            await callback.answer("Container not found")
+            await callback.answer(_GONE, show_alert=True)
             return
         refusal = offer.refusal(name)
         if refusal is not None:

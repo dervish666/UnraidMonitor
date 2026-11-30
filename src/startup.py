@@ -561,6 +561,18 @@ def _docker_answering(monitor: DockerEventMonitor) -> bool:
     return bool(monitor.connected) and monitor.poll_health.consecutive_failures == 0
 
 
+def _running_names(monitor: DockerEventMonitor, state: ContainerStateManager) -> list[str] | None:
+    """Running containers for ``last_alive.json``, or None while Docker is not answering.
+
+    None keeps the last list in the record. An empty or stale state read
+    during an outage would otherwise be written as "nothing was running",
+    and the next offline census would have nothing to compare against.
+    """
+    if not _docker_answering(monitor):
+        return None
+    return [c.name for c in state.get_all() if c.status == "running"]
+
+
 async def _open_offline_report(
     last_alive: LastAlive | None,
     uc: _UnraidComponents,
@@ -662,10 +674,11 @@ async def start_monitoring(
 
     # Docker being down must not take Unraid and UPS monitoring with it. The
     # shared client starts disconnected and the monitors connect when Docker
-    # answers; Docker commands report the outage meanwhile.
+    # answers; Docker commands report the outage meanwhile. connect() commits
+    # nothing until the container list is loaded, so a daemon that answers
+    # but fails the list leaves the monitor disconnected and start() retries.
     try:
-        monitor.connect()
-        await asyncio.to_thread(monitor.load_initial_state)
+        await asyncio.to_thread(monitor.connect)
     except Exception as e:
         logger.error(
             f"Docker is not reachable ({e}). Unraid and UPS monitoring continue; "
@@ -674,12 +687,7 @@ async def start_monitoring(
 
     bg.monitor = monitor
     if last_alive is not None:
-        def _running_names() -> list[str] | None:
-            # Unknown while Docker is down: the record keeps the last list.
-            if not monitor.shared_client.connected:
-                return None
-            return [c.name for c in state.get_all() if c.status == "running"]
-        last_alive.attach(_running_names)
+        last_alive.attach(lambda: _running_names(monitor, state))
 
     on_log_error = make_log_error_handler(mute_manager, rate_limiter, alert_manager)
     monitor.reconcile_hooks.append(on_log_error.retry_pending)

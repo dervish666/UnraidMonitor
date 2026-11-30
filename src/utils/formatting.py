@@ -1,5 +1,6 @@
 """Shared formatting utility functions."""
 
+import hashlib
 import logging
 import re
 from datetime import datetime, timedelta
@@ -314,6 +315,45 @@ def fit_callback(prefix: str, name: str, suffix: str = "") -> str:
     # Only a fixed part over 64 bytes on its own gets here: a coding error,
     # but a cut button still beats an alert Telegram refuses to deliver.
     return _cut_bytes(data, CALLBACK_DATA_LIMIT)
+
+
+# A keyed button's stand-in for a name: "#" then name_key(name). Docker names
+# cannot contain "#", so a key is never mistaken for a real name.
+_KEY_MARK = "#"
+
+
+def name_key(name: str) -> str:
+    """Short stable id for a name (8 hex chars of its sha1), used in buttons."""
+    return hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+
+
+def keyed_callback(prefix: str, name: str, suffix: str = "") -> str:
+    """``prefix + name + suffix``, or with ``"#" + name_key(name)`` for the name past 64 bytes.
+
+    For a button that acts on a container long after it was sent (Unmute,
+    Auto-heal this). A cut name resolves to whichever container shares its
+    prefix at tap time, so a stale button could unmute or enrol a different
+    long-named container; a key matches only the name it was made from.
+    Resolve with ``resolve_keyed_name()``.
+    """
+    full = f"{prefix}{name}{suffix}"
+    if _nbytes(full) <= CALLBACK_DATA_LIMIT:
+        return full
+    return f"{prefix}{_KEY_MARK}{name_key(name)}{suffix}"
+
+
+def resolve_keyed_name(value: str, candidates: Iterable[str]) -> str | None:
+    """The candidate a ``keyed_callback()`` value names, or None.
+
+    A key matches the one candidate it was made from; any other value must be
+    a candidate exactly. A cut name ("abc…", on buttons sent before keys)
+    resolves to nothing: it cannot say which of two same-prefix names it meant.
+    """
+    names = list(candidates)
+    if value.startswith(_KEY_MARK):
+        matches = [n for n in names if _KEY_MARK + name_key(n) == value]
+        return matches[0] if len(matches) == 1 else None
+    return value if value in names else None
 
 
 # What an Ignore Similar button keeps of the error preview before it starts

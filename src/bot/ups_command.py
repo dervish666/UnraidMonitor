@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable, TYPE_CHECKING
 from aiogram.enums import ChatAction
 from aiogram.types import CallbackQuery, Message
 
+from src.alerts.severity import bold_markdown
 from src.bot.alert_callbacks import category_mute_callback
 from src.nut.client import STATUS_MEANINGS
 from src.nut.monitor import format_duration, format_runtime, parse_status
@@ -88,7 +89,7 @@ def format_ups(snapshot: dict[str, Any], detailed: bool = False) -> str:
 
     lines = [
         "\U0001f50c *UPS Status*\n",
-        f"*{name}*",
+        bold_markdown(name),
         f"{_status_icon(flags)} {describe_status(variables.get('ups.status'))}",
         "",
     ]

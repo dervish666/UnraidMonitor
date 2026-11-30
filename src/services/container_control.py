@@ -404,6 +404,30 @@ def _legacy_links(links: list[str]) -> dict[str, str]:
     return result
 
 
+def _restart_policy(attrs: dict[str, Any]) -> dict[str, Any]:
+    """The container's restart policy as inspect reported it, copied."""
+    policy = (attrs.get("HostConfig") or {}).get("RestartPolicy")
+    return dict(policy) if isinstance(policy, dict) else {}
+
+
+def _starts_on_its_own(policy: dict[str, Any]) -> bool:
+    """Whether the set-aside original gets its restart policy switched to "no".
+
+    "unless-stopped" already stays down after /pull's stop; it is switched
+    too, so every kept backup and every rollback follows one rule.
+    """
+    return str(policy.get("Name") or "") not in ("", "no")
+
+
+def _policy_label(policy: dict[str, Any]) -> str:
+    """'always', 'unless-stopped', 'on-failure:5' or 'no', as `docker run --restart` takes it."""
+    name = str(policy.get("Name") or "no")
+    retries = policy.get("MaximumRetryCount")
+    if name == "on-failure" and isinstance(retries, int) and retries > 0:
+        return f"{name}:{retries}"
+    return name
+
+
 class ContainerController:
     """Controls Docker containers with protection support."""
 
@@ -451,8 +475,10 @@ class ContainerController:
         For auto-heal. The health event that asked for the restart can be
         seconds old by the time it is handled, and ``restart()`` on a stopped
         container starts it, so the check and the restart run in one Docker
-        call sequence instead of trusting the event. A container with no
-        health status left only has to be running.
+        call sequence instead of trusting the event. The health status must
+        read exactly "unhealthy" now: a container recreated under the same
+        name without a healthcheck has none, and an old event about its
+        predecessor is no reason to restart it.
 
         Returns None when the container is gone, stopped or no longer
         unhealthy (nothing was done), otherwise a status message as
@@ -466,7 +492,7 @@ class ContainerController:
                 state = (container.attrs or {}).get("State") or {}
                 health = state.get("Health")
                 status = health.get("Status") if isinstance(health, dict) else None
-                if status and status != "unhealthy":
+                if status != "unhealthy":
                     return False
                 container.restart()
                 return True
@@ -536,7 +562,9 @@ class ContainerController:
            is worse than no update) or AutoRemove (stopping a --rm container
            deletes the rollback).
         2. Pull the configured reference (no changes to the running container).
-        3. Stop the original and rename it aside.
+        3. Stop the original, rename it aside and set its restart policy to
+           "no", so a bot exit or a stuck rollback never leaves two copies
+           that a reboot would start. A rollback puts the policy back.
         4. Create the replacement by low-level ID (primary network endpoint
            included), check it kept the daemon-filled paths, join every
            secondary network, then start it. Each step that fails leaves a
@@ -617,21 +645,23 @@ class ContainerController:
             await asyncio.sleep(self._ready_poll_seconds)
 
     @staticmethod
-    async def _disable_autostart(api: Any, container_id: str, label: str) -> bool:
-        """Set a kept backup's restart policy to "no". True when Docker accepted it.
+    async def _set_restart_policy(
+        api: Any, container_id: str, policy: dict[str, Any], label: str,
+    ) -> bool:
+        """Change a container's restart policy in place. True when Docker accepted it.
 
-        Only for a backup left in place beside a running replacement; a
-        restored original keeps its own policy. A failure is logged and the
-        pull still reports what happened.
+        Used on the original once it is set aside (to "no") and again when a
+        rollback restores it. A refusal is logged and the pull carries on; the
+        reply says what it means.
         """
         try:
-            await asyncio.to_thread(
-                api.update_container, container_id, restart_policy={"Name": "no"},
-            )
+            await asyncio.to_thread(api.update_container, container_id, restart_policy=policy)
         except Exception as e:
-            logger.error(f"Could not turn off restart for the kept backup {label}: {e}")
+            logger.warning(
+                f"Could not set the restart policy of {label} to {_policy_label(policy)}: {e}"
+            )
             return False
-        logger.info(f"Kept backup {label} will not restart on its own")
+        logger.info(f"Restart policy of {label} is now {_policy_label(policy)}")
         return True
 
     @staticmethod
@@ -712,11 +742,38 @@ class ContainerController:
                     await asyncio.to_thread(container.start)
                 return f"❌ Failed to update {container_name}: could not set the old container aside. Container unchanged."
 
+            containers = self.docker_client.containers
+            api = containers.client.api
+            backup_id = str(attrs.get("Id") or getattr(container, "id", "") or backup_name)
+
+            # Step 3b: the set-aside original must not start on its own. From
+            # here until this call decides, the bot can exit (a restart, a
+            # crash) or fail to remove a broken replacement, and a stopped
+            # "always" container comes back on the next daemon start or
+            # reboot: two copies on one appdata. A rollback puts it back.
+            original_policy = _restart_policy(attrs)
+            policy_changed = False
+            autostart_off = True
+            if _starts_on_its_own(original_policy):
+                policy_changed = await self._set_restart_policy(
+                    api, backup_id, {"Name": "no"}, backup_name,
+                )
+                autostart_off = policy_changed
+
+            def _autostart_note() -> str:
+                """What a reboot will do with the stopped original, for a reply that keeps it."""
+                if policy_changed:
+                    return (
+                        f" Its restart policy was set to `no` for the update (it was "
+                        f"`{_policy_label(original_policy)}`), so a reboot will not start it."
+                    )
+                if not autostart_off:
+                    return " Docker may start it again after a reboot, so deal with it soon."
+                return ""
+
             async def _restore(reason: str) -> str:
                 try:
                     await asyncio.to_thread(container.rename, container_name)
-                    if was_running:
-                        await asyncio.to_thread(container.start)
                 except Exception as restore_err:
                     logger.error(
                         f"CRITICAL: could not restore {container_name} from {backup_name}: {restore_err}",
@@ -725,24 +782,45 @@ class ContainerController:
                     return (
                         f"❌ CRITICAL: {container_name} could not be updated or restored. "
                         f"The original is stopped as `{backup_name}`; rename it back and start it."
+                        + _autostart_note()
+                    )
+                policy_note = ""
+                if policy_changed and not await self._set_restart_policy(
+                    api, backup_id, original_policy, container_name,
+                ):
+                    policy_note = (
+                        f" ⚠️ Docker would not put its restart policy back to "
+                        f"`{_policy_label(original_policy)}`; it is `no`, so it will not start "
+                        f"on its own after a reboot. Set it again from the Docker tab."
+                    )
+                try:
+                    if was_running:
+                        await asyncio.to_thread(container.start)
+                except Exception as start_err:
+                    logger.error(
+                        f"CRITICAL: restored {container_name} would not start: {start_err}",
+                        exc_info=True,
+                    )
+                    return (
+                        f"❌ CRITICAL: {container_name} could not be updated, and the original "
+                        f"would not start again. Start it from the Docker tab." + policy_note
                     )
                 logger.info(f"Restored original {container_name} after failed update")
+                restored = "restored unchanged" if not policy_note else "restored"
                 return (
                     f"❌ Failed to update {container_name} ({reason}). "
-                    f"The original container was restored unchanged. Check logs for details."
+                    f"The original container was {restored}. Check logs for details." + policy_note
                 )
-
-            containers = self.docker_client.containers
 
             async def _discard_and_restore(new_id: str, reason: str) -> str:
                 try:
                     # Only the container this call created, by its ID; never the original.
-                    await asyncio.to_thread(containers.client.api.remove_container, new_id, force=True)
+                    await asyncio.to_thread(api.remove_container, new_id, force=True)
                 except Exception as rm_err:
                     logger.error(f"Could not remove failed replacement for {container_name}: {rm_err}")
                     return (
                         f"❌ CRITICAL: the new {container_name} failed ({reason}) and could not be "
-                        f"removed. The original is stopped as `{backup_name}`."
+                        f"removed. The original is stopped as `{backup_name}`." + _autostart_note()
                     )
                 return await _restore(reason)
 
@@ -797,15 +875,14 @@ class ContainerController:
 
             # Step 5: start() returning only means the process was launched.
             # One that exits a second later must not cost the user the rollback.
-            api = containers.client.api
-            backup_id = str(attrs.get("Id") or getattr(container, "id", "") or backup_name)
-
-            async def _keep_backup() -> str:
-                # A stopped "always" container comes back on the next daemon
-                # restart or reboot, and then two copies run on one appdata.
+            def _keep_backup() -> str:
+                # Its restart policy was set to "no" at step 3b; say whether
+                # that took, since a stopped "always" container comes back on
+                # the next daemon start and two copies would share one appdata.
                 kept = f"\n⚠️ The old container is still there as `{backup_name}`; remove it when happy."
-                if await self._disable_autostart(api, backup_id, backup_name):
-                    return kept + " It will not start on its own (its restart policy is now `no`)."
+                if autostart_off:
+                    now = " now" if policy_changed else ""
+                    return kept + f" It will not start on its own (its restart policy is{now} `no`)."
                 return kept + " Docker may start it again after a reboot, so remove it soon."
 
             verdict, detail = await self._await_replacement(api, new_id)
@@ -821,7 +898,7 @@ class ContainerController:
                 return (
                     f"⏳ {container_name} was recreated from {image_name} and is running, but its "
                     f"health check still said starting after {self._healthy_timeout:.0f}s, "
-                    f"so the old container was not deleted." + await _keep_backup()
+                    f"so the old container was not deleted." + _keep_backup()
                 )
             if verdict == "unknown":
                 logger.warning(
@@ -831,7 +908,7 @@ class ContainerController:
                 return (
                     f"⚠️ {container_name} was recreated from {image_name}, but the bot could not "
                     f"read the new container's state to confirm it stays up, so the old "
-                    f"container was not deleted." + await _keep_backup()
+                    f"container was not deleted." + _keep_backup()
                 )
 
             # Step 7: the replacement stayed up; drop the original.
@@ -840,7 +917,7 @@ class ContainerController:
                 await asyncio.to_thread(container.remove)
             except Exception as rm_err:
                 logger.warning(f"Could not remove old {container_name} ({backup_name}): {rm_err}")
-                leftover = await _keep_backup()
+                leftover = _keep_backup()
 
             logger.info(f"Recreated container: {container_name}")
             return f"✅ {container_name} updated (pulled {image_name} and recreated)" + leftover

@@ -487,6 +487,8 @@ class NLToolExecutor:
             label = d_status.replace("DISK_", "")
             if verdict == "rebuilding":
                 label += " (being rebuilt, expected)"
+            elif verdict == "empty":
+                label += " (empty slot, no disk assigned, not a fault)"
             elif verdict == "fault":
                 label += " (FAULT)"
             return label

@@ -320,7 +320,7 @@ async def test_manage_delete_server_mute():
     await handler(callback)
 
     server_mute_manager.unmute_system.assert_called_once()
-    callback.answer.assert_called_with("Unmuted System alerts")
+    callback.answer.assert_called_with("Unmuted system alerts")
 
 
 @pytest.mark.asyncio
@@ -342,7 +342,7 @@ async def test_manage_delete_array_mute():
     await handler(callback)
 
     array_mute_manager.unmute_array.assert_called_once()
-    callback.answer.assert_called_with("Unmuted Array alerts")
+    callback.answer.assert_called_with("Unmuted array alerts")
 
 
 @pytest.mark.asyncio

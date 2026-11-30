@@ -60,11 +60,13 @@ def _after_gap(tmp_path, before=("plex", "sonarr", "vpn")):
 
 def _census(
     store, state, *, chats=(555,), protected=(), connected=True, clock=None, send=None,
-    settle=0.0, cap=900.0,
+    settle=0.0, cap=900.0, now=START,
 ):
     """A census on a test clock. ``settle`` 0 decides on the first pass after
     the grace period, for tests about grace, delivery and buttons; the settle
-    tests pass the real 60s. ``connected`` may be a callable."""
+    tests pass the real 60s. ``connected`` may be a callable. ``now`` is the
+    wall clock the report's "went offline" time is told against; it is fixed,
+    so the text does not depend on the day the suite runs."""
     bot = MagicMock()
     bot.send_message = send or AsyncMock()
     chat_store = MagicMock()
@@ -73,7 +75,7 @@ def _census(
         store, state, chat_store, bot,
         protected=protected, ignored=("dozzle",),
         docker_connected=connected if callable(connected) else (lambda: connected),
-        grace=300, clock=clock or Clock(), settle=settle, cap=cap,
+        grace=300, clock=clock or Clock(), settle=settle, cap=cap, now=lambda: now,
     )
     return hook, bot
 
@@ -99,7 +101,28 @@ async def test_waits_for_the_grace_period_then_sends_one_alert(tmp_path):
     text = bot.send_message.call_args.kwargs["text"]
     assert "2 containers did not come back" in text
     assert "sonarr" in text and "vpn" in text and "plex" not in text
-    assert "went offline at 02:20" in text
+    assert "Running before the bot went offline (02:20), not running now:" in text
+
+
+@pytest.mark.parametrize("days_later,when", [
+    (1, "(yesterday 02:20)"),
+    (2, "(Nov 29 02:20)"),
+])
+async def test_offline_time_reads_right_when_the_report_lands_days_later(tmp_path, days_later, when):
+    """A bot that came back the next day, or later, says when, without "at yesterday"."""
+    store, _ = _after_gap(tmp_path)
+    clock = Clock()
+    hook, bot = _census(
+        store, _state(sonarr="exited"), clock=clock, now=START + timedelta(days=days_later),
+    )
+
+    await hook()
+    clock.t += 301
+    await hook()
+
+    text = bot.send_message.call_args.kwargs["text"]
+    assert f"Running before the bot went offline {when}, not running now:" in text
+    assert "at yesterday" not in text
 
 
 async def test_grace_starts_when_docker_first_answers(tmp_path):
