@@ -730,7 +730,8 @@ async def test_a_refused_policy_change_replaces_nothing():
 
     assert result == (
         "❌ Failed to update radarr: Docker would not turn off the old container's restart "
-        "policy, so it was not replaced. Container unchanged."
+        "policy, so it was not replaced. Container unchanged. Update it from the Unraid "
+        "Docker tab instead."
     )
     assert fake.created == []
     assert fake.by_name == {"radarr": original}

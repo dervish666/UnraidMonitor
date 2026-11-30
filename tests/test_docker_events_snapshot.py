@@ -91,6 +91,45 @@ async def test_unhealthy_handling_that_raises_goes_back_to_pending(tmp_path):
     assert monitor._unhealthy_pending == {"sonarr": "aaa111"}
 
 
+
+@pytest.mark.parametrize("replacement_state", ["pending", "announced"])
+async def test_a_failed_send_does_not_overwrite_a_replacement_seen_meanwhile(
+    tmp_path, replacement_state,
+):
+    """A's send is in flight when a reconnect finds same-name B unhealthy.
+
+    The resync drops A's mark (another ID) and holds B as pending, or B is
+    announced before A's attempt fails. A's cleanup must leave B as it is:
+    writing A's ID back made the reconcile pass announce B again under A.
+    """
+    path = tmp_path / "unhealthy_alerted.json"
+    monitor, _, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy", cid="aaa111")
+
+    async def heal(name: str, notify: bool = True) -> str:
+        monitor._unhealthy_alerted.pop(name, None)
+        if replacement_state == "pending":
+            monitor._unhealthy_pending[name] = "bbb222"
+        else:
+            monitor._unhealthy_alerted[name] = "bbb222"
+        raise RuntimeError("docker socket closed")
+
+    healer = MagicMock()
+    healer.is_enabled.return_value = True
+    healer.heal = AsyncMock(side_effect=heal)
+    monitor.set_auto_healer(healer)
+
+    with pytest.raises(RuntimeError):
+        await monitor._handle_health_event(_health("sonarr", "unhealthy", "aaa111"))
+
+    if replacement_state == "pending":
+        assert monitor._unhealthy_pending == {"sonarr": "bbb222"}
+        assert "sonarr" not in monitor._unhealthy_alerted
+    else:
+        assert monitor._unhealthy_alerted == {"sonarr": "bbb222"}
+        assert monitor._unhealthy_pending == {}
+        assert _saved_ids(path) == {"sonarr": "bbb222"}
+
 # -- F3. A health event queued before a reconnect is stale after it -----------------
 
 
@@ -228,12 +267,38 @@ def _image_fails(fake: FakeDocker, name: str) -> None:
     )
 
 
+def _parse_fails(fake: FakeDocker, name: str) -> None:
+    """containers.list answered, but reading this container fails partway through the parse.
+
+    An image lookup error no longer fails the snapshot (parse_container falls
+    back to Config.Image), so the failure is put on the container's state.
+    """
+    type(fake.by_name[name]).attrs = PropertyMock(
+        side_effect=docker.errors.APIError("500 Server Error: context deadline exceeded"),
+    )
+
+
+async def test_a_failed_image_lookup_falls_back_to_the_configured_image(tmp_path):
+    """One image Docker cannot describe must not keep container monitoring off."""
+    monitor, _, _, fake, _ = _monitor(tmp_path)
+    monitor._client = None
+    fake.put("sonarr", health="healthy", cid="aaa111")
+    fake.put("radarr", health="healthy", cid="bbb222")
+    _image_fails(fake, "radarr")
+
+    with patch("src.monitors.docker_events.docker.DockerClient", return_value=fake.client):
+        monitor.connect()
+
+    assert sorted(monitor.state_manager.get_all_names()) == ["radarr", "sonarr"]
+    assert monitor._client is fake.client
+
+
 async def test_boot_list_failing_halfway_leaves_no_partial_state(tmp_path):
     monitor, _, _, fake, _ = _monitor(tmp_path)
     monitor._client = None
     fake.put("sonarr", health="unhealthy", cid="aaa111")
     fake.put("radarr", health="unhealthy", cid="bbb222")
-    _image_fails(fake, "radarr")
+    _parse_fails(fake, "radarr")
 
     with patch("src.monitors.docker_events.docker.DockerClient", return_value=fake.client):
         with pytest.raises(docker.errors.APIError):
@@ -269,7 +334,7 @@ async def test_reconnect_list_failing_halfway_changes_nothing(tmp_path):
     new = FakeDocker()
     new.put("sonarr", health="unhealthy", cid="aaa111")
     new.put("radarr", health="healthy", cid="bbb222")
-    _image_fails(new, "radarr")
+    _parse_fails(new, "radarr")
     with patch("src.monitors.docker_events.docker.DockerClient", return_value=new.client):
         with pytest.raises(docker.errors.APIError):
             monitor._reconnect()

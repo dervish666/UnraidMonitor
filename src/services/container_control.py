@@ -867,7 +867,7 @@ class ContainerController:
                             unchanged=(
                                 f"❌ Failed to update {container_name}: Docker would not turn off "
                                 f"the old container's restart policy, so it was not replaced. "
-                                f"Container unchanged."
+                                f"Container unchanged. Update it from the Unraid Docker tab instead."
                             ),
                         )
 

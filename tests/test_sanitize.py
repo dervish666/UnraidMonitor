@@ -288,3 +288,55 @@ class TestRedactQuotedKeys:
         from src.utils.sanitize import redact_secrets
 
         assert redact_secrets(line) == line
+
+    @pytest.mark.parametrize("value", [
+        'ab"cdSECRETTAIL',          # an escaped quote ended the match early
+        "x" * 250 + "SECRETTAIL",   # past the old 200-character cap
+        "correct horse SECRETTAIL",
+    ])
+    def test_json_value_is_redacted_through_its_closing_quote(self, value):
+        import json
+
+        from src.utils.sanitize import redact_secrets
+
+        result = redact_secrets(json.dumps({"password": value, "level": "error"}))
+        assert "SECRETTAIL" not in result
+        assert result == '{"password": ***REDACTED***, "level": "error"}'
+
+    def test_clipped_quoted_value_is_redacted_to_the_end_of_the_line(self):
+        from src.utils.sanitize import redact_secrets
+
+        result = redact_secrets('{"password": "abcdefSECRET\nnext line')
+        assert "SECRET" not in result
+        assert result.endswith("\nnext line")
+
+    @pytest.mark.parametrize("line", [
+        '{"level":"error","passthrough":"failed","device":"gpu0"}',
+        '"tokens_used":"812"',
+        '{"tokenizer": "cl100k_base"}',
+    ])
+    def test_a_key_that_only_contains_a_keyword_is_left_alone(self, line):
+        from src.utils.sanitize import redact_secrets
+
+        assert redact_secrets(line) == line
+
+    @pytest.mark.parametrize("line, secret", [
+        ('{"password_hash": "abcdefgh12"}', "abcdefgh12"),
+        ('{"secretKey": "abcdefgh12"}', "abcdefgh12"),
+        ("DB_PASSWORD=supersecret1", "supersecret1"),
+        ("X-Auth-Token: abcdef123456", "abcdef123456"),
+    ])
+    def test_a_key_continued_after_a_separator_or_capital_is_redacted(self, line, secret):
+        from src.utils.sanitize import redact_secrets
+
+        assert secret not in redact_secrets(line)
+
+    def test_a_long_run_of_keywords_scans_quickly(self):
+        """Unbounded runs around the keyword took 17s on a 4,000-character line."""
+        import time
+
+        from src.utils.sanitize import redact_secrets
+
+        start = time.perf_counter()
+        redact_secrets("password." * 444)
+        assert time.perf_counter() - start < 0.5

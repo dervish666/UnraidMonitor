@@ -174,7 +174,10 @@ def parse_container(container: Container) -> ContainerInfo:
             image = tags[0] if tags else img.id
         else:
             image = container.attrs.get("Config", {}).get("Image", "unknown")
-    except docker.errors.ImageNotFound:
+    except docker.errors.DockerException:
+        # Removed (ImageNotFound, e.g. after an update) or the lookup failed.
+        # connect() parses the whole snapshot before it commits, so one image
+        # Docker cannot describe must not keep container monitoring off.
         image = container.attrs.get("Config", {}).get("Image", "unknown")
 
     # Get health status if available
@@ -1087,9 +1090,12 @@ class DockerEventMonitor:
                 # Cancelled (shutdown) or raised mid-send: nothing is known to
                 # have reached the chat, so it is owed, not announced. The
                 # outer save would otherwise record it and a restart would
-                # never send it.
-                self._unhealthy_alerted.pop(container_name, None)
-                self._unhealthy_pending[container_name] = cid
+                # never send it. Only this attempt's own mark is undone: a
+                # reconnect meanwhile may have put a same-name replacement's
+                # ID in either set, and that one is still owed as it is.
+                if self._unhealthy_alerted.get(container_name, cid) == cid:
+                    self._unhealthy_alerted.pop(container_name, None)
+                    self._unhealthy_pending.setdefault(container_name, cid)
             self._unhealthy_inflight.discard(container_name)
 
     async def _announce_unhealthy(self, container_name: str, cid: str | None, notify: bool) -> bool:

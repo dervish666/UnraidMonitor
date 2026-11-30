@@ -106,9 +106,19 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     (re.compile(r"(?i)(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}"), "***AWS_KEY_REDACTED***"),
     # key=value / key: value credentials, including base64 values. The key
     # may be quoted ("password": "x" in JSON logs), and a quoted value is
-    # taken whole, spaces included. A separator is required, so prose such
-    # as "password authentication failed" is left alone.
-    (re.compile(r"(?i)\b([\w.-]*(?:api[_-]?key|access[_-]?key|token|secret|pass(?:word|wd|phrase)?|pwd|credentials?|dsn|webhook[_-]?url|auth[_-]?key)[\w.-]*)([\"']?)\s*[=:]\s*(?:\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"), _redact_key_value),
+    # taken whole through its closing quote, escaped quotes and spaces
+    # included, or to the end of a clipped line. A separator is required, so
+    # prose such as "password authentication failed" is left alone. The key
+    # runs only past the keyword after _ . - or a capital (password_hash,
+    # secretKey), not into another word (passthrough, tokens_used). Both runs
+    # are bounded: unbounded, a line of "password." repeated took 17s to scan.
+    (re.compile(
+        r"(?i)\b([\w.-]{0,64}?"
+        r"(?:api[_-]?key|access[_-]?key|token|secret|pass(?:word|wd|phrase)?|pwd|credentials?|dsn|webhook[_-]?url|auth[_-]?key)"
+        r"(?:(?:[_.-]|(?-i:[A-Z]))[\w.-]{0,63})?)"
+        r"([\"']?)\s*[=:]\s*"
+        r"(?:\"(?:[^\"\\\n]|\\.)+\"?|'(?:[^'\\\n]|\\.)+'?|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"
+    ), _redact_key_value),
     # A key in URL userinfo with no password (Sentry DSN style: https://KEY@host)
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]{6,}@"), r"\1***@"),
     # Bearer tokens
