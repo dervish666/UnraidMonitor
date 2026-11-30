@@ -15,8 +15,15 @@ updates:
     schedule:
       interval: weekly
 
-  # The python:3.11-slim base image digest.
+  # The python:3.11-slim base image digest. Python minor and major bumps are
+  # ignored: aiogram caps Python below 3.15 (3.15-slim failed to install it),
+  # and mypy and ruff target 3.11. Move Python versions by hand.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
