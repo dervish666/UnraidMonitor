@@ -260,6 +260,18 @@ class TestSanitizeLogsForDisplay:
 class TestRedactQuotedKeys:
     """JSON and Python-repr logs quote the key; the closing quote hid it."""
 
+    @pytest.mark.parametrize("line", [
+        "token: Bearer abcdef123456",
+        "access_token=Bearer abcdef123456",
+        "Authorization: Bearer abcdef123456",
+        '{"token": "Bearer abcdef123456"}',
+    ])
+    def test_bearer_value_under_a_credential_key_is_redacted(self, line):
+        """key=value used to take "Bearer" as the value and leave the token after it."""
+        from src.utils.sanitize import redact_secrets
+
+        assert "abcdef123456" not in redact_secrets(line)
+
     @pytest.mark.parametrize("line, secret, shown", [
         ('{"password": "hunter2xyz"}', "hunter2xyz", '"password": ***REDACTED***'),
         ('"api_key":"abcd1234efgh"', "abcd1234efgh", '"api_key": ***REDACTED***'),

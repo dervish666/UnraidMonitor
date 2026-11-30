@@ -104,6 +104,9 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     (re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,})"), "***API_KEY_REDACTED***"),
     # AWS-style keys
     (re.compile(r"(?i)(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}"), "***AWS_KEY_REDACTED***"),
+    # Bearer tokens. Before key=value, which would take "Bearer" itself as the
+    # value of "token: Bearer abc..." and leave the token after it.
+    (re.compile(r"(?i)Bearer\s+[\w\-\.+/=]+"), "Bearer ***REDACTED***"),
     # key=value / key: value credentials, including base64 values. The key
     # may be quoted ("password": "x" in JSON logs), and a quoted value is
     # taken whole through its closing quote, escaped quotes and spaces
@@ -121,8 +124,6 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     ), _redact_key_value),
     # A key in URL userinfo with no password (Sentry DSN style: https://KEY@host)
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]{6,}@"), r"\1***@"),
-    # Bearer tokens
-    (re.compile(r"(?i)Bearer\s+[\w\-\.+/=]+"), "Bearer ***REDACTED***"),
     # Basic auth in URLs
     (re.compile(r"://[^:]+:[^@]+@"), "://***:***@"),
     # Connection strings (database URLs)

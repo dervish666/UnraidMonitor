@@ -1090,13 +1090,25 @@ class DockerEventMonitor:
                 # Cancelled (shutdown) or raised mid-send: nothing is known to
                 # have reached the chat, so it is owed, not announced. The
                 # outer save would otherwise record it and a restart would
-                # never send it. Only this attempt's own mark is undone: a
-                # reconnect meanwhile may have put a same-name replacement's
-                # ID in either set, and that one is still owed as it is.
-                if self._unhealthy_alerted.get(container_name, cid) == cid:
-                    self._unhealthy_alerted.pop(container_name, None)
-                    self._unhealthy_pending.setdefault(container_name, cid)
+                # never send it.
+                self._requeue_unhealthy(container_name, cid)
             self._unhealthy_inflight.discard(container_name)
+
+    def _drop_own_alert(self, name: str, cid: str | None) -> bool:
+        """Undo this attempt's alerted mark, and say whether it was this attempt's.
+
+        A reconnect during the send may have recorded a same-name
+        replacement's ID instead; that entry stands.
+        """
+        if self._unhealthy_alerted.get(name, cid) != cid:
+            return False
+        self._unhealthy_alerted.pop(name, None)
+        return True
+
+    def _requeue_unhealthy(self, name: str, cid: str | None) -> None:
+        """Put an unsent alert back for the reconcile pass, unless a replacement holds the name."""
+        if self._drop_own_alert(name, cid):
+            self._unhealthy_pending.setdefault(name, cid)
 
     async def _announce_unhealthy(self, container_name: str, cid: str | None, notify: bool) -> bool:
         """Auto-heal or alert one newly unhealthy container that ``_handle_unhealthy`` marked."""
@@ -1111,8 +1123,9 @@ class DockerEventMonitor:
                 # Stopped, removed or healthy again by the time Docker was
                 # asked. Nothing is owed: the next unhealthy event (after a
                 # start, say) is a new episode.
-                self._unhealthy_alerted.pop(container_name, None)
-                self._unhealthy_pending.pop(container_name, None)
+                self._drop_own_alert(container_name, cid)
+                if self._unhealthy_pending.get(container_name) == cid:
+                    self._unhealthy_pending.pop(container_name, None)
                 return True
             if outcome == "gave_up":
                 if healer.give_up_announced(container_name):
@@ -1121,12 +1134,11 @@ class DockerEventMonitor:
                     return True
                 # The give-up alert was lost: let the reconcile pass re-enter
                 # heal(), which resends it while the guard is still exhausted.
-                self._unhealthy_alerted.pop(container_name, None)
-                self._unhealthy_pending[container_name] = cid
+                self._requeue_unhealthy(container_name, cid)
                 return False
             # Let the post-restart unhealthy event re-enter heal(): the storm
             # guard bounds the retry loop, not this dedup set.
-            self._unhealthy_alerted.pop(container_name, None)
+            self._drop_own_alert(container_name, cid)
             return not healer.notice_held(container_name)
         sent = notify and await alert_manager.send_health_alert(
             container_name=container_name,
@@ -1134,8 +1146,7 @@ class DockerEventMonitor:
         )
         if not sent:
             # Lost to a Telegram outage: let the reconcile pass try again.
-            self._unhealthy_alerted.pop(container_name, None)
-            self._unhealthy_pending[container_name] = cid
+            self._requeue_unhealthy(container_name, cid)
             return False
         return True
 

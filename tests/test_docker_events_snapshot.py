@@ -130,6 +130,58 @@ async def test_a_failed_send_does_not_overwrite_a_replacement_seen_meanwhile(
         assert monitor._unhealthy_pending == {}
         assert _saved_ids(path) == {"sonarr": "bbb222"}
 
+
+@pytest.mark.parametrize("replacement_state", ["pending", "announced"])
+@pytest.mark.parametrize("outcome", ["send_failed", "gave_up_unsent", "skipped"])
+async def test_a_resolved_attempt_does_not_overwrite_a_replacement_seen_meanwhile(
+    tmp_path, outcome, replacement_state,
+):
+    """Same race as above, but A's attempt returns instead of raising.
+
+    A lost send and an unsent give-up put the name back as owed; a skip drops
+    it. Each must touch only A's own entries: B, held or announced by a
+    reconnect during the await, stays exactly as the reconnect left it.
+    """
+    path = tmp_path / "unhealthy_alerted.json"
+    monitor, _, _, fake, _ = _monitor(tmp_path, alerted_path=str(path))
+    fake.put("sonarr", health="unhealthy", cid="aaa111")
+
+    def reconnect_finds_b() -> None:
+        monitor._unhealthy_alerted.pop("sonarr", None)
+        if replacement_state == "pending":
+            monitor._unhealthy_pending["sonarr"] = "bbb222"
+        else:
+            monitor._unhealthy_alerted["sonarr"] = "bbb222"
+
+    if outcome == "send_failed":
+        async def send(**_: Any) -> bool:
+            reconnect_finds_b()
+            return False
+
+        monitor.alert_manager = MagicMock()
+        monitor.alert_manager.send_health_alert = AsyncMock(side_effect=send)
+    else:
+        async def heal(name: str, notify: bool = True) -> str:
+            reconnect_finds_b()
+            return "gave_up" if outcome == "gave_up_unsent" else "skipped"
+
+        healer = MagicMock()
+        healer.is_enabled.return_value = True
+        healer.heal = AsyncMock(side_effect=heal)
+        healer.give_up_announced.return_value = False
+        monitor.set_auto_healer(healer)
+
+    await monitor._handle_health_event(_health("sonarr", "unhealthy", "aaa111"))
+
+    if replacement_state == "pending":
+        assert monitor._unhealthy_pending == {"sonarr": "bbb222"}
+        assert "sonarr" not in monitor._unhealthy_alerted
+    else:
+        assert monitor._unhealthy_alerted == {"sonarr": "bbb222"}
+        assert monitor._unhealthy_pending == {}
+        assert _saved_ids(path) == {"sonarr": "bbb222"}
+
+
 # -- F3. A health event queued before a reconnect is stale after it -----------------
 
 
