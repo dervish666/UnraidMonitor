@@ -2,7 +2,7 @@
 
 All notable changes to UnraidMonitor will be documented in this file.
 
-## [Unreleased]
+## [0.24.0] - 2026-11-30
 
 ### Added
 - **Quiet delivery and optional quiet hours.** Every proactive message now picks how loudly it arrives. Good news and routine updates arrive silently: recoveries, 6-hour reminders, the image-update digest, parity progress, auto-heal restarts that worked, mute expiry and the startup message. A new `quiet_hours` section (off by default) makes everything else silent between `start` and `end` in the bot's timezone, except urgent alerts: crashes and restart loops, disk faults, the UPS on battery, battery low or forced shutdown, critical memory, the Unraid API going down, Unraid notifications of ALERT importance and an auto-heal that gave up. Nothing is held back or delayed, so a silent alert is still in the chat when you look. /health shows the window and whether it is on now.
