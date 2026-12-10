@@ -34,7 +34,7 @@ dependencies = [
     # responses. docker-py talks only to the local daemon over a unix
     # socket, with no proxy and no compression. Floored for the same reason.
     "urllib3>=2.8.0",
-    "python-dotenv>=1.0.0,<2.0.0",
+    "python-dotenv>=1.2.4,<2.0.0",
 ]
 
 [project.optional-dependencies]
