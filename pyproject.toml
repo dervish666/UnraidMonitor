@@ -40,7 +40,7 @@ dependencies = [
 [project.optional-dependencies]
 ai = [
     "anthropic>=0.40.0,<1.0.0",
-    "openai>=2.0.0,<3.0.0",
+    "openai>=3.65.0,<4.0.0",
     # anyio arrives under both SDKs via httpx -> httpcore, which wraps TLS
     # with anyio's TLSStream. CVE-2026-63374 is an IDNA 2003 host encoding
     # flaw in exactly that call, so an Ollama host with a non-ASCII domain
@@ -72,7 +72,7 @@ dev = [
     "mypy>=1.20",
     "pip-audit>=2.7",
     "anthropic>=0.40.0,<1.0.0",
-    "openai>=2.0.0,<3.0.0",
+    "openai>=3.65.0,<4.0.0",
 ]
 
 [tool.pytest.ini_options]
