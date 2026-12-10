@@ -644,9 +644,9 @@ multidict==6.9.1 \
     #   aiohttp
     #   unraid-monitor-bot
     #   yarl
-openai==2.37.0 \
-    --hash=sha256:814633888b8f3b1ffd6615697c6e4ef93632d08b7c2e28c8c5ef3556e5a10107 \
-    --hash=sha256:f4bc562cc5f3a43d40d678105572d9d44765f6e0f50c125f63055419b72f4bd9
+openai==3.65.0 \
+    --hash=sha256:953c1ec4eb649e41f34fce91cba613b92179bcd2d2eda63cf039f6697ac1215c \
+    --hash=sha256:aa1549ac5fca834d2dce3d03974d11d4592b683dc458fb7a122806cc0d466144
     # via unraid-monitor-bot
 propcache==0.4.1 \
     --hash=sha256:0013cb6f8dde4b2a2f66903b8ba740bdfe378c943c4377a200551ceb27f379e4 \
