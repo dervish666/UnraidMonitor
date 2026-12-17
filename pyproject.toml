@@ -28,7 +28,7 @@ dependencies = [
     # reference leak in the C items-view `|` and `-` operators; neither the
     # bot nor aiohttp, aiogram or yarl calls them. Floored so CI pip-audit
     # stays clean with no ignores.
-    "multidict>=6.9.1",
+    "multidict>=7.2.1",
     # urllib3 arrives under docker via requests. PYSEC-2026-4175 needs an
     # HTTPS proxy; 4176 and 4177 need a hostile server streaming chunked
     # responses. docker-py talks only to the local daemon over a unix
