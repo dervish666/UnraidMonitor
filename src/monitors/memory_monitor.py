@@ -869,7 +869,7 @@ class MemoryMonitor:
         tap answered first, or memory is too high and the question stays open.
         """
         async with self._kill_lock:
-            if name not in self._killed_containers:
+            if name not in self._killed_containers or self.restart_pressure() is not None:
                 return None
             # Before the start, which takes seconds: a No in that time used to
             # be told "It will stay stopped".
@@ -877,7 +877,7 @@ class MemoryMonitor:
 
         def _do_start() -> bool:
             container = self._docker.containers.get(name)
-            # Read last: a slow Telegram or Docker leaves time for it to climb.
+            # Read again: a slow Docker leaves time for it to climb.
             if self.restart_pressure() is not None:
                 return False
             container.start()

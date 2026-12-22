@@ -103,6 +103,24 @@ async def test_a_new_container_is_known_from_its_health_event(tmp_path, monkeypa
     assert len(bot.texts) == 1
 
 
+@pytest.mark.parametrize("cid,alerts", [("one", 0), ("another", 1)])
+async def test_a_container_that_stopped_is_not_announced_when_its_inspect_fails(
+    tmp_path, monkeypatch, cid, alerts,
+):
+    monkeypatch.chdir(tmp_path)
+    monitor, bot, mutes = _docker_monitor(tmp_path, [])
+    monitor._client.containers.get.side_effect = docker.errors.APIError("busy")
+    mutes.add_mute("app", timedelta(minutes=5))
+    await _run_events(monitor, [_lifecycle("app", "die", "one")])
+    assert monitor.state_manager.get("app") is None, "an exit makes no container known"
+    await _run_events(monitor, [
+        _lifecycle("app", "health_status: unhealthy", "one"), _lifecycle("app", "die", cid),
+    ])
+    mutes.remove_mute("app")
+    await monitor._reconcile_unhealthy()
+    assert len(bot.texts) == alerts
+
+
 @pytest.mark.parametrize("renamed,status", [(True, "running"), (False, "running"), (False, "exited")])
 async def test_a_muted_alert_survives_failed_inspects(tmp_path, monkeypatch, renamed, status):
     """It was dropped for the "healthy" the state still had."""
@@ -165,7 +183,7 @@ async def test_no_while_yes_is_starting_the_container_promises_nothing():
     assert "question is closed" in again.answer.await_args.args[0]
 
 
-@pytest.mark.parametrize("slow", ["telegram", "docker"])
+@pytest.mark.parametrize("slow", ["telegram", "docker", "telegram, then docker fails"])
 async def test_yes_starts_nothing_when_memory_climbs_on_the_way(slow):
     host = Host("a")
     await host.at(97)
@@ -183,7 +201,9 @@ async def test_yes_starts_nothing_when_memory_climbs_on_the_way(slow):
 
     if slow == "docker":
         host.monitor._docker.containers.get.side_effect = slow_get
-    answer = AsyncMock(side_effect=climb if slow == "telegram" else None)
+    elif slow != "telegram":
+        host.monitor._docker.containers.get.side_effect = RuntimeError("busy")
+    answer = AsyncMock(side_effect=climb if slow != "docker" else None)
     message = MagicMock(spec=Message, edit_text=AsyncMock(), answer=AsyncMock())
     tap = SimpleNamespace(data="mem_restart_yes:a", answer=answer, message=message)
     await mem_restart_yes_callback(host.monitor)(tap)

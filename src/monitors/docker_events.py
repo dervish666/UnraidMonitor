@@ -939,21 +939,24 @@ class DockerEventMonitor:
             logger.warning(f"Container {container_name} not found after event")
         except Exception as e:
             logger.error(f"Error handling event for {container_name}: {e}")
-            self._note_event_health(event)
+            self._note_event(event)
         return False
 
-    def _note_event_health(self, event: dict[str, Any]) -> None:
-        """Take a container's health from the event itself when its inspect failed.
+    def _note_event(self, event: dict[str, Any]) -> None:
+        """Take health, or an exit, from the event itself when its inspect failed.
 
-        The reconcile pass believes the state, so a stale "healthy" dropped the
-        alert it was holding. Docker checks the health of running containers only.
+        The reconcile pass believes the state: a stale "healthy" dropped the
+        alert it was holding, and a stale "running" sends one for a stopped
+        container. Docker checks the health of running containers only.
         """
         action, detail = split_event_action(event.get("Action", ""))
-        if action != "health_status":
+        if action not in ("health_status", "die"):
             return
         attributes = event.get("Actor", {}).get("Attributes", {})
         name, cid = attributes.get("name", ""), event_container_id(event)
         info = self.state_manager.get(name)
+        if info is None and action == "die":
+            return
         if info is None:
             # A new container none of whose inspects has worked yet.
             info = ContainerInfo(
@@ -962,7 +965,10 @@ class DockerEventMonitor:
             )
         elif cid and info.container_id and info.container_id != cid:
             return
-        self.state_manager.update(replace(info, status="running", health=detail))
+        if action == "die":
+            self.state_manager.update(replace(info, status="exited"))
+        else:
+            self.state_manager.update(replace(info, status="running", health=detail))
 
     async def _handle_crash_event(self, event: dict[str, Any]) -> None:
         """Handle a container crash event and send alert if appropriate."""
