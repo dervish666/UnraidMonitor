@@ -129,15 +129,17 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
         r"(?:\"(?:[^\"\\\n]|\\.)+\"?|'(?:[^'\\\n]|\\.)+'?|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"
     ), _redact_key_value),
     # A key in URL userinfo with no password (Sentry DSN style: https://KEY@host)
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]{6,}@"), r"\1***@"),
-    # Basic auth in URLs
-    (re.compile(r"://[^:]+:[^@]+@"), "://***:***@"),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^/\s:@]{6,256}@"), r"\1***@"),
+    # Basic auth in URLs. Within one word: across spaces and lines it ran from
+    # a plain URL to the next "@" anywhere below, deleting the log between,
+    # and a long log with no "@" took seconds.
+    (re.compile(r"://[^:\s/@]{0,256}:[^@\s]{1,256}@"), "://***:***@"),
     # Connection strings (database URLs)
     (re.compile(r"(?i)(mysql|postgres|postgresql|mongodb|redis|amqp)://[^\s]+"), r"\1://***REDACTED***"),
     # Generic hex tokens (32+ chars, likely secrets)
     (re.compile(r"\b[a-fA-F0-9]{32,}\b"), "***HEX_REDACTED***"),
     # JWT tokens (three base64 segments separated by dots)
-    (re.compile(r"eyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*"), "***JWT_REDACTED***"),
+    (re.compile(r"eyJ[a-zA-Z0-9_-]{0,2048}\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*"), "***JWT_REDACTED***"),
 ]
 
 
@@ -150,19 +152,34 @@ def redact_secrets(text: str) -> str:
     return text
 
 
-def sanitize_logs_for_display(logs: str) -> str:
-    """Remove potentially sensitive data from logs before display.
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])")
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
-    This helps prevent accidental exposure of secrets, tokens, and credentials
-    that may appear in container logs.
 
-    Args:
-        logs: Raw log text.
+def display_log_tail(logs: str, lines: int, max_chars: int, cut_mark: str = "…") -> str:
+    """The last *lines* of a log, safe to show in chat. Every log view uses it.
 
-    Returns:
-        Logs with sensitive data redacted.
+    Escape sequences and control characters go first, so a colour code in
+    the middle of ``password=...`` cannot hide it from the redaction. Then
+    credentials are redacted over the whole text before anything is cut, so
+    a cut can never leave half a secret the patterns no longer recognise.
+
+    *cut_mark* opens a tail that had to lose characters as well as lines.
+    *max_chars* counts as Telegram does, in UTF-16 units: an emoji is two.
     """
-    return redact_secrets(logs)
+    text = _ANSI_ESCAPE.sub("", logs)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _CONTROL_CHARS.sub("", text)
+    text = redact_secrets(text)
+    kept = text.split("\n")
+    while kept and not kept[-1].strip():
+        kept.pop()
+    tail = "\n".join(kept[-lines:]) if lines > 0 else ""
+    units = tail.encode("utf-16-le", "replace")
+    if len(units) > max_chars * 2:
+        keep = max(1, max_chars - len(cut_mark))
+        tail = cut_mark + units[-keep * 2:].decode("utf-16-le", "ignore")
+    return tail
 
 
 def sanitize_container_name(name: str) -> str:

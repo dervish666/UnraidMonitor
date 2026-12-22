@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 import docker
+from docker.errors import InvalidVersion
 
 
 class DockerClientLike(Protocol):
@@ -33,6 +34,48 @@ class DockerClientLike(Protocol):
     def networks(self) -> Any: ...
 
     def info(self) -> Any: ...
+
+
+def running_containers(client: DockerClientLike) -> dict[str, Any]:
+    """Every running container by name, for one Docker call. Blocking.
+
+    A plain ``containers.list()`` inspects each container it finds, one
+    request apiece. The sparse list carries the ID and the names, which is all
+    a caller needs to read stats; ``.name`` is None on those objects, so use
+    the keys.
+    """
+    listed = client.containers.list(filters={"status": "running"}, sparse=True)
+    return {name: c for c in listed if (name := _listed_name(c))}
+
+
+def all_container_names(client: DockerClientLike) -> set[str]:
+    """Names of every container, stopped ones included, for one call. Blocking."""
+    listed = client.containers.list(all=True, sparse=True)
+    return {name for c in listed if (name := _listed_name(c))}
+
+
+def _listed_name(container: Any) -> str:
+    names = container.attrs.get("Names") if isinstance(container.attrs, dict) else None
+    if not names:
+        return container.name or ""
+    # Links add "/other/alias" entries; the container's own name has the one
+    # leading slash.
+    own: str = next((n for n in names if n.count("/") == 1), names[0])
+    return own.lstrip("/")
+
+
+def memory_stats(container: Any) -> dict[str, Any]:
+    """One stats reading, good for memory only. Blocking.
+
+    Docker takes over a second for a normal reading because it samples twice
+    to work out CPU. ``one_shot`` skips that. API versions below 1.41 do not
+    have it.
+    """
+    try:
+        stats: dict[str, Any] = container.stats(stream=False, one_shot=True)
+    except InvalidVersion:
+        stats = container.stats(stream=False)
+    return stats
 
 
 class SharedDockerClient:

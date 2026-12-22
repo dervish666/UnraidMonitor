@@ -576,6 +576,7 @@ def register_commands(
     log_watch: "LogWatchControl | None" = None,
     new_container_prompter: "NewContainerPrompter | None" = None,
     heal_offer: "HealOffer | None" = None,
+    cpu_cores: int | None = None,
 ) -> tuple[ContainerController | None, DiagnosticService | None]:
     """Register all command handlers.
 
@@ -684,7 +685,8 @@ def register_commands(
             )
 
         if resource_config is not None:
-            cpu_cores = host_cpu_cores(docker_client)
+            if cpu_cores is None:
+                cpu_cores = host_cpu_cores(docker_client)
             dp.callback_query.register(raise_limit_callback(resource_config, cpu_cores, state), F.data.startswith("res_limit:"))
             dp.callback_query.register(set_limit_callback(resource_config, state), F.data.startswith("res_set:"))
 

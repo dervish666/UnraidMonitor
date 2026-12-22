@@ -61,8 +61,10 @@ class CrashTracker:
         """Remove entries for containers with no recent activity."""
         now = datetime.now()
         stale_cutoff = now - timedelta(hours=24)
+        loop_cutoff = now - timedelta(seconds=self.LOOP_WINDOW_SECONDS)
         for name in list(self._crashes):
-            if not self._crashes[name]:
+            # Trimmed only on the next crash, so a list never empties itself.
+            if not any(t > loop_cutoff for t in self._crashes[name]):
                 del self._crashes[name]
         for d in (self._last_escalation, self._last_recovery_alert):
             for name in [k for k, v in d.items() if v < stale_cutoff]:
@@ -422,7 +424,9 @@ class DockerEventMonitor:
             self.poll_health.failed(e)
             raise
         try:
-            containers = client.containers.list(all=True)
+            # ignore_removed: one container removed mid-list (a compose
+            # recreate) must not fail the whole connect.
+            containers = client.containers.list(all=True, ignore_removed=True)
             # Every Docker call (one image lookup per container) happens
             # here, before anything changes: a list that fails halfway must
             # not leave a partial state at boot or strip one on a reconnect.
@@ -580,6 +584,10 @@ class DockerEventMonitor:
                 # If we exit normally (stop was called), break
                 if not self._running:
                     break
+                # The daemon ended the stream without an error, as it does when
+                # it shuts down in good order. Events until the next stream are
+                # lost, so go through the reconnect, which reloads the list.
+                raise ConnectionError("Docker closed the event stream")
 
             except Exception as e:
                 if not self._running:
@@ -1057,6 +1065,13 @@ class DockerEventMonitor:
             self._recovery_pending.pop(container_name, None)
             self._crash_announced.discard(container_name)
             self._crash_tracker.record_recovery_alert(container_name)
+            if self.rate_limiter:
+                # The user was just told it is running. The next crash is news,
+                # not a repeat: left on, the first crash's cooldown hid it and
+                # "recovered" stood as the last word on a dead container. A
+                # loop still cannot spam, since only the first crash in the
+                # loop window earns a recovery.
+                self.rate_limiter.cancel_alert(f"{container_name}:crash", 0)
             return True
         logger.warning(f"Recovery alert for {container_name} not delivered; will retry")
         self._hold_recovery(container_name)

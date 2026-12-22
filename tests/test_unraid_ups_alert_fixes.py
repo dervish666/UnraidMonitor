@@ -447,7 +447,7 @@ async def test_top_memory_names_are_escaped():
                        memory_bytes=1024**3, memory_limit=8 * 1024**3),
     ]
     resources = MagicMock()
-    resources.get_all_stats = AsyncMock(return_value=stats)
+    resources.get_memory_usage = AsyncMock(return_value=stats)
     bot = _Bot()
     await _handler(bot, resource_monitor=resources)(
         "Memory critical (95%)", "body", "server", kind=ALERT_KIND_MEMORY,

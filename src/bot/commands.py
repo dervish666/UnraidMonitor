@@ -11,7 +11,7 @@ from src.constants import STATUS_DRILL_DOWN_MAX
 from src.utils.formatting import (
     escape_markdown, fit_callback, format_bytes, format_uptime, resolve_cut_name, safe_edit, safe_reply,
 )
-from src.utils.sanitize import sanitize_logs_for_display
+from src.utils.sanitize import display_log_tail
 from src.alerts.loudness import bot_timezone
 from src.alerts.severity import bold_markdown
 from src.bot.control_commands import resolve_container
@@ -491,20 +491,13 @@ def logs_command(
             log_bytes = await asyncio.to_thread(docker_container.logs, tail=lines, timestamps=False)
             log_text = log_bytes.decode("utf-8", errors="replace")
 
-            # Account for header/footer when truncating to stay under Telegram 4096 char limit
+            # The header and footer count towards Telegram's 4096 limit too.
             header = f"📋 {bold_markdown(f'Logs: {container.name}')} (last {lines} lines)\n\n```\n"
             footer = "\n```"
             available = max_chars - len(header) - len(footer)
 
-            # Truncate if too long for Telegram
-            if len(log_text) > available:
-                log_text = log_text[-available:]
-                log_text = "...(truncated)\n" + log_text
-
-            # Sanitize to remove sensitive data before display
-            log_text = sanitize_logs_for_display(log_text)
-
-            response = f"{header}{log_text}{footer}"
+            log_text = display_log_tail(log_text, lines, available, cut_mark="…(truncated)\n")
+            response = f"{header}{log_text or '(nothing logged)'}{footer}"
             await safe_reply(message, response)
 
         except docker.errors.NotFound:

@@ -124,8 +124,8 @@ class TestRestartCallback:
         mock_callback.answer.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_restart_partial_match(self, state, mock_callback):
-        """Test restart with partial container name match."""
+    async def test_restart_needs_the_exact_name(self, state, mock_callback):
+        """A button carries a whole name; "rad" must not reach radarr."""
         controller = MagicMock()
         controller.is_protected = MagicMock(return_value=False)
         controller.restart = AsyncMock(return_value="✅ Restarted radarr")
@@ -135,10 +135,9 @@ class TestRestartCallback:
 
         await handler(mock_callback)
 
-        # Should find radarr via partial match, then confirm before restarting
         controller.restart.assert_not_called()
-        buttons = mock_callback.message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0]
-        assert buttons[0].callback_data == "ctrl_confirm:restart:radarr"
+        mock_callback.message.answer.assert_not_called()
+        mock_callback.answer.assert_called_once_with("Container 'rad' not found")
 
 
 class TestLogsCallback:
@@ -179,6 +178,7 @@ class TestLogsCallback:
 
         response = mock_callback.message.answer.call_args[0][0]
         assert "truncated" in response
+        assert len(response) <= 100
 
     @pytest.mark.asyncio
     async def test_logs_container_not_found_in_state(self, state, mock_callback):

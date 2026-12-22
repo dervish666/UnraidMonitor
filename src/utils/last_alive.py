@@ -11,8 +11,10 @@ until its alert is delivered, so a restart during the grace period does not
 lose it, and a delivered one is never repeated.
 """
 
+import asyncio
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -143,6 +145,7 @@ class LastAlive:
         self._last_write: float | None = None
         self._write_failing = False
         self._armed = False
+        self._write_lock = threading.Lock()
         self.started_at = clock()
 
         data = load_json(path, dict, label=os.path.basename(path)) or {}
@@ -226,7 +229,8 @@ class LastAlive:
             return
         if self._last_write is not None and time.monotonic() - self._last_write < self._write_every:
             return
-        self.write()
+        # It fsyncs, and a data folder on a spinning array can take a while.
+        await asyncio.to_thread(self.write)
 
     def write_on_exit(self) -> None:
         """A clean stop dates the record exactly, keeping the last container list.
@@ -239,7 +243,15 @@ class LastAlive:
             self.write(refresh_containers=False)
 
     def write(self, refresh_containers: bool = True) -> bool:
-        """Write the record now (armed or not). True when it reached the disk."""
+        """Write the record now (armed or not). True when it reached the disk.
+
+        Locked from reading the state to the rename, so a beat on a thread
+        cannot put back a census the event loop just closed.
+        """
+        with self._write_lock:
+            return self._write_locked(refresh_containers)
+
+    def _write_locked(self, refresh_containers: bool) -> bool:
         if refresh_containers and self._running is not None:
             try:
                 names = self._running()
@@ -281,8 +293,6 @@ async def fetch_boot_time(client: Any, timeout: float) -> datetime | None:
     Only asked while the client is connected; a slow or failed answer is
     logged and costs the startup message nothing but the boot clause.
     """
-    import asyncio
-
     if client is None or not getattr(client, "is_connected", False):
         return None
     try:

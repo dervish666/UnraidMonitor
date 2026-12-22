@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -2258,8 +2258,8 @@ dev = [
 requires-dist = [
     { name = "aiogram", specifier = ">=3.30.0,<4.0.0" },
     { name = "aiohttp", specifier = ">=3.14.4,<4.0.0" },
-    { name = "anthropic", marker = "extra == 'ai'", specifier = ">=0.40.0,<1.0.0" },
-    { name = "anthropic", marker = "extra == 'dev'", specifier = ">=0.40.0,<1.0.0" },
+    { name = "anthropic", marker = "extra == 'ai'", specifier = ">=0.100.0,<1.0.0" },
+    { name = "anthropic", marker = "extra == 'dev'", specifier = ">=0.100.0,<1.0.0" },
     { name = "anyio", marker = "extra == 'ai'", specifier = ">=4.14.2" },
     { name = "certifi", specifier = ">=2026.10.19" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=50.0.0" },

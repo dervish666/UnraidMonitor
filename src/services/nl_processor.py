@@ -352,9 +352,20 @@ class NLProcessor:
             if not response.tool_calls:
                 break
 
+            # Lookups change nothing, so they run together. Actions stay in
+            # order below: only the first may reach a confirmation.
+            # Keyed by position: local models may send no usable call IDs.
+            calls = response.tool_calls
+            lookups = [i for i, tc in enumerate(calls) if tc.name not in ACTION_TOOLS]
+            found = dict(zip(lookups, await asyncio.gather(
+                *(self._executor.execute(calls[i].name, calls[i].input) for i in lookups)
+            )))
+
             tool_results = []
-            for tc in response.tool_calls:
-                if tc.name in ACTION_TOOLS and pending_action is not None:
+            for i, tc in enumerate(calls):
+                if i in found:
+                    result = found[i]
+                elif pending_action is not None:
                     # One action per message: the confirmation can only name
                     # one thing, so a second request is refused, not queued.
                     result = (

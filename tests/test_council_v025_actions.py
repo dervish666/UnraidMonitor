@@ -1,6 +1,7 @@
 """Council round 1 (v0.25): memory actions, /pull, redaction and what the user is told."""
 
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from threading import Event
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from aiogram.types import Message
 
 from src.alerts.manager import AlertManager
 from src.alerts.mute_manager import MuteManager
-from src.bot.alert_callbacks import mem_kill_callback
+from src.bot.alert_callbacks import logs_callback, mem_kill_callback
 from src.bot.commands import format_container_details, logs_command
 from src.bot.control_commands import create_ctrl_confirm_callback
 from src.bot.ignore_command import IgnoreSelectionState, ignore_done_callback
@@ -28,7 +29,7 @@ from src.monitors.memory_monitor import MemoryMonitor, MemoryState
 from src.state import ContainerStateManager
 from src.utils.formatting import fit_callback, keyed_callback
 from src.utils.restart_guard import hold_restart, wait_until_safe
-from src.utils.sanitize import redact_secrets
+from src.utils.sanitize import display_log_tail, redact_secrets
 from tests.test_pull_recreate_safety import FakeDocker, _attrs, _controller
 
 
@@ -144,6 +145,7 @@ async def test_a_lost_restart_question_is_asked_again():
     monitor, _ = _memory(bot)
     monitor._state = MemoryState.RECOVERING
     monitor._killed_containers = ["app"]
+    monitor._docker.containers.list.return_value = []
     monitor.get_memory_percent = lambda: 50
     await monitor._check_memory()
     bot.send_message = AsyncMock()
@@ -354,3 +356,160 @@ async def test_ignore_similar_answers_the_tap_before_the_model_runs():
     await ignore_similar_callback(MagicMock(), analyzer, recent)(callback)
     assert order == ["answer", "model"], "answered once, first"
     callback.message.answer.assert_awaited_once()
+
+
+# --- Memory pressure, second pass ----------------------------------------------
+
+
+async def test_docker_not_answering_at_critical_memory_still_alerts_then_acts():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, target = _memory(bot)
+    monitor.get_memory_percent = lambda: 99
+    listing = monitor._docker.containers.list
+    listing.side_effect = RuntimeError("docker is busy")
+    await monitor._check_memory()
+    await monitor._check_memory()
+    assert len(_texts(bot)) == 2, "told once, in each of the two chats"
+    assert "Docker did not answer" in _texts(bot)[0]
+    listing.side_effect = None
+    await monitor._check_memory()
+    assert monitor.get_pending_kill() == "app"
+
+
+async def test_docker_not_answering_at_a_memory_warning_still_alerts():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, _ = _memory(bot)
+    monitor.get_memory_percent = lambda: monitor._config.warning_threshold
+    monitor._docker.containers.list.side_effect = RuntimeError("docker is busy")
+    await monitor._check_memory()
+    assert "Docker did not answer" in _texts(bot)[0]
+
+
+async def test_an_ignored_restart_question_does_not_silence_the_next_event():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, target = _memory(bot)
+    monitor._state = MemoryState.RECOVERING
+    monitor._killed_containers = ["app"]
+    monitor._docker.containers.list.return_value = []
+    monitor.get_memory_percent = lambda: 50
+    await monitor._check_memory()
+    assert not monitor.pressure_active
+    assert monitor.killed_containers == ["app"], "the question can still be answered"
+    # Someone starts it by hand, and memory fills up again.
+    monitor._docker.containers.list.return_value = [target]
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    assert monitor.get_pending_kill() == "app"
+
+
+async def test_an_old_restart_answer_does_not_reset_a_running_countdown():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, _ = _memory(bot)
+    monitor._killed_containers = ["other"]
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    await monitor.decline_restart("other")
+    assert monitor._state == MemoryState.CRITICAL
+
+
+async def test_memory_that_recovers_during_the_countdown_stops_nothing():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, target = _memory(bot)
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    monitor.get_memory_percent = lambda: 70
+    assert not await monitor._execute_kill_countdown()
+    target.stop.assert_not_called()
+
+
+async def test_a_cancel_that_lands_as_the_countdown_expires_wins():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, target = _memory(bot)
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    async with monitor._kill_lock:
+        countdown = asyncio.create_task(monitor._execute_kill_countdown())
+        await asyncio.sleep(0)
+    event = monitor._kill_cancel_event
+    # The wait times out, then blocks on this lock while the cancel arrives.
+    await asyncio.sleep(0)
+    await monitor._kill_lock.acquire()
+    await asyncio.sleep(0.05)
+    event.set()
+    monitor._kill_lock.release()
+    assert not await countdown
+    target.stop.assert_not_called()
+
+
+# --- Logs and buttons ----------------------------------------------------------
+
+
+def _log_docker(text: str) -> MagicMock:
+    docker = MagicMock()
+    docker.containers.get.return_value.logs.return_value = text.encode()
+    return docker
+
+
+# Long enough to be cut in the middle of the password's own line.
+_LEAKY = "start\ndb password=" + "hunter2secret" * 3 + " " + "x" * 3_930 + "\nend 🎬"
+
+
+async def test_neither_log_view_shows_half_a_secret():
+    state = ContainerStateManager()
+    state.update(_info("plex"))
+    message = _message("/logs plex")
+    await logs_command(state, _log_docker(_LEAKY))(message)
+    tap = _tap("logs:plex:50")
+    await logs_callback(state, _log_docker(_LEAKY))(tap)
+    for answer in (message.answer, tap.message.answer):
+        shown = answer.await_args.args[0]
+        assert "secret" not in shown
+        assert "end 🎬" in shown
+        assert len(shown.encode("utf-16-le")) // 2 <= 4096
+
+
+@pytest.mark.parametrize("cut", range(3_900, 4_000, 7))
+async def test_the_cut_never_exposes_the_tail_of_a_password(cut):
+    text = "password=" + "hunter2secret" * 3 + " " + "x" * cut
+    assert "secret" not in display_log_tail(text, 50, 3_960)
+
+
+async def test_a_log_of_emoji_fits_telegrams_own_count():
+    tail = display_log_tail("🎬" * 5_000, 50, 4_000, cut_mark="…(truncated)\n")
+    assert len(tail.encode("utf-16-le")) // 2 <= 4_000
+
+
+def test_a_plain_url_does_not_swallow_the_log_after_it():
+    text = "listening on http://0.0.0.0:8080\nERROR disk full\nmail to admin@example.com"
+    assert redact_secrets(text) == text
+
+
+@pytest.mark.parametrize("url", ["http://sam:pa55@nas/", "postgres://u:p/a@db", "x://:onlypass@h"])
+def test_url_passwords_are_still_redacted(url):
+    redacted = redact_secrets(url)
+    assert not any(secret in redacted for secret in ("pa55", "p/a", "onlypass"))
+
+
+@pytest.mark.parametrize("unit", ["://a:", "a.", "eyJ", "http://h:1 ", "password.", "://", "x://aaaaaaa"])
+def test_redaction_stays_fast_on_hostile_logs(unit):
+    text = unit * (200_000 // len(unit))
+    started = time.perf_counter()
+    redact_secrets(text)
+    assert time.perf_counter() - started < 5
+
+
+async def test_a_button_for_a_removed_container_does_not_reach_a_similar_name():
+    state = ContainerStateManager()
+    state.update(_info("radarr-4k"))
+    docker = _log_docker("x")
+    tap = _tap("logs:radarr:50")
+    tap.answer = AsyncMock()
+    await logs_callback(state, docker)(tap)
+    docker.containers.get.assert_not_called()
+    assert "not found" in tap.answer.await_args.args[0]

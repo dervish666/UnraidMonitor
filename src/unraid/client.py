@@ -303,10 +303,11 @@ class UnraidClientWrapper:
                 self.last_error = None
                 return data
 
-        except aiohttp.ClientError as e:
-            # Mark disconnected so next call will try to reconnect
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            # aiohttp raises its total timeout as a bare TimeoutError, whose
+            # text is empty. Mark disconnected so the next call reconnects.
             self._mark_lost(session)
-            raise UnraidConnectionError(f"Connection failed: {e}")
+            raise UnraidConnectionError(f"Connection failed: {str(e) or 'timed out'}")
 
     async def get_system_metrics(self) -> dict[str, Any]:
         """Get system metrics (CPU, memory, temp, uptime).

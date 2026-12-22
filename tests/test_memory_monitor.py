@@ -205,14 +205,9 @@ class TestMemoryReporting:
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
         mems = {"bitmagnet": 500 * 1024**2, "obsidian": 1500 * 1024**2}
-        r1 = MagicMock()
-        r1.name = "bitmagnet"
-        r2 = MagicMock()
-        r2.name = "obsidian"
-        mock_docker_client.containers.list.return_value = [r1, r2]
-        mock_docker_client.containers.get.side_effect = (
-            lambda name: self._running_container(name, mems[name])
-        )
+        mock_docker_client.containers.list.return_value = [
+            self._running_container(name, size) for name, size in mems.items()
+        ]
 
         monitor = MemoryMonitor(
             docker_client=mock_docker_client,
@@ -240,7 +235,7 @@ class TestMemoryReporting:
             stats_timeout=0.01,
         )
 
-        async def slow(_name: str) -> int:
+        async def slow(_name: str, _listed: object = None) -> int:
             await asyncio.sleep(1)
             return 123
 
@@ -408,18 +403,10 @@ class TestStateMachine:
         mock_psutil.virtual_memory.return_value = MagicMock(percent=96.0)
         running = MagicMock()
         running.name = "bitmagnet"
+        running.stats.return_value = {
+            "memory_stats": {"usage": 700 * 1024**2, "limit": 8 * 1024**3, "stats": {"cache": 0}}
+        }
         mock_docker_client.containers.list.return_value = [running]
-
-        def _get(name: str) -> MagicMock:
-            c = MagicMock()
-            c.name = name
-            c.status = "running"
-            c.stats.return_value = {
-                "memory_stats": {"usage": 700 * 1024**2, "limit": 8 * 1024**3, "stats": {"cache": 0}}
-            }
-            return c
-
-        mock_docker_client.containers.get.side_effect = _get
 
         monitor = MemoryMonitor(
             docker_client=mock_docker_client,
@@ -633,10 +620,11 @@ class TestKillCountdown:
 
 class TestKilledContainersClearOnRecovery:
     @pytest.mark.asyncio
-    async def test_killed_containers_cleared_on_normal_recovery(
+    async def test_a_container_stopped_by_button_is_offered_back_once_memory_is_safe(
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
-        """Killed containers list should be cleared when state returns to NORMAL."""
+        """Stop pressed on a warning: the list was cleared and nobody was asked."""
+        mock_docker_client.containers.list.return_value = []
         monitor = MemoryMonitor(
             docker_client=mock_docker_client,
             config=memory_config,
@@ -652,7 +640,8 @@ class TestKilledContainersClearOnRecovery:
             await monitor._check_memory()
 
         assert monitor._state == MemoryState.NORMAL
-        assert monitor._killed_containers == []
+        mock_on_ask_restart.assert_awaited_once_with("bitmagnet")
+        assert monitor._killed_containers == ["bitmagnet"], "kept so the answer still works"
 
 
 class TestRestartHandling:
@@ -801,15 +790,9 @@ class TestWarningAlertContent:
         return c
 
     def _docker_with(self, mock_docker_client, mems: dict) -> None:
-        containers = []
-        for name in mems:
-            c = MagicMock()
-            c.name = name
-            containers.append(c)
-        mock_docker_client.containers.list.return_value = containers
-        mock_docker_client.containers.get.side_effect = (
-            lambda name: self._running_container(name, mems[name])
-        )
+        mock_docker_client.containers.list.return_value = [
+            self._running_container(name, size) for name, size in mems.items()
+        ]
 
     @pytest.mark.asyncio
     @patch("src.monitors.memory_monitor.psutil")
@@ -879,7 +862,7 @@ class TestWarningAlertContent:
             stats_timeout=0.01,
         )
 
-        async def slow(_name: str) -> int:
+        async def slow(_name: str, _listed: object = None) -> int:
             await asyncio.sleep(1)
             return 123
 
@@ -1046,6 +1029,7 @@ class TestNoStuckStates:
         monitor = self._monitor(memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart)
         monitor._state = MemoryState.RECOVERING
         monitor._killed_containers = ["bitmagnet", "obsidian"]
+        mock_docker_client.containers.list.return_value = []
         monitor._restart_prompted = True
 
         await monitor.decline_restart("bitmagnet")

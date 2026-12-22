@@ -1,6 +1,7 @@
+import asyncio
 import logging
 import time
-from typing import Callable, Awaitable, Iterable, TYPE_CHECKING, cast
+from typing import Any, Callable, Awaitable, Iterable, TYPE_CHECKING, cast
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
@@ -11,6 +12,7 @@ from src.utils.formatting import (
     escape_markdown, extract_container_from_alert, format_uptime, safe_edit, safe_reply,
     strip_log_timestamps, truncate_message, resolve_cut_name,
 )
+from src.constants import IGNORE_ANALYSIS_CONCURRENCY
 from src.utils.sanitize import redact_secrets
 from src.alerts.severity import bold_markdown
 
@@ -317,19 +319,23 @@ def ignore_done_callback(
         # waiting, and answering it then raised after the ignores were saved.
         await callback.answer("Working out patterns…" if pattern_analyzer else None)
 
-        # Process each selected error (same logic as old ignore_selection_handler)
+        chosen = [errors[i] for i in sorted(selected)]
+        results: list[Any] = [None] * len(chosen)
+        if pattern_analyzer is not None:
+            # A few at a time: one after another, ten errors took a minute.
+            limit = asyncio.Semaphore(IGNORE_ANALYSIS_CONCURRENCY)
+
+            async def analyze(error: str) -> Any:
+                async with limit:
+                    return await pattern_analyzer.analyze_error(
+                        container=container, error_message=error, recent_logs=[],
+                    )
+
+            results = await asyncio.gather(*(analyze(error) for error in chosen))
+
         added: list[tuple[str, str]] = []
-        for i in sorted(selected):
-            error = errors[i]
-
-            # Try to analyze with pattern analyzer
-            if pattern_analyzer is not None:
-                result = await pattern_analyzer.analyze_error(
-                    container=container,
-                    error_message=error,
-                    recent_logs=[],
-                )
-
+        with ignore_manager.batch_updates():
+            for error, result in zip(chosen, results):
                 if result:
                     success, msg = ignore_manager.add_ignore_pattern(
                         container=container,
@@ -343,9 +349,9 @@ def ignore_done_callback(
                         logger.warning(f"Failed to add pattern for {container}: {msg}")
                     continue
 
-            # Fallback to simple substring
-            if ignore_manager.add_ignore(container, error):
-                added.append((error, ""))
+                # Fallback to simple substring
+                if ignore_manager.add_ignore(container, error):
+                    added.append((error, ""))
 
         if added:
             lines = [f"\u2705 {bold_markdown(f'Ignored for {container}:')}\n"]

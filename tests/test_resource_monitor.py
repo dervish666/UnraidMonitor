@@ -441,7 +441,9 @@ async def test_resource_monitor_get_all_stats_filters_running():
 
     assert len(stats) == 1
     assert stats[0].name == "plex"
-    mock_docker.containers.list.assert_called_once_with(filters={"status": "running"})
+    mock_docker.containers.list.assert_called_once_with(
+        filters={"status": "running"}, sparse=True,
+    )
 
 
 @pytest.mark.asyncio

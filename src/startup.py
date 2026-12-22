@@ -4,7 +4,6 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
-import anthropic
 from aiogram import Bot, Dispatcher
 
 from src.config import Settings, AppConfig, AIConfig
@@ -12,7 +11,7 @@ from src.state import ContainerStateManager
 from src.monitors.docker_events import DockerEventMonitor
 from src.monitors.log_watcher import LogWatcher
 from src.monitors.memory_monitor import MemoryMonitor
-from src.monitors.resource_monitor import ResourceMonitor
+from src.monitors.resource_monitor import ResourceMonitor, host_cpu_cores
 from src.alerts.loudness import Loudness, QuietHours, bot_timezone, set_quiet_hours
 from src.alerts.manager import ChatIdStore
 from src.alerts.rate_limiter import RateLimiter
@@ -50,6 +49,7 @@ from src.constants import (
     ANNOUNCED_VERSION_PATH,
     ANNOUNCED_NOTIFICATIONS_PATH,
     ANNOUNCED_UPDATES_PATH,
+    DEFAULT_OLLAMA_HOST,
     LLM_REQUEST_TIMEOUT_SECONDS,
     OLLAMA_REQUEST_TIMEOUT_SECONDS,
     MODEL_DISCOVERY_TIMEOUT_SECONDS,
@@ -93,9 +93,10 @@ async def _build_provider_registry(
     settings: Settings,
     ai_config: AIConfig,
 ) -> Any:
+    # The SDKs cost about 30 MB and 400 ms to import, so only the ones this
+    # setup uses are loaded.
     from src.services.llm.registry import ProviderRegistry
     from src.services.llm.ollama_provider import OllamaProvider
-    import openai as openai_sdk
 
     anthropic_client = None
     openai_client = None
@@ -103,20 +104,17 @@ async def _build_provider_registry(
     ollama_models: list[Any] = []
 
     if config.anthropic_api_key:
+        import anthropic
+
         anthropic_client = anthropic.AsyncAnthropic(
             api_key=config.anthropic_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS
         )
 
     if settings.openai_api_key:
-        openai_client = openai_sdk.AsyncOpenAI(
-            api_key=settings.openai_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS
-        )
+        import openai
 
-    if ai_config.ollama_host:
-        ollama_client = openai_sdk.AsyncOpenAI(
-            base_url=f"{ai_config.ollama_host}/v1",
-            api_key="ollama",
-            timeout=OLLAMA_REQUEST_TIMEOUT_SECONDS,
+        openai_client = openai.AsyncOpenAI(
+            api_key=settings.openai_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS
         )
 
     async def _discover_ollama() -> list[Any]:
@@ -138,6 +136,8 @@ async def _build_provider_registry(
     async def _discover_anthropic() -> list[str]:
         if anthropic_client is None:
             return []
+        import anthropic
+
         try:
             models_page = await asyncio.wait_for(
                 anthropic_client.models.list(limit=100),
@@ -165,6 +165,18 @@ async def _build_provider_registry(
     ollama_models, discovered_anthropic = await asyncio.gather(
         _discover_ollama(), _discover_anthropic(),
     )
+
+    # The host defaults to localhost, where most setups run nothing. Offered
+    # regardless, /model listed an Ollama with no models. A host the user
+    # typed in stays, since it may only be slow to start.
+    if ollama_models or (ai_config.ollama_host and ai_config.ollama_host != DEFAULT_OLLAMA_HOST):
+        import openai
+
+        ollama_client = openai.AsyncOpenAI(
+            base_url=f"{ai_config.ollama_host}/v1",
+            api_key="ollama",
+            timeout=OLLAMA_REQUEST_TIMEOUT_SECONDS,
+        )
 
     feature_models_raw = {
         "nl_processor": ai_config.nl_processor_model,
@@ -702,7 +714,7 @@ async def start_monitoring(
     )
 
     try:
-        log_watcher.connect()
+        await asyncio.to_thread(log_watcher.connect)
     except Exception as e:
         logger.warning(f"Log watcher will connect when Docker answers: {e}")
 
@@ -778,6 +790,8 @@ async def start_monitoring(
     # One object answers both "does the unhealthy alert offer Auto-heal this"
     # and "is its handler registered".
     heal_offer = HealOffer(config.auto_heal, config.protected_containers)
+    # A blocking Docker call, so made here off the event loop.
+    cpu_cores = await asyncio.to_thread(host_cpu_cores, monitor.shared_client)
     controller, diagnostic_service = register_commands(
         dp,
         state,
@@ -809,6 +823,7 @@ async def start_monitoring(
         log_watch=log_watch,
         new_container_prompter=new_container_prompter,
         heal_offer=heal_offer,
+        cpu_cores=cpu_cores,
     )
 
     if nl_processor and controller:

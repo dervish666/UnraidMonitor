@@ -121,6 +121,10 @@ UNRAID_UNAVAILABLE_AFTER_FAILURES = 3
 # CPU/memory) fire once per episode, remind at this interval while it lasts,
 # and say once when it ends. A 5-minute repeat was 288 messages a day.
 ALERT_REMINDER_SECONDS = 6 * 3600
+# Model calls at once when Ignore Similar works through several errors.
+IGNORE_ANALYSIS_CONCURRENCY = 4
+# A container stats reading this recent is reused by /resources and chat.
+RESOURCE_STATS_REUSE_SECONDS = 10
 # An episode ends only once the value is this fraction of its threshold or
 # lower, so a reading sitting on the line does not flap alert/recovered.
 EPISODE_RECOVERY_RATIO = 0.9

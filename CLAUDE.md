@@ -141,7 +141,7 @@ src/nut/client.py - Async NUT protocol client (written against the protocol, not
 src/nut/monitor.py - UpsMonitor poll loop, alert ladder, "unavailable is not healthy" state
 
 # Services
-src/services/docker_client.py - SharedDockerClient wrapper for reconnectable Docker access
+src/services/docker_client.py - SharedDockerClient wrapper for reconnectable Docker access; running_containers()/memory_stats() (one cheap call each)
 src/services/nl_processor.py - NLProcessor for Claude-powered natural language chat
 src/services/nl_tools.py - Tool definitions and executor for Claude tool use
 src/services/container_control.py - ContainerController for safe restart/stop/start/pull; PullTarget/pull_target() (the tag a container follows)
@@ -165,7 +165,7 @@ src/utils/last_alive.py - LastAlive (data/last_alive.json), OfflineGap, Census, 
 src/utils/poll_health.py - PollHealth/describe_poll: last success, failure streak and last error per monitor, rendered by /health
 src/utils/rate_limiter.py - PerUserRateLimiter for per-user API rate limiting
 src/utils/restart_guard.py - hold_restart()/wait_until_safe(): a restart or shutdown waits for a running /pull swap
-src/utils/sanitize.py - Prompt injection prevention, sensitive data redaction
+src/utils/sanitize.py - Prompt injection prevention, sensitive data redaction, display_log_tail() for every raw log view
 src/utils/telegram_format.py - markdown_to_telegram_html: escape-first rendering of LLM output for HTML parse mode
 src/utils/telegram_retry.py - Telegram API retry logic for rate limit handling
 src/utils/version_store.py - read/write data/announced_version.json for startup What's new gate (atomic)
@@ -249,7 +249,7 @@ Messages use Markdown parse mode. Use `safe_reply()` and `safe_edit()` from `src
 - **Protected containers** - Listed in `config.yaml`, cannot be controlled via Telegram
 - **Confirmation prompts** - Destructive actions (restart, stop, start, pull) require inline button confirmation (✅ Confirm / ❌ Cancel)
 - **Europe/London timezone** - Default for displayed timestamps and quiet hours (`TZ` env var; `bot_timezone()`)
-- **Prompt caching** - Anthropic API calls use `cache_control` on system prompts and tool definitions for cost savings
+- **Prompt caching** - Anthropic API calls use `cache_control` on system prompts, tool definitions and, when tools are offered, the last message, so each tool round reads the previous one from cache
 
 ### Testing Conventions
 

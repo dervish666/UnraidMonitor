@@ -84,6 +84,10 @@ class AnthropicProvider:
         # Tools with cache_control on the last definition
         if tools:
             kwargs["tools"] = self._apply_tool_caching(tools)
+            # Marks the last block as well. A question that uses a tool sends
+            # the conversation again with the result added, so the second call
+            # reads the first one's messages from cache at a tenth of the price.
+            kwargs["cache_control"] = {"type": "ephemeral"}
 
         response = await self._client.messages.create(**kwargs)
         parsed = self._parse_response(response)

@@ -459,7 +459,7 @@ async def test_logs_command_truncates_long_output():
     # Mock Docker client with long logs
     docker_client = MagicMock()
     docker_container = MagicMock()
-    long_log = "A" * 5000
+    long_log = "line of output " * 400
     docker_container.logs.return_value = long_log.encode()
     docker_client.containers.get.return_value = docker_container
 

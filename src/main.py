@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, cast
 
-import anthropic
 import docker
 from aiogram import Dispatcher
 
@@ -44,17 +43,19 @@ def build_wizard_provider(settings: Settings, data_dir: str = "data") -> "LLMPro
     back to name patterns. The registry also brings OpenAI-only setups in, and
     honours a model the user already picked with /model.
     """
-    import openai
-
     from src.services.llm.registry import ProviderRegistry
 
     anthropic_client = None
     openai_client = None
     if settings.anthropic_api_key:
+        import anthropic
+
         anthropic_client = anthropic.AsyncAnthropic(
             api_key=settings.anthropic_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS,
         )
     if settings.openai_api_key:
+        import openai
+
         openai_client = openai.AsyncOpenAI(
             api_key=settings.openai_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS,
         )

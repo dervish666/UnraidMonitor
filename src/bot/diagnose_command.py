@@ -2,7 +2,6 @@
 
 import html
 import logging
-import re
 from datetime import datetime, timezone
 from typing import Callable, Awaitable
 
@@ -18,15 +17,13 @@ from src.constants import (
 from src.state import ContainerStateManager
 from src.services.diagnostic import DiagnosticContext, DiagnosticService
 from src.utils.formatting import extract_alert_container, fit_callback, format_uptime, safe_reply
-from src.utils.sanitize import redact_secrets
+from src.utils.sanitize import display_log_tail, redact_secrets
 from src.utils.telegram_format import markdown_to_telegram_html
 
 logger = logging.getLogger(__name__)
 
 # Terminal colour codes and other escape sequences that containers write to
 # their logs. Telegram shows them as junk characters.
-_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])")
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def diagnosis_keyboard(container_name: str, details: bool = True) -> InlineKeyboardMarkup:
@@ -50,27 +47,6 @@ def diagnosis_keyboard(container_name: str, details: bool = True) -> InlineKeybo
             InlineKeyboardButton(text="📋 Logs", callback_data=fit_callback("logs:", container_name, ":50")),
         ],
     ])
-
-
-def display_log_tail(logs: str, lines: int, max_chars: int) -> str:
-    """The last *lines* of a log, safe to show in chat.
-
-    Escape sequences and control characters go first, so a colour code in
-    the middle of ``password=...`` cannot hide it from the redaction. Then
-    credentials are redacted over the whole text before anything is cut, so
-    a cut can never leave half a secret the patterns no longer recognise.
-    """
-    text = _ANSI_ESCAPE.sub("", logs)
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _CONTROL_CHARS.sub("", text)
-    text = redact_secrets(text)
-    kept = text.split("\n")
-    while kept and not kept[-1].strip():
-        kept.pop()
-    tail = "\n".join(kept[-lines:]) if lines > 0 else ""
-    if len(tail) > max_chars:
-        tail = "…" + tail[-(max_chars - 1):]
-    return tail
 
 
 def _ago(moment: datetime | None) -> str:

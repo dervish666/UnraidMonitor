@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import docker
 import pytest
 
+from src.alerts.rate_limiter import RateLimiter
 from src.bot.offline_report import build_missing_report
 from src.config import UnraidConfig
 from src.models import ContainerInfo
@@ -241,3 +242,104 @@ async def test_two_ups_commands_in_a_row_agree_after_a_poll_failure():
     first = await monitor.get_snapshot()
     second = await monitor.get_snapshot()
     assert first["available"] and second["available"]
+
+
+# --- Crash and recovery -------------------------------------------------------
+
+
+def _started(name: str) -> dict:
+    return {"Action": "start", "Actor": {"ID": name, "Attributes": {"name": name}}}
+
+
+def _died(name: str) -> dict:
+    return {"Action": "die", "Actor": {"ID": name, "Attributes": {"name": name, "exitCode": "1"}}}
+
+
+async def test_a_crash_after_an_announced_recovery_alerts_inside_the_cooldown(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    monitor, bot, _ = _docker_monitor(tmp_path, [])
+    monitor.rate_limiter = RateLimiter()
+    await monitor._handle_crash_event(_died("app"))
+    await monitor._handle_recovery_event(_started("app"))
+    await monitor._handle_crash_event(_died("app"))
+    assert ["CRASHED" in t.upper() for t in bot.texts] == [True, False, True]
+    # A loop still cannot spam: later crashes wait out the cooldown.
+    await monitor._handle_recovery_event(_started("app"))
+    await monitor._handle_crash_event(_died("app"))
+    assert len(bot.texts) == 3
+
+
+async def test_a_stream_that_ends_cleanly_reconnects_and_reloads(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monitor, _, _ = _docker_monitor(tmp_path, [])
+    monitor._running = True
+    reconnected = asyncio.Event()
+
+    async def reconnect() -> None:
+        reconnected.set()
+        monitor._running = False
+
+    monitor._reconnect_until_done = reconnect
+    await asyncio.wait_for(monitor.start(), 5)
+    assert reconnected.is_set()
+
+
+# --- Disks --------------------------------------------------------------------
+
+
+def _array_monitor(readings: list[dict], send: AsyncMock) -> ArrayMonitor:
+    client = MagicMock()
+    client.get_array_status = AsyncMock(side_effect=readings)
+    mute = MagicMock()
+    mute.is_array_muted.return_value = False
+    return ArrayMonitor(client, UnraidConfig(), send, mute)
+
+
+def _disk(status: str, parity: dict | None = None) -> dict:
+    return {
+        "disks": [{"name": "disk1", "status": status}],
+        **({"parityCheckStatus": parity} if parity else {}),
+    }
+
+
+async def test_a_disk_that_fails_in_a_new_way_alerts_again():
+    send = AsyncMock(return_value=True)
+    monitor = _array_monitor([_disk("DISK_DSBL"), _disk("DISK_DSBL"), _disk("DISK_WRONG")], send)
+    for _ in range(3):
+        await monitor.check_once()
+    assert send.await_count == 2
+
+
+async def test_a_disk_still_bad_after_its_rebuild_alerts_again():
+    running = {"status": "RUNNING", "correcting": True}
+    done = {"status": "COMPLETED", "errors": 0}
+    send = AsyncMock(return_value=True)
+    monitor = _array_monitor(
+        [_disk("DISK_INVALID"), _disk("DISK_INVALID", running), _disk("DISK_INVALID", done)], send,
+    )
+    for _ in range(3):
+        await monitor.check_once()
+    titles = [call.kwargs.get("title") or call.args[0] for call in send.await_args_list]
+    assert len([t for t in titles if "disk1" in t.lower() or "Disk 1" in t]) == 2, titles
+
+
+async def test_a_lost_parity_result_is_sent_on_the_next_poll():
+    done = {"parityCheckStatus": {"status": "COMPLETED", "errors": 0}}
+    send = AsyncMock(side_effect=[True, False, True])
+    monitor = _array_monitor(
+        [{"parityCheckStatus": {"status": "RUNNING", "correcting": True}}, done, done, done], send,
+    )
+    for _ in range(4):
+        await monitor.check_once()
+    assert send.await_count == 3
+
+
+async def test_a_request_timeout_is_a_connection_error_with_words():
+    client = UnraidClientWrapper("fake", "synthetic")
+    session = MagicMock()
+    session.post.side_effect = asyncio.TimeoutError()
+    client._session = session
+    with pytest.raises(UnraidConnectionError, match="timed out"):
+        await client._post({})

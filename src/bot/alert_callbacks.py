@@ -39,7 +39,7 @@ from src.utils.formatting import (
     resolve_keyed_name,
 )
 from src.bot.diagnose_command import diagnosis_reply
-from src.utils.sanitize import sanitize_logs_for_display
+from src.utils.sanitize import display_log_tail
 from src.services.docker_client import DockerClientLike
 from src.alerts.base_mute_manager import save_note_of
 from src.alerts.severity import bold_markdown
@@ -88,11 +88,12 @@ async def _validate_and_resolve(
         return None
     if state is None:
         return container_name
-    matches = state.find_by_name(container_name)
-    if not matches:
+    # Exact only: the button carries a whole name. The commands' partial match
+    # here acted on "radarr-4k" when "radarr" had been removed.
+    if not any(c.name == container_name for c in state.find_by_name(container_name)):
         await callback.answer(f"Container '{container_name}' not found")
         return None
-    return matches[0].name
+    return container_name
 
 
 async def _parse_container_callback(
@@ -248,7 +249,7 @@ def logs_callback(
         actual_name, lines = parsed
 
         # Cap at reasonable limit
-        lines = min(lines, max_lines)
+        lines = max(1, min(lines, max_lines))
 
         # Acknowledge button press
         await callback.answer(f"Fetching logs for {actual_name}...")
@@ -262,15 +263,12 @@ def logs_callback(
             )
             log_text = log_bytes.decode("utf-8", errors="replace")
 
-            # Truncate if too long for Telegram
-            if len(log_text) > max_chars:
-                log_text = log_text[-max_chars:]
-                log_text = "...(truncated)\n" + log_text
-
-            # Sanitize to remove sensitive data before display
-            log_text = sanitize_logs_for_display(log_text)
-
-            response = f"{bold_markdown(f'Logs: {actual_name}')} (last {lines} lines)\n\n```\n{log_text}\n```"
+            header = f"{bold_markdown(f'Logs: {actual_name}')} (last {lines} lines)\n\n```\n"
+            footer = "\n```"
+            log_text = display_log_tail(
+                log_text, lines, max_chars - len(header) - len(footer), cut_mark="…(truncated)\n",
+            ) or "(nothing logged)"
+            response = f"{header}{log_text}{footer}"
 
             if callback.message:
                 try:

@@ -311,7 +311,8 @@ class ArrayMonitor:
         self._task: asyncio.Task[None] | None = None
         # Disk statuses already reported. A status is a state, not a reading,
         # so it alerts once and re-arms when the disk is OK again.
-        self._alerted_disks: set[str] = set()
+        # Disk key -> the fault status already reported for it.
+        self._alerted_disks: dict[str, str] = {}
         # Array capacity, cache pool capacity and disk temperature episodes.
         self._episodes = EpisodeTracker()
         # Set when a poll's checks were skipped by the array mute, so the
@@ -483,7 +484,7 @@ class ArrayMonitor:
                 return False
             # Let a genuine fault on the rebuilt disk alert now it is no longer
             # excused by the sync.
-            self._alerted_disks = {k for k in self._alerted_disks if not k.endswith(":status")}
+            self._alerted_disks.clear()
 
             self._parity_start_sent = False
 
@@ -637,15 +638,16 @@ class ArrayMonitor:
                 continue
 
             if verdict == "fault":
-                # Only alert if we haven't already alerted for this disk
-                if status_key not in self._alerted_disks and await self._send(
+                # One alert per fault. A disk that goes from one fault to a
+                # different one (disabled, then missing) is news.
+                if self._alerted_disks.get(status_key) != status and await self._send(
                         *self._disk_fault(disk_type, disk_name, status),
                         kind=ALERT_KIND_DISK_STATUS,
                         # A failing disk rings through quiet hours.
                         loudness=Loudness.URGENT,
                         severity=Severity.URGENT,
                 ):
-                    self._alerted_disks.add(status_key)
+                    self._alerted_disks[status_key] = status
             else:
                 # Status recovered - allow re-alerting. Only a disk that is
                 # really fine earns the message; an emptied slot is not "back".
@@ -655,7 +657,7 @@ class ArrayMonitor:
                     alert_type="recovery", loudness=Loudness.SILENT, severity=Severity.GOOD,
                 ):
                     continue  # not delivered; the next poll tries again
-                self._alerted_disks.discard(status_key)
+                self._alerted_disks.pop(status_key, None)
 
     @staticmethod
     def _disk_fault(disk_type: str, disk_name: str, status: str) -> tuple[str, str]:

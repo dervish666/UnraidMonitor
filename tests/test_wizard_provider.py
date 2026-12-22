@@ -36,7 +36,7 @@ async def test_wizard_classifier_sends_a_resolved_model_id(tmp_path):
     client.messages.create = AsyncMock(return_value=_anthropic_reply(
         '[{"name": "mystery", "categories": ["watched"], "description": "x"}]'
     ))
-    with patch("src.main.anthropic.AsyncAnthropic", return_value=client):
+    with patch("anthropic.AsyncAnthropic", return_value=client):
         provider = build_wizard_provider(_settings(anthropic_key="sk-ant-test"), data_dir=str(tmp_path))
 
     assert provider is not None

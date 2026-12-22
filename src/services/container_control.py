@@ -104,15 +104,24 @@ def pull_target(configured: object, tags: object, image_id: object) -> PullTarge
     ))
 
 
-def container_pull_target(container: Any) -> PullTarget:
-    """``pull_target`` for a docker-py container model."""
+def container_image(container: Any) -> Any:
+    """The container's image, or None when it was removed. One Docker call."""
+    try:
+        return getattr(container, "image", None)
+    except docker.errors.ImageNotFound:
+        return None
+
+
+def container_pull_target(container: Any, image: Any = None) -> PullTarget:
+    """``pull_target`` for a docker-py container model.
+
+    Pass *image* when it has been looked up already.
+    """
     attrs = getattr(container, "attrs", None)
     config = attrs.get("Config") if isinstance(attrs, dict) else None
     configured = config.get("Image") if isinstance(config, dict) else None
-    try:
-        image = getattr(container, "image", None)
-    except docker.errors.ImageNotFound:
-        image = None
+    if image is None:
+        image = container_image(container)
     tags = getattr(image, "tags", None) if image is not None else None
     image_id = getattr(image, "id", None) if image is not None else None
     return pull_target(configured, tags, image_id)

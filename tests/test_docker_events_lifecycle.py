@@ -69,7 +69,7 @@ class FakeDocker:
         self.by_name: dict[str, MagicMock] = {}
         self.client = MagicMock()
         self.client.containers.get.side_effect = self._get
-        self.client.containers.list.side_effect = lambda all=False: list(self.by_name.values())
+        self.client.containers.list.side_effect = lambda all=False, **_: list(self.by_name.values())
 
     def put(self, name: str, status: str = "running", health: str | None = None,
             cid: str = "aaa111", oom: bool = False) -> None:

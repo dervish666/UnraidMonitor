@@ -443,7 +443,7 @@ async def test_memory_critical_offers_the_system_mute_beneath_stop():
         SimpleNamespace(name="unraid-api", memory_display="1.0GB", memory_bytes=1 << 30),
     ]
     resources = MagicMock()
-    resources.get_all_stats = AsyncMock(return_value=stats)
+    resources.get_memory_usage = AsyncMock(return_value=stats)
     bot = _bot()
     await _server_handler(bot, resource_monitor=resources)(
         "Memory critical (97%)", "body", "server", kind="memory",
@@ -456,7 +456,7 @@ async def test_memory_critical_offers_the_system_mute_beneath_stop():
 
 async def test_memory_critical_keeps_the_mute_when_stats_fail():
     resources = MagicMock()
-    resources.get_all_stats = AsyncMock(side_effect=RuntimeError("docker gone"))
+    resources.get_memory_usage = AsyncMock(side_effect=RuntimeError("docker gone"))
     bot = _bot()
     await _server_handler(bot, resource_monitor=resources)(
         "Memory critical (97%)", "body", "server", kind="memory", severity=Severity.URGENT,

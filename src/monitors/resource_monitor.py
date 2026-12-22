@@ -4,14 +4,16 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING
 
 import docker
 
 from src.utils.poll_health import PollHealth
-from src.constants import ALERT_REMINDER_SECONDS, EPISODE_RECOVERY_RATIO
+from src.constants import (
+    ALERT_REMINDER_SECONDS, EPISODE_RECOVERY_RATIO, RESOURCE_STATS_REUSE_SECONDS,
+)
 from src.utils.formatting import format_bytes
-from src.services.docker_client import DockerClientLike
+from src.services.docker_client import DockerClientLike, memory_stats, running_containers
 
 if TYPE_CHECKING:
     from src.config import ResourceConfig
@@ -196,6 +198,8 @@ class ResourceMonitor:
         self._violation_last_seen: dict[str, float] = {}
         self._running = False
         self._stats_semaphore = asyncio.Semaphore(10)
+        # (monotonic time, readings) of the last complete collection.
+        self._last_stats: tuple[float, list[ContainerStats]] | None = None
         self._last_cleanup: float = 0.0
         self.poll_health = PollHealth()
 
@@ -211,28 +215,50 @@ class ResourceMonitor:
     async def get_all_stats(self) -> list[ContainerStats]:
         """Get current stats for all running containers.
 
+        A reading a few seconds old is reused: each one costs Docker over a
+        second per container, and /resources is often tapped twice.
+
         Returns:
             List of ContainerStats for all running containers.
         """
+        if self._last_stats is not None:
+            taken_at, readings = self._last_stats
+            if time.monotonic() - taken_at < RESOURCE_STATS_REUSE_SECONDS:
+                return list(readings)
         stats, _ = await self._collect_stats()
         return stats
 
+    async def get_memory_usage(self) -> list[ContainerStats]:
+        """Memory of every running container, without the CPU sampling delay.
+
+        For the memory alerts, which name the biggest containers while the
+        server is short of memory. ``cpu_percent`` is not meaningful here.
+        """
+        readings, _ = await self._read_all(memory_stats)
+        return readings
+
     async def _collect_stats(self) -> tuple[list[ContainerStats], int]:
         """(readings, how many running containers had none)."""
-        containers = await asyncio.to_thread(
-            self._docker.containers.list, filters={"status": "running"}
-        )
+        readings, failed = await self._read_all(lambda c: c.stats(stream=False))
+        if not failed:
+            self._last_stats = (time.monotonic(), list(readings))
+        return readings, failed
 
-        async def fetch_one(container: Any) -> ContainerStats | None:
+    async def _read_all(
+        self, read: Callable[[Any], dict[str, Any]],
+    ) -> tuple[list[ContainerStats], int]:
+        """Read every running container with *read*, ten at a time."""
+        containers = await asyncio.to_thread(running_containers, self._docker)
+
+        async def fetch_one(name: str, container: Any) -> ContainerStats | None:
             async with self._stats_semaphore:
                 try:
-                    raw_stats = await asyncio.to_thread(container.stats, stream=False)
-                    return parse_container_stats(container.name, raw_stats)
+                    return parse_container_stats(name, await asyncio.to_thread(read, container))
                 except Exception as e:
-                    logger.warning(f"Failed to get stats for {container.name}: {e}")
+                    logger.warning(f"Failed to get stats for {name}: {e}")
                     return None
 
-        results = await asyncio.gather(*(fetch_one(c) for c in containers))
+        results = await asyncio.gather(*(fetch_one(n, c) for n, c in containers.items()))
         readings = [s for s in results if s is not None]
         return readings, len(results) - len(readings)
 
@@ -489,4 +515,7 @@ class ResourceMonitor:
         ]
         for name in stale:
             del self._violations[name]
-            self._violation_last_seen.pop(name, None)
+        # Kept for every container ever seen running, not only violating ones.
+        self._violation_last_seen = {
+            n: seen for n, seen in self._violation_last_seen.items() if now - seen <= 600
+        }

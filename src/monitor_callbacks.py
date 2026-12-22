@@ -198,7 +198,7 @@ def make_server_alert_handler(
         if kind == ALERT_KIND_MEMORY and resource_monitor_ref[0] is not None:
             try:
                 all_stats = await asyncio.wait_for(
-                    resource_monitor_ref[0].get_all_stats(), timeout=5.0
+                    resource_monitor_ref[0].get_memory_usage(), timeout=5.0
                 )
                 all_stats.sort(key=lambda s: s.memory_bytes, reverse=True)
                 top = all_stats[:5]
@@ -435,7 +435,7 @@ def make_mute_maintenance_loop(
             await asyncio.sleep(MUTE_MAINTENANCE_INTERVAL_SECONDS)
             for mgr in mute_managers:
                 try:
-                    mgr.flush()
+                    await asyncio.to_thread(mgr.flush)
                     expired = mgr.drain_expired()
                     if expired and alert_manager:
                         for notice, keyboard in _expiry_notices(mgr, expired):

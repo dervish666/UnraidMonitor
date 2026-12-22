@@ -185,6 +185,14 @@ def should_alert_for_error(
     return True
 
 
+def _stopped_run(container: Any) -> tuple[str, str] | None:
+    """Which finished run a stopped container is on, or None while it runs."""
+    state = container.attrs.get("State") if isinstance(container.attrs, dict) else None
+    if not isinstance(state, dict) or state.get("Status") not in ("exited", "dead", "created"):
+        return None
+    return str(container.id), str(state.get("FinishedAt"))
+
+
 class LogWatcher:
     """Watch container logs for error patterns."""
 
@@ -231,6 +239,9 @@ class LogWatcher:
         # asks Docker for lines since then, so errors logged during the retry
         # sleep (usually the restart that explains a crash) are not skipped.
         self._stream_ended_at: dict[str, float] = {}
+        # (container ID, FinishedAt) of a stopped container whose log has been
+        # read to its end. Nothing new can appear there until it runs again.
+        self._read_to_end: dict[str, tuple[str, str]] = {}
         # Each followed container holds a pool thread for as long as its
         # stream is open, so the pool grows with the list (see _watch).
         self._pool_size = max(len(containers), 4)
@@ -341,6 +352,7 @@ class LogWatcher:
         # Re-added later, the container starts from new lines, not from the
         # backlog it logged while nobody was watching.
         self._stream_ended_at.pop(container_name, None)
+        self._read_to_end.pop(container_name, None)
 
     def stop(self) -> None:
         """Stop watching logs."""
@@ -388,6 +400,9 @@ class LogWatcher:
             return self._running and not flag.is_set()
 
         container = await asyncio.to_thread(self._client.containers.get, container_name)
+        stopped_run = _stopped_run(container)
+        if stopped_run is not None and self._read_to_end.get(container_name) == stopped_run:
+            return  # read already; each retry re-read up to 10,000 lines
 
         # The stream thread fills a bounded, thread-safe buffer; the event loop
         # is woken at most once per drain, not once per line. A log storm used
@@ -460,6 +475,8 @@ class LogWatcher:
                         _push(line)
                 for line in assembler.flush():
                     _push(line)
+                if stopped_run is not None and _wanted():
+                    self._read_to_end[container_name] = stopped_run
             except Exception as e:
                 if _wanted():
                     logger.error(f"Error streaming logs from {container_name}: {e}")
@@ -482,22 +499,20 @@ class LogWatcher:
                     except Exception as e:
                         logger.debug(f"Error closing log stream for {container_name}: {e}")
                 # Signal end of stream. Dropped if the buffer is full; the
-                # consumer also checks stream_task.done() so a dropped
-                # sentinel cannot strand it.
+                # done callback below wakes the consumer in that case.
                 _push(_END)
 
         stream_future = loop.run_in_executor(self._thread_pool, stream_to_queue)
         stream_task = asyncio.ensure_future(stream_future)
+        # The end-of-stream marker is dropped when the buffer is full, so the
+        # finished thread wakes the consumer itself. This replaced a one-second
+        # poll per watched container.
+        stream_task.add_done_callback(lambda _: wake.set())
 
         try:
             ended = False
             while _wanted() and not ended:
-                try:
-                    await asyncio.wait_for(wake.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    if stream_task.done() and buf.empty():
-                        break  # Stream ended and its sentinel was dropped
-                    continue
+                await wake.wait()
                 # Clear before draining: a line pushed after this point
                 # schedules a fresh wake, so none is left behind.
                 wake.clear()
@@ -520,6 +535,8 @@ class LogWatcher:
                     if time.monotonic() - last_yield >= LOG_DRAIN_YIELD_SECONDS:
                         await asyncio.sleep(0)
                         last_yield = time.monotonic()
+                if stream_task.done() and buf.empty():
+                    break  # Stream ended and its sentinel was dropped
                 # Let other containers' watchers and the bot run between batches.
                 await asyncio.sleep(0)
         finally:

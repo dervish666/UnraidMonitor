@@ -4,7 +4,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Callable, Awaitable
+from typing import Any, Callable, Awaitable, Iterable
 
 import docker
 import psutil
@@ -15,7 +15,7 @@ from src.constants import (
 )
 from src.monitors.resource_monitor import parse_container_stats
 from src.utils.formatting import escape_markdown, format_bytes
-from src.services.docker_client import DockerClientLike
+from src.services.docker_client import DockerClientLike, memory_stats, running_containers
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +100,10 @@ class MemoryMonitor:
         # A warning or critical alert no chat accepted. Repeated on the next
         # check while the pressure lasts.
         self._alert_owed = False
+        # Docker could not say what is running when memory went critical, so no
+        # target was chosen. Tried again on each check while it is critical.
+        self._selection_failed = False
+        self._stats_semaphore = asyncio.Semaphore(10)
         # Results ("Container Stopped") no chat accepted, oldest first.
         self._owed_results: list[tuple[str, str]] = []
         self._kill_lock = asyncio.Lock()
@@ -130,15 +134,17 @@ class MemoryMonitor:
         """Priority and protected containers. Read live: /manage edits apply."""
         return set(self._config.priority_containers) | self._protected
 
-    async def _get_running_killable(self) -> list[str]:
-        """Return killable containers that are currently running.
+    async def _list_running(self) -> dict[str, Any]:
+        """Running containers by name, from one Docker call."""
+        return await asyncio.to_thread(running_containers, self._docker)
+
+    def _killable_among(self, running: Iterable[str]) -> list[str]:
+        """Killable containers in *running*.
 
         Preserves the configured priority order (lowest priority first)
         and excludes any already stopped in this pressure event.
         """
-        running_names = await asyncio.to_thread(
-            lambda: {c.name for c in self._docker.containers.list()}
-        )
+        running_names = set(running)
         never = self._never_kill()
         return [
             name
@@ -155,14 +161,12 @@ class MemoryMonitor:
         Returns the first running container from killable_containers
         that hasn't already been killed in this pressure event.
         """
-        running_killable = await self._get_running_killable()
+        running_killable = self._killable_among(await self._list_running())
         return running_killable[0] if running_killable else None
 
-    async def _get_running_restartable(self) -> list[str]:
-        """Restart-offer containers that are currently running, config order."""
-        running_names = await asyncio.to_thread(
-            lambda: {c.name for c in self._docker.containers.list()}
-        )
+    def _restartable_among(self, running: Iterable[str]) -> list[str]:
+        """Restart-offer containers in *running*, config order."""
+        running_names = set(running)
         return [name for name in self._config.restart_containers if name in running_names]
 
     @staticmethod
@@ -170,21 +174,25 @@ class MemoryMonitor:
         """Sort (name, memory) entries largest first; unknown sizes go last."""
         return sorted(entries, key=lambda e: -1 if e[1] is None else e[1], reverse=True)
 
-    async def _container_memory_bytes(self, name: str) -> int | None:
+    async def _container_memory_bytes(self, name: str, listed: Any = None) -> int | None:
         """Current cache-adjusted memory usage (bytes) for a running container.
 
-        Returns None if the container isn't running or its stats can't be read.
-        Reuses the resource monitor's parser so the figure matches /resources.
+        *listed* is its entry from ``_list_running()``, when there is one, which
+        saves looking it up again. Returns None if the container isn't running
+        or its stats can't be read. Reuses the resource monitor's parser so the
+        figure matches /resources.
         """
         try:
             def _get_stats() -> dict[str, Any] | None:
-                container = self._docker.containers.get(name)
-                if container.status != "running":
-                    return None
-                stats: dict[str, Any] = container.stats(stream=False)
-                return stats
+                container = listed
+                if container is None:
+                    container = self._docker.containers.get(name)
+                    if container.status != "running":
+                        return None
+                return memory_stats(container)
 
-            raw_stats = await asyncio.to_thread(_get_stats)
+            async with self._stats_semaphore:
+                raw_stats = await asyncio.to_thread(_get_stats)
             if raw_stats is None:
                 return None
             return parse_container_stats(name, raw_stats).memory_bytes
@@ -194,69 +202,43 @@ class MemoryMonitor:
             logger.debug(f"Could not read memory for {name}: {e}")
             return None
 
-    async def get_killable_memory(self) -> list[KillableEntry]:
-        """Running killable containers paired with their current memory usage.
+    async def _read_memory(
+        self, names: list[str], running: dict[str, Any], what: str,
+    ) -> list[KillableEntry]:
+        """*names* with their memory, the whole batch bounded by ``stats_timeout``.
 
-        Only the killable containers are queried (not every running container),
-        and the whole batch is bounded by ``stats_timeout`` -- if Docker is slow
-        under pressure we fall back to names with no memory figure rather than
-        delay the alert.
+        If Docker is slow under pressure this falls back to names with no
+        memory figure rather than delay the alert.
         """
-        names = await self._get_running_killable()
         if not names:
             return []
         try:
             mems = await asyncio.wait_for(
-                asyncio.gather(*(self._container_memory_bytes(n) for n in names)),
+                asyncio.gather(*(self._container_memory_bytes(n, running.get(n)) for n in names)),
                 timeout=self._stats_timeout,
             )
         except asyncio.TimeoutError:
-            logger.warning("Timed out reading killable container memory; showing names only")
+            logger.warning(f"Timed out reading {what} container memory; showing names only")
             return [(name, None) for name in names]
         return list(zip(names, mems))
 
-    async def get_restartable_memory(self) -> list[KillableEntry]:
-        """Running restart-offer containers with current memory, largest first.
+    async def get_killable_memory(self) -> list[KillableEntry]:
+        """Running killable containers paired with their current memory usage.
 
-        Same bounded-batch approach as ``get_killable_memory`` -- if Docker is
-        slow under pressure we fall back to names with no memory figure.
+        Only the killable containers are read (not every running container).
         """
-        names = await self._get_running_restartable()
-        if not names:
-            return []
-        try:
-            mems = await asyncio.wait_for(
-                asyncio.gather(*(self._container_memory_bytes(n) for n in names)),
-                timeout=self._stats_timeout,
-            )
-        except asyncio.TimeoutError:
-            logger.warning("Timed out reading restartable container memory; showing names only")
-            return [(name, None) for name in names]
-        return self._sorted_by_memory(list(zip(names, mems)))
+        running = await self._list_running()
+        return await self._read_memory(self._killable_among(running), running, "killable")
 
-    async def _memory_snapshot(self) -> list[KillableEntry]:
-        """(name, memory_bytes) for every running container, bounded by stats_timeout.
-
-        One batch feeds the whole warning alert (top consumers plus the
-        kill/restart button lists) so the figures are consistent and Docker is
-        only queried once. Returns [] when Docker is too slow or errors --
-        callers fall back to the cheaper names-only lists.
-        """
-        try:
-            names = await asyncio.to_thread(
-                lambda: [c.name for c in self._docker.containers.list() if c.name]
-            )
-            mems = await asyncio.wait_for(
-                asyncio.gather(*(self._container_memory_bytes(n) for n in names)),
-                timeout=self._stats_timeout,
-            )
-            return list(zip(names, mems))
-        except asyncio.TimeoutError:
-            logger.warning("Timed out reading container memory snapshot")
-            return []
-        except Exception as e:
-            logger.warning(f"Could not snapshot container memory: {e}")
-            return []
+    async def get_restartable_memory(
+        self, running: dict[str, Any] | None = None,
+    ) -> list[KillableEntry]:
+        """Running restart-offer containers with current memory, largest first."""
+        if running is None:
+            running = await self._list_running()
+        return self._sorted_by_memory(
+            await self._read_memory(self._restartable_among(running), running, "restartable")
+        )
 
     def _system_memory(self) -> tuple[float, int]:
         """Current system memory as (percent_used, available_bytes)."""
@@ -311,12 +293,16 @@ class MemoryMonitor:
         percent = self.get_memory_percent()
 
         if self._state == MemoryState.NORMAL:
+            if percent >= self._config.warning_threshold:
+                await self._forget_restarted()
             if percent >= self._config.critical_threshold:
                 self._state = MemoryState.CRITICAL
                 await self._handle_critical(percent)
             elif percent >= self._config.warning_threshold:
                 self._state = MemoryState.WARNING
                 await self._handle_warning(percent)
+            elif percent <= self._config.safe_threshold:
+                await self._offer_restart()
 
         elif self._state == MemoryState.WARNING:
             if percent >= self._config.critical_threshold:
@@ -325,12 +311,8 @@ class MemoryMonitor:
             elif percent < self._config.safe_threshold:
                 # Hysteresis: hovering between safe and warning stays WARNING,
                 # so a reading wobbling across the warning line alerts once.
-                self._state = MemoryState.NORMAL
-                self._killed_containers.clear()
-                self._failed_kills.clear()
-                self._restart_prompted = False
-                self._alert_owed = False
-                logger.info("Memory returned to normal levels")
+                self._close_event()
+                await self._offer_restart()
             elif self._alert_owed:
                 await self._handle_warning(percent)
 
@@ -344,30 +326,66 @@ class MemoryMonitor:
                 if self._killed_containers:
                     self._state = MemoryState.RECOVERING
                 elif percent < self._config.safe_threshold:
-                    self._state = MemoryState.NORMAL
-                    self._failed_kills.clear()
-                    self._restart_prompted = False
-                    self._alert_owed = False
+                    self._close_event()
                 else:
                     self._state = MemoryState.WARNING
-            elif self._alert_owed and percent >= self._config.critical_threshold:
+            elif (
+                (self._alert_owed or self._selection_failed)
+                and percent >= self._config.critical_threshold
+            ):
                 await self._handle_critical(percent)
 
         elif self._state == MemoryState.RECOVERING:
             if percent >= self._config.critical_threshold:
                 self._state = MemoryState.CRITICAL
                 await self._handle_critical(percent)
-            elif (
-                percent <= self._config.safe_threshold
-                and self._killed_containers
-                and not self._restart_prompted
-            ):
-                container = self._killed_containers[0]
-                # Set before the send, so an answer that arrives during it is
-                # not overwritten; taken back when no chat got the question.
-                self._restart_prompted = True
-                if not await self._on_ask_restart(container):
-                    self._restart_prompted = False
+            elif percent <= self._config.safe_threshold:
+                # The event is over once memory is safe, whether or not anyone
+                # answers the question. Waiting for the answer left an ignored
+                # prompt holding this state for good, and with it no memory
+                # warnings and a container that could not be stopped again.
+                self._close_event()
+                await self._offer_restart()
+
+    def _close_event(self) -> None:
+        """Memory is safe again. Containers it stopped keep their restart offer."""
+        self._state = MemoryState.NORMAL
+        self._failed_kills.clear()
+        self._alert_owed = False
+        self._selection_failed = False
+        logger.info("Memory returned to normal levels")
+
+    async def _forget_restarted(self) -> None:
+        """Drop stopped containers that are running again, started by someone else.
+
+        They need no restart offer, and in the next event they are ordinary
+        candidates again.
+        """
+        if not self._killed_containers:
+            return
+        try:
+            running = await self._list_running()
+        except Exception as e:
+            logger.warning(f"Could not check which stopped containers are back: {e}")
+            return
+        back = [name for name in self._killed_containers if name in running]
+        if back:
+            if self._killed_containers[0] in back:
+                self._restart_prompted = False  # that question answered itself
+            self._killed_containers = [n for n in self._killed_containers if n not in back]
+
+    async def _offer_restart(self) -> None:
+        """Ask about the first stopped container, one question at a time."""
+        if self._restart_prompted or not self._killed_containers:
+            return
+        await self._forget_restarted()
+        if not self._killed_containers:
+            return
+        # Set before the send, so an answer that arrives during it is not
+        # overwritten; taken back when no chat got the question.
+        self._restart_prompted = True
+        if not await self._on_ask_restart(self._killed_containers[0]):
+            self._restart_prompted = False
 
     async def _handle_warning(self, percent: float) -> None:
         """Handle warning state - notify user.
@@ -377,25 +395,27 @@ class MemoryMonitor:
         first. Only running containers are offered -- stopped ones can't free
         any memory.
         """
-        snapshot = await self._memory_snapshot()
-        if snapshot:
-            by_name = dict(snapshot)
-            never = self._never_kill()
-            killable = self._sorted_by_memory([
-                (name, by_name[name])
-                for name in self._config.killable_containers
-                if name in by_name and name not in self._killed_containers and name not in never
-            ])
-            restartable = self._sorted_by_memory([
-                (name, by_name[name])
-                for name in self._config.restart_containers
-                if name in by_name
-            ])
-        else:
-            # Snapshot failed/timed out: still offer the buttons, just
-            # without memory figures.
-            killable = [(name, None) for name in await self._get_running_killable()]
-            restartable = [(name, None) for name in await self._get_running_restartable()]
+        # One batch feeds the whole alert (top users plus both button lists), so
+        # the figures agree and Docker is asked once.
+        try:
+            running = await self._list_running()
+        except Exception as e:
+            logger.warning(f"Could not list containers for a memory warning: {e}")
+            self._alert_owed = not await self._on_alert(
+                "Memory Warning",
+                f"Memory at {percent:.0f}%.\n\n"
+                "Docker did not answer, so I can't say which containers are using it.",
+                "warning", [], [],
+            )
+            return
+        snapshot = await self._read_memory(list(running), running, "running")
+        by_name = dict(snapshot)
+        killable = self._sorted_by_memory(
+            [(name, by_name[name]) for name in self._killable_among(running)]
+        )
+        restartable = self._sorted_by_memory(
+            [(name, by_name[name]) for name in self._restartable_among(running)]
+        )
 
         top = sorted(
             ((name, mem) for name, mem in snapshot if mem),
@@ -416,15 +436,34 @@ class MemoryMonitor:
 
     async def _handle_critical(self, percent: float) -> None:
         """Handle critical state - prepare to kill."""
-        next_kill = await self._get_next_killable()
-        restartable = await self.get_restartable_memory()
+        try:
+            running = await self._list_running()
+        except Exception as e:
+            # Memory pressure is when Docker is slowest to answer. Raising here
+            # left the state CRITICAL with nothing sent and nothing lined up,
+            # and no later check went back to either.
+            logger.error(f"Could not list containers at critical memory: {e}")
+            if self._selection_failed and not self._alert_owed:
+                return  # already told; keep trying
+            self._selection_failed = True
+            self._alert_owed = not await self._on_alert(
+                "Memory Critical - Docker Not Answering",
+                f"Memory critical ({percent:.0f}%), and Docker did not answer, "
+                "so I can't stop anything yet. I'll keep trying.",
+                "critical", [], [],
+            )
+            return
+        self._selection_failed = False
+        targets = self._killable_among(running)
+        next_kill = targets[0] if targets else None
+        restartable = await self.get_restartable_memory(running)
         if next_kill:
             # Cancellable from the moment the first chat can see the alert,
             # not only once every chat has been sent it.
             self._kill_cancel_event = asyncio.Event()
             self._pending_kill = next_kill
             self._alert_owed = False
-            mem = await self._container_memory_bytes(next_kill)
+            mem = await self._container_memory_bytes(next_kill, running[next_kill])
             using = f" (using {format_bytes(mem)})" if mem else ""
             message = (
                 f"Memory critical ({percent:.0f}%). "
@@ -624,11 +663,12 @@ class MemoryMonitor:
             await asyncio.to_thread(_do_start)
 
             async with self._kill_lock:
-                self._killed_containers.remove(name)
+                # Forgotten already when a new event began while it started.
+                if name in self._killed_containers:
+                    self._killed_containers.remove(name)
                 self._restart_prompted = False
                 logger.info(f"Restarted container {name}")
-                if not self._killed_containers:
-                    self._state = MemoryState.NORMAL
+                self._end_recovery_if_answered()
 
             return True
         except Exception as e:
@@ -644,8 +684,13 @@ class MemoryMonitor:
 
             # Re-arm so the next killed container gets its own prompt.
             self._restart_prompted = False
-            if not self._killed_containers:
-                self._state = MemoryState.NORMAL
+            self._end_recovery_if_answered()
+
+    def _end_recovery_if_answered(self) -> None:
+        # Only from RECOVERING: an old question answered during a new event
+        # must not reset it, which would strand a countdown in progress.
+        if self._state == MemoryState.RECOVERING and not self._killed_containers:
+            self._state = MemoryState.NORMAL
 
     def get_killed_containers(self) -> list[str]:
         """Get list of containers killed in this pressure event."""
