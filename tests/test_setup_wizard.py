@@ -380,6 +380,7 @@ class TestWizardHandlers:
     async def test_toggle_callback_adds_category(self, wizard):
         wizard.start(user_id=123)
         session = wizard.get_session_data(123)
+        session.scanned = True
         session.classifications = [
             ContainerClassification(name="plex", image="img", categories={"watched"})
         ]
@@ -400,6 +401,7 @@ class TestWizardHandlers:
     async def test_toggle_callback_removes_category(self, wizard):
         wizard.start(user_id=123)
         session = wizard.get_session_data(123)
+        session.scanned = True
         session.classifications = [
             ContainerClassification(name="plex", image="img", categories={"watched", "killable"})
         ]
@@ -420,6 +422,7 @@ class TestWizardHandlers:
         """Adding ignored should remove watched and vice versa."""
         wizard.start(user_id=123)
         session = wizard.get_session_data(123)
+        session.scanned = True
         session.classifications = [
             ContainerClassification(name="plex", image="img", categories={"watched"})
         ]
@@ -441,6 +444,7 @@ class TestWizardHandlers:
         """Adding watched should remove ignored."""
         wizard.start(user_id=123)
         session = wizard.get_session_data(123)
+        session.scanned = True
         session.classifications = [
             ContainerClassification(name="plex", image="img", categories={"ignored"})
         ]
@@ -461,6 +465,7 @@ class TestWizardHandlers:
     async def test_toggle_callback_unknown_container(self, wizard):
         wizard.start(user_id=123)
         session = wizard.get_session_data(123)
+        session.scanned = True
         session.classifications = []
 
         handler = create_toggle_callback(wizard)
@@ -478,6 +483,7 @@ class TestWizardHandlers:
     async def test_adjust_callback_shows_toggle_keyboard(self, wizard):
         wizard.start(user_id=123)
         session = wizard.get_session_data(123)
+        session.scanned = True
         session.classifications = [
             ContainerClassification(name="plex", image="img", categories={"watched"})
         ]
@@ -499,6 +505,7 @@ class TestWizardHandlers:
     async def test_adjust_done_returns_to_summary(self, wizard):
         wizard.start(user_id=123)
         session = wizard.get_session_data(123)
+        session.scanned = True
         session.state = WizardState.ADJUSTING
         session.adjusting_category = "watched"
         session.classifications = [

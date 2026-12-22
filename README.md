@@ -364,7 +364,7 @@ resource_monitoring:
       cpu_percent: 400   # Expected to max out all cores
 ```
 
-Per-container thresholds can also be adjusted directly from Telegram: when a resource alert fires, tap **⚙️ Raise Limit** to pick a new threshold. The change applies immediately and persists across restarts.
+Per-container thresholds can also be adjusted directly from Telegram: when a resource alert fires, tap **⚙️ Raise CPU threshold** (or memory) to pick a new threshold. The change applies immediately and persists across restarts.
 
 ### Memory Pressure Management
 
@@ -650,14 +650,14 @@ Memory: 92% (threshold: 85%)
         7.4GB / 8.0GB limit
 Exceeded for: 3 minutes
 
-CPU: 45% (normal)
+CPU: 45%
 
 [📋 Logs] [🔍 Diagnose]
 [🔕 Mute 1h] [🔕 Mute 24h] [🔕 Mute 1w]
-[⚙️ Raise MEMORY Limit]
+[⚙️ Raise memory threshold]
 ```
 
-Tapping **⚙️ Raise Limit** shows threshold options: 90%, 95%, 99% for memory, and for CPU a ladder that runs to your host's real ceiling. Docker sums CPU across cores, so an 8-core server tops out at 800% and the picker offers every step up to it. The new threshold applies immediately.
+Tapping **⚙️ Raise memory threshold** (or CPU) shows threshold options: 90%, 95%, 99% for memory, and for CPU a ladder that runs to your host's real ceiling. Docker sums CPU across cores, so an 8-core server tops out at 800% and the picker offers every step up to it. The new threshold applies immediately.
 
 **🔕 Mute 1w** is there for the jobs that legitimately peg several cores for weeks (transcodes, backups, training runs). `/mute <name> 1w` does the same from the keyboard; 7 days is the maximum mute.
 

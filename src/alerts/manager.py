@@ -198,7 +198,7 @@ class AlertManager:
         oom_killed: bool = False,
     ) -> bool:
         """Send a container crash alert with quick action buttons."""
-        uptime_str = format_uptime(uptime_seconds) if uptime_seconds else "unknown"
+        uptime_str = format_uptime(uptime_seconds) if uptime_seconds is not None else "unknown"
 
         # Interpret common exit codes
         # 137 is SIGKILL from anyone; only Docker's oom event or
@@ -336,14 +336,14 @@ Latest: `{display_error}`"""
         memory_limit_display = format_bytes(memory_limit)
 
         if metric == "cpu":
-            title = "HIGH RESOURCE USAGE"
+            title = "HIGH CPU USAGE"
             primary = f"CPU: {current_value}% (threshold: {threshold}%)"
             secondary = f"Memory: {memory_display} / {memory_limit_display} ({memory_percent}%)"
         else:
             title = "HIGH MEMORY USAGE"
             primary = f"Memory: {current_value}% (threshold: {threshold}%)"
             primary += f"\n        {memory_display} / {memory_limit_display} limit"
-            secondary = f"CPU: {cpu_percent}% (normal)"
+            secondary = f"CPU: {cpu_percent}%"
 
         safe_name = escape_markdown(container_name)
 
@@ -368,7 +368,7 @@ Exceeded for: {duration_str}
                 ],
                 [
                     InlineKeyboardButton(
-                        text=f"⚙️ Raise {metric.upper()} Limit",
+                        text=f"⚙️ Raise {'CPU' if metric == 'cpu' else 'memory'} threshold",
                         callback_data=fit_callback("res_limit:", container_name, f":{metric}:{threshold}"),
                     ),
                 ],

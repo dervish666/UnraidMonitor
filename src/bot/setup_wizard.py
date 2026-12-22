@@ -111,6 +111,8 @@ class UnraidProbe:
     use_ssl: bool
     verify_ssl: bool
     detail: str
+    # The server answered and refused the API key: another host won't help.
+    key_rejected: bool = False
 
 
 @dataclass
@@ -203,6 +205,11 @@ class SetupWizard:
         state = self.get_state(user_id)
         return state not in (WizardState.IDLE, WizardState.COMPLETE)
 
+    def is_reviewing(self, user_id: int) -> bool:
+        """A session with a scanned container list that is not saved yet."""
+        session = self._sessions.get(user_id)
+        return session is not None and session.scanned and self.is_active(user_id)
+
     def get_session_data(self, user_id: int) -> WizardSession:
         return self._get_or_create_session(user_id)
 
@@ -271,6 +278,12 @@ class SetupWizard:
         if not isinstance(notifications, dict):
             return False
         return notifications.get("enabled") is True
+
+    def skip_unraid(self, user_id: int) -> None:
+        """Go on without the Unraid API; an address already in the config stays."""
+        session = self._get_or_create_session(user_id)
+        session.unraid_host = None
+        session.state = WizardState.REVIEW_CONTAINERS
 
     def confirm(self, user_id: int) -> None:
         session = self._get_or_create_session(user_id)
@@ -373,7 +386,7 @@ class SetupWizard:
         if outcome == "ok":
             return UnraidProbe(True, 443, True, True, "")
         if outcome == "rejected":
-            return UnraidProbe(False, 443, True, True, detail)
+            return UnraidProbe(False, 443, True, True, detail, key_rejected=True)
         if outcome == "cert":
             outcome, detail = await attempt(443, True, unverified)
             if outcome == "ok":
@@ -383,7 +396,7 @@ class SetupWizard:
                     "(saved as verify_ssl: false).",
                 )
             if outcome == "rejected":
-                return UnraidProbe(False, 443, True, False, detail)
+                return UnraidProbe(False, 443, True, False, detail, key_rejected=True)
 
         outcome, http_detail = await attempt(80, False, False)
         if outcome == "ok":
@@ -392,7 +405,10 @@ class SetupWizard:
                 "⚠️ Plain HTTP: HTTPS is not available, so the API key travels "
                 "unencrypted on your network. Enable SSL in Unraid to fix this.",
             )
-        return UnraidProbe(False, 0, False, True, http_detail if outcome == "rejected" else detail)
+        rejected = outcome == "rejected"
+        return UnraidProbe(
+            False, 0, False, True, http_detail if rejected else detail, key_rejected=rejected,
+        )
 
     # -- docker containers ------------------------------------------------
 
@@ -688,6 +704,30 @@ def build_relay_keyboard() -> InlineKeyboardMarkup:
     ]])
 
 
+SETUP_EXPIRED_TEXT = "This setup message has expired. Send /setup to change categories."
+
+
+def build_skip_unraid_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="⏭ Skip Unraid for now", callback_data="setup:skip_unraid"),
+    ]])
+
+
+def _connection_help(probe: UnraidProbe) -> str:
+    """What to do about a failed probe. The address is not always the problem."""
+    if probe.key_rejected:
+        return (
+            "The server answered, so the address is right. Check `UNRAID_API_KEY` in the "
+            "container's settings, then restart the bot. Or skip Unraid and set up your "
+            "containers now."
+        )
+    return (
+        "Send the IP or hostname again (e.g. `192.168.0.190`). If it is right, check that "
+        "the Unraid API is turned on in Settings → Management Access. Or skip Unraid and "
+        "set up your containers now."
+    )
+
+
 async def _scan_and_show(wizard: SetupWizard, user_id: int, message: Message) -> None:
     """Scan containers and show the summary, or refuse when Docker is down.
 
@@ -774,10 +814,10 @@ def create_start_handler(
                 # Connection failed - fall through to ask for IP
                 await safe_reply(
                     message,
-                    f"Could not connect to `{host}` ({escape_markdown(probe.detail)}).\n\n"
-                    "Please enter your Unraid server IP or hostname "
-                    "(e.g. `192.168.0.190`):",
+                    f"Could not connect to `{host}`: {escape_markdown(probe.detail)}\n\n"
+                    f"{_connection_help(probe)}",
                     parse_mode="Markdown",
+                    reply_markup=build_skip_unraid_keyboard(),
                 )
             else:
                 welcome += " and Unraid server.\n\n"
@@ -891,8 +931,9 @@ def create_host_handler(
             await safe_reply(
                 message,
                 f"Could not connect to `{host}`: {escape_markdown(probe.detail)}\n\n"
-                "Please check the IP/hostname and try again:",
+                f"{_connection_help(probe)}",
                 parse_mode="Markdown",
+                reply_markup=build_skip_unraid_keyboard(),
             )
 
     return handler
@@ -969,6 +1010,31 @@ def create_relay_callback(
     return handler
 
 
+def create_skip_unraid_callback(
+    wizard: SetupWizard,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Handle ``setup:skip_unraid``: container monitoring without the Unraid API."""
+
+    async def handler(callback: CallbackQuery) -> None:
+        if not callback.from_user:
+            return
+        user_id = callback.from_user.id
+        if wizard.get_state(user_id) != WizardState.AWAITING_HOST:
+            await callback.answer("This question has expired. Run /setup again.")
+            return
+        wizard.skip_unraid(user_id)
+        await callback.answer("Skipping Unraid")
+        if not isinstance(callback.message, Message):
+            return
+        await callback.message.answer(
+            "Unraid skipped. Run /setup again when you want to connect it.\n\n"
+            "Now scanning Docker containers..."
+        )
+        await _scan_and_show(wizard, user_id, callback.message)
+
+    return handler
+
+
 def create_toggle_callback(
     wizard: SetupWizard,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
@@ -988,6 +1054,9 @@ def create_toggle_callback(
         category = parts[2]
         container_name = parts[3]
 
+        if not wizard.is_reviewing(user_id):
+            await callback.answer(SETUP_EXPIRED_TEXT, show_alert=True)
+            return
         session = wizard.get_session_data(user_id)
         container_name = resolve_cut_name(
             container_name, [c.name for c in session.classifications]
@@ -1058,6 +1127,11 @@ def create_adjust_callback(
             return
 
         category = parts[2]
+        if not wizard.is_reviewing(user_id):
+            # The summary stays in the chat after setup. Opening a session
+            # from it blocked every other command until /cancel.
+            await callback.answer(SETUP_EXPIRED_TEXT, show_alert=True)
+            return
         session = wizard.get_session_data(user_id)
         session.adjusting_category = category
         session.state = WizardState.ADJUSTING
@@ -1089,6 +1163,9 @@ def create_adjust_done_callback(
             return
         user_id = callback.from_user.id
 
+        if not wizard.is_reviewing(user_id):
+            await callback.answer(SETUP_EXPIRED_TEXT, show_alert=True)
+            return
         session = wizard.get_session_data(user_id)
         session.state = WizardState.REVIEW_CONTAINERS
         session.adjusting_category = None
@@ -1151,7 +1228,7 @@ class SetupModeMiddleware(BaseMiddleware):
 
         # Block other commands during setup
         await event.answer(
-            "Setup is in progress. Please complete the wizard first.\n"
-            "Use /help if you need assistance."
+            "Setup is in progress, so other commands wait until it is done.\n"
+            "Finish it with the buttons above, or send /cancel to leave it."
         )
         return None

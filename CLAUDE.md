@@ -164,6 +164,7 @@ src/utils/heartbeat.py - heartbeat_loop() touching the liveness file the Docker 
 src/utils/last_alive.py - LastAlive (data/last_alive.json), OfflineGap, Census, fetch_boot_time()
 src/utils/poll_health.py - PollHealth/describe_poll: last success, failure streak and last error per monitor, rendered by /health
 src/utils/rate_limiter.py - PerUserRateLimiter for per-user API rate limiting
+src/utils/restart_guard.py - hold_restart()/wait_until_safe(): a restart or shutdown waits for a running /pull swap
 src/utils/sanitize.py - Prompt injection prevention, sensitive data redaction
 src/utils/telegram_format.py - markdown_to_telegram_html: escape-first rendering of LLM output for HTML parse mode
 src/utils/telegram_retry.py - Telegram API retry logic for rate limit handling

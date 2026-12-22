@@ -205,12 +205,14 @@ def format_bytes(bytes_val: int) -> str:
 def format_duration_minutes(minutes: int) -> str:
     """Format a duration in minutes to human-readable string."""
     if minutes >= 10080 and minutes % 10080 == 0:
-        return f"{minutes // 10080} week(s)"
+        count, unit = minutes // 10080, "week"
     elif minutes >= 1440:
-        return f"{minutes // 1440} day(s)"
+        count, unit = minutes // 1440, "day"
     elif minutes >= 60:
-        return f"{minutes // 60} hour(s)"
-    return f"{minutes} minute(s)"
+        count, unit = minutes // 60, "hour"
+    else:
+        count, unit = minutes, "minute"
+    return f"{count} {unit}" if count == 1 else f"{count} {unit}s"
 
 
 def format_uptime(seconds: int) -> str:

@@ -17,14 +17,14 @@ from src.config import MemoryConfig
 from src.models import ContainerInfo
 from src.monitors.memory_monitor import KillResult
 from src.state import ContainerStateManager
-from src.utils.formatting import fit_callback
+from src.utils.formatting import fit_callback, keyed_callback
 
 LONG = "binhex-sabnzbdvpn-with-a-very-long-descriptive-name-for-xyz1"
 assert len(LONG) == 60
 
 
 def _callback(data: str) -> MagicMock:
-    assert len(data.encode()) <= 64 and data.endswith("…")
+    assert len(data.encode()) <= 64 and "#" in data
     cb = MagicMock()
     cb.data = data
     cb.answer = AsyncMock()
@@ -45,21 +45,21 @@ def _memory_monitor() -> MagicMock:
     return mm
 
 
-async def test_memory_buttons_resolve_a_cut_long_name():
-    """fit_callback cut the name, and the handlers refused every cut name."""
+async def test_memory_buttons_resolve_a_keyed_long_name():
+    """A name over the button limit travels as a key, and every handler takes it."""
     state = ContainerStateManager()
     state.update(ContainerInfo(LONG, "running", None, "img", None))
     state.update(ContainerInfo("plex", "running", None, "img", None))
     mm = _memory_monitor()
 
-    await mem_kill_callback(mm, [], state)(_callback(fit_callback("mem_kill:", LONG)))
+    await mem_kill_callback(mm, [], state)(_callback(keyed_callback("mem_kill:", LONG)))
     mm.kill_container.assert_awaited_once_with(LONG)
 
     config = MemoryConfig.from_dict({"restart_containers": [LONG]})
-    await mem_restart_callback(mm, config, [])(_callback(fit_callback("mem_restart:", LONG)))
+    await mem_restart_callback(mm, config, [])(_callback(keyed_callback("mem_restart:", LONG)))
     mm.restart_container.assert_awaited_once_with(LONG)
 
-    await mem_restart_yes_callback(mm)(_callback(fit_callback("mem_restart_yes:", LONG)))
+    await mem_restart_yes_callback(mm)(_callback(keyed_callback("mem_restart_yes:", LONG)))
     mm.confirm_restart.assert_awaited_once_with(LONG)
 
 

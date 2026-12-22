@@ -167,8 +167,8 @@ async def test_resource_alert_offers_week_long_mute():
 def test_week_mutes_read_as_weeks():
     from src.utils.formatting import format_duration_minutes
 
-    assert format_duration_minutes(10080) == "1 week(s)"
-    assert format_duration_minutes(1440) == "1 day(s)"
+    assert format_duration_minutes(10080) == "1 week"
+    assert format_duration_minutes(1440) == "1 day"
 
 
 def test_parse_duration_accepts_weeks():

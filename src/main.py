@@ -10,7 +10,9 @@ import docker
 from aiogram import Dispatcher
 
 from src.config import AppConfig, Settings, describe_settings_error, unknown_env_file_keys
-from src.constants import DEFAULT_HAIKU_MODEL, LLM_REQUEST_TIMEOUT_SECONDS
+from src.constants import (
+    DEFAULT_HAIKU_MODEL, LLM_REQUEST_TIMEOUT_SECONDS, SHUTDOWN_WAIT_FOR_PULL_SECONDS,
+)
 from src.alerts.manager import ChatIdStore
 from src.bot.health_command import BOT_VERSION
 from src.bot.telegram_bot import create_bot, create_dispatcher, register_setup_wizard
@@ -20,6 +22,7 @@ from src.restart import restart_after_monitors_died, restart_bot
 from src.startup import start_monitoring
 from src.utils.heartbeat import OffHostPing, heartbeat_loop
 from src.utils.last_alive import LastAlive
+from src.utils.restart_guard import wait_until_safe
 
 if TYPE_CHECKING:
     from src.services.llm.provider import LLMProvider
@@ -213,6 +216,8 @@ async def main() -> None:
             await dp.start_polling(bot)
         finally:
             last_alive.write_on_exit()
+            # Docker kills the container 10s after asking it to stop.
+            await wait_until_safe(SHUTDOWN_WAIT_FOR_PULL_SECONDS)
             await bg.shutdown()
             await bot.session.close()
 

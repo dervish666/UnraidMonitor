@@ -647,7 +647,14 @@ class ArrayMonitor:
                 ):
                     self._alerted_disks.add(status_key)
             else:
-                # Status recovered - allow re-alerting
+                # Status recovered - allow re-alerting. Only a disk that is
+                # really fine earns the message; an emptied slot is not "back".
+                if verdict == "ok" and status_key in self._alerted_disks and not await self._send(
+                    f"{disk_label(disk_name, disk_type)} back to normal",
+                    f"Disk: {escape_markdown(disk_name)}\nUnraid reports it as healthy again.",
+                    alert_type="recovery", loudness=Loudness.SILENT, severity=Severity.GOOD,
+                ):
+                    continue  # not delivered; the next poll tries again
                 self._alerted_disks.discard(status_key)
 
     @staticmethod

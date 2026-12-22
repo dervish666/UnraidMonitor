@@ -16,6 +16,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _match_names(query: str, names: list[str]) -> list[str]:
+    """The names a query means: an exact one alone, else every one containing it."""
+    wanted = query.lower()
+    return [n for n in names if n.lower() == wanted] or [n for n in names if wanted in n.lower()]
+
+
 def mute_command(
     state: "ContainerStateManager",
     mute_manager: "MuteManager",
@@ -79,7 +85,7 @@ def mute_command(
 
             # Find container by partial match
             containers = [c.name for c in state.get_all()]
-            matches = [c for c in containers if container_query.lower() in c.lower()]
+            matches = _match_names(container_query, containers)
 
             if len(matches) == 1:
                 container = matches[0]
@@ -94,7 +100,7 @@ def mute_command(
                 # Accept but warn — may be a typo or a container that starts later
                 container = container_query
                 await message.answer(
-                    f"No running container matches '{container_query}'. "
+                    f"No container matches '{container_query}'. "
                     f"Muting the name anyway (will apply if it starts later)."
                 )
 
@@ -200,7 +206,7 @@ def unmute_command(
         # Find container by partial match in active mutes first
         mutes = mute_manager.get_active_mutes()
         muted_containers = [c for c, _ in mutes]
-        matches = [c for c in muted_containers if container_query.lower() in c.lower()]
+        matches = _match_names(container_query, muted_containers)
 
         if len(matches) == 1:
             container = matches[0]

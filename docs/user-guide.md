@@ -140,7 +140,7 @@ Exceeded for: 3 minutes
 
 **What it means:** A container has exceeded its CPU or memory threshold for longer than the sustained period (default: 2 minutes). This isn't necessarily a problem — Plex transcoding is expected to use lots of CPU, for example.
 
-**What to do:** If this is expected behavior, tap **⚙️ Raise Limit** to pick a new threshold (it applies at once and is saved), or mute the container. If unexpected, diagnose or restart.
+**What to do:** If this is expected behavior, tap **⚙️ Raise CPU threshold** (or memory) to pick a new threshold (it applies at once and is saved), or mute the container. If unexpected, diagnose or restart.
 
 ### Unhealthy Alerts
 

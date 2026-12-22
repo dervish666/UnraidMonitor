@@ -284,7 +284,7 @@ async def test_send_resource_alert_cpu():
     call_args = mock_bot.send_message.call_args
     text = call_args.kwargs["text"]
 
-    assert "HIGH RESOURCE USAGE" in text
+    assert "HIGH CPU USAGE" in text
     assert "plex" in text
     assert "CPU: 92.5%" in text
     assert "threshold: 80%" in text

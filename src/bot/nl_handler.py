@@ -77,6 +77,13 @@ def create_nl_handler(processor: Any) -> Callable[[Message], Awaitable[None]]:
 
         logger.debug(f"NL query from {user_id}: {text[:50]}...")
 
+        bot = getattr(message, "bot", None)
+        if bot is not None:
+            try:
+                await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+            except Exception as e:
+                logger.debug(f"Could not show typing: {e}")
+
         result = await processor.process(user_id=user_id, message=text)
 
         # The LLM returns CommonMark Markdown; render it as Telegram HTML so

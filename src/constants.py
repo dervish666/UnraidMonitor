@@ -84,6 +84,10 @@ UNRAID_NOTIFICATION_MIN_IMPORTANCE = "WARNING"
 # How many notification ids to remember for dedup. Unraid ids embed a unix
 # timestamp so they never repeat; this only bounds the state file.
 NOTIFICATION_DEDUP_HISTORY = 500
+MEMORY_MAX_OWED_RESULTS = 5
+# How long a restart or a shutdown waits for a running /pull to finish.
+RESTART_WAIT_FOR_PULL_SECONDS = 600.0
+SHUTDOWN_WAIT_FOR_PULL_SECONDS = 6.0
 # Unread notifications are read in pages of this size, up to this many pages.
 NOTIFICATION_PAGE_SIZE = 25
 NOTIFICATION_MAX_PAGES = 8

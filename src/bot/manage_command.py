@@ -696,7 +696,7 @@ def build_thresholds_view(
         lines += [
             "",
             "_Tap one to change it. Alerts use the new value from their next check. "
-            "Container CPU and memory limits are set from a resource alert's Raise Limit button._",
+            "Container CPU and memory limits are set from a resource alert's Raise threshold button._",
         ]
     rows.append([
         InlineKeyboardButton(text="🔄 Refresh", callback_data="manage:thresholds"),

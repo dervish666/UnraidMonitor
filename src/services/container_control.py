@@ -18,6 +18,7 @@ from src.constants import (
     PULL_STABLE_SECONDS,
 )
 from src.services.docker_client import DockerClientLike
+from src.utils.restart_guard import hold_restart
 from src.utils.sanitize import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -287,7 +288,12 @@ def _create_container_id(containers: Any, image: str, name: str, run_config: dic
     kwargs = dict(run_config)
     kwargs.setdefault("command", None)
     kwargs.update(image=image, name=name, version=containers.client.api._version)
-    resp = containers.client.api.create_container(**_create_container_args(kwargs))
+    # The high-level argument builder has no stop_timeout, and refuses it.
+    stop_timeout = kwargs.pop("stop_timeout", None)
+    create_args = _create_container_args(kwargs)
+    if stop_timeout is not None:
+        create_args["stop_timeout"] = stop_timeout
+    resp = containers.client.api.create_container(**create_args)
     return str(resp["Id"])
 
 _EMPTY_VALUES: tuple[Any, ...] = (None, "", 0, False, [], {})
@@ -448,6 +454,7 @@ class ContainerController:
         # One /pull per container at a time. A second tap on Confirm while the
         # first is still waiting for the new container would recreate it again.
         self._pull_locks: dict[str, asyncio.Lock] = {}
+        self._pull_tasks: set[asyncio.Task[str]] = set()
 
     def is_protected(self, container_name: str) -> bool:
         """Check if container is protected from control commands."""
@@ -586,8 +593,21 @@ class ContainerController:
                 f"⏳ {container_name} is already being updated. "
                 f"Wait for that to finish before pulling again."
             )
-        async with lock:
-            return await self._pull_and_recreate(container_name)
+        await lock.acquire()  # free, so this does not yield
+
+        async def run() -> str:
+            try:
+                with hold_restart(f"the update of {container_name}"):
+                    return await self._pull_and_recreate(container_name)
+            finally:
+                lock.release()
+
+        # Its own task, so a cancelled handler does not abandon the swap
+        # between two Docker calls with the original stopped and renamed.
+        task = asyncio.create_task(run(), name=f"pull {container_name}")
+        self._pull_tasks.add(task)
+        task.add_done_callback(self._pull_tasks.discard)
+        return await asyncio.shield(task)
 
     async def _await_replacement(self, api: Any, new_id: str) -> tuple[str, str]:
         """Watch a just-started replacement until it proves itself or fails.
@@ -1031,6 +1051,9 @@ class ContainerController:
             run_config["healthcheck"] = config["Healthcheck"]
         if config.get("StopSignal"):
             run_config["stop_signal"] = config["StopSignal"]
+        if config.get("StopTimeout") is not None:
+            # 0 is a choice too: kill at once.
+            run_config["stop_timeout"] = config["StopTimeout"]
         if config.get("Hostname"):
             run_config["hostname"] = config["Hostname"]
         if config.get("Domainname"):

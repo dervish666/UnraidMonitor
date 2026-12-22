@@ -12,6 +12,7 @@ from src.utils.formatting import (
     escape_markdown, fit_callback, format_bytes, format_uptime, resolve_cut_name, safe_edit, safe_reply,
 )
 from src.utils.sanitize import sanitize_logs_for_display
+from src.alerts.loudness import bot_timezone
 from src.alerts.severity import bold_markdown
 from src.bot.control_commands import resolve_container
 from src.bot.offline_report import START_PREFIX
@@ -323,7 +324,7 @@ async def format_container_details(
     lines.append(f"Image: `{container.image}`")
 
     if container.started_at:
-        lines.append(f"Started: {container.started_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(f"Started: {container.started_at.astimezone(bot_timezone()).strftime('%Y-%m-%d %H:%M:%S')}")
 
     # Add resource stats for running containers
     if container.status == "running" and resource_monitor is not None:
@@ -476,8 +477,8 @@ def logs_command(
         except ValueError:
             lines = 20
 
-        # Cap at reasonable limit
-        lines = min(lines, max_lines)
+        # Cap at reasonable limit. Docker reads a negative tail as the whole log.
+        lines = max(1, min(lines, max_lines))
 
         # Find container
         container, error = resolve_container(state, container_name)

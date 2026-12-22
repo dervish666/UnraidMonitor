@@ -104,6 +104,12 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     (re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,})"), "***API_KEY_REDACTED***"),
     # AWS-style keys
     (re.compile(r"(?i)(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}"), "***AWS_KEY_REDACTED***"),
+    # Authorization headers of any other scheme (Basic, Digest, Token): the
+    # credential follows the scheme, so key=value below would not reach it.
+    (re.compile(
+        r"(?i)\b((?:proxy-)?authorization)([\"']?\s*[=:]\s*[\"']?)"
+        r"(?!Bearer\s)((?:Basic|Digest|Token|ApiKey|Negotiate)\s+)?[^\s\"',]{4,}"
+    ), r"\1\2\3***REDACTED***"),
     # Bearer tokens. Before key=value, which would take "Bearer" itself as the
     # value of "token: Bearer abc..." and leave the token after it.
     (re.compile(r"(?i)Bearer\s+[\w\-\.+/=]+"), "Bearer ***REDACTED***"),

@@ -15,8 +15,10 @@ from src.alerts.regex_worker import close_regex_worker, reopen_regex_worker
 from src.constants import (
     DEAD_MONITORS_RESTART_MIN_INTERVAL_SECONDS,
     DEAD_MONITORS_RESTART_STATE,
+    RESTART_WAIT_FOR_PULL_SECONDS,
 )
 from src.utils.json_store import atomic_write_json, load_json
+from src.utils.restart_guard import wait_until_safe
 
 if TYPE_CHECKING:
     from aiogram import Bot
@@ -76,6 +78,10 @@ async def restart_bot(
                 await bot.send_message(cid, notice)
             except Exception as e:
                 logger.warning(f"Could not send restart notice to {cid}: {e}")
+    # A /pull swap has the original stopped and renamed for a while. The wait
+    # returns without yielding when nothing is held, so the exec still follows
+    # directly.
+    await wait_until_safe(RESTART_WAIT_FOR_PULL_SECONDS)
     # The regex worker is a child of this PID, and the new image never waits
     # on it: left running it is a zombie, or a runaway search nobody kills.
     # Synchronous, so nothing runs between it and the exec; the timeout caps

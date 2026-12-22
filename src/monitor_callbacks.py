@@ -28,8 +28,8 @@ from src.alerts.mute_manager import MuteManager
 from src.alerts.rate_limiter import RateLimiter
 from src.alert_proxy import AlertManagerProxy
 from src.monitors.resource_monitor import ResourceMonitor
-from src.utils.formatting import fit_callback, format_bytes
-from src.utils.telegram_retry import send_with_retry
+from src.utils.formatting import fit_callback, format_bytes, keyed_callback
+from src.utils.telegram_retry import markdown_to_plain, send_with_retry
 
 
 logger = logging.getLogger(__name__)
@@ -216,7 +216,7 @@ def make_server_alert_handler(
                         if s.name not in protected:
                             rows.append([InlineKeyboardButton(
                                 text=f"⏹ Stop {s.name} ({s.memory_display})",
-                                callback_data=fit_callback("mem_kill:", s.name),
+                                callback_data=keyed_callback("mem_kill:", s.name),
                             )])
             except Exception as e:
                 logger.warning(f"Failed to get container stats for server alert: {e}")
@@ -272,17 +272,17 @@ def make_memory_alert_handler(
     chat_id_store: ChatIdStore,
     bot: Bot,
     escape_markdown_fn: Callable[[str], str],
-) -> Callable[[str, str, str, list[tuple[str, int | None]], list[tuple[str, int | None]]], Awaitable[None]]:
+) -> Callable[[str, str, str, list[tuple[str, int | None]], list[tuple[str, int | None]]], Awaitable[bool]]:
     async def on_memory_alert(
         title: str,
         message: str,
         alert_type: str,
         killable: list[tuple[str, int | None]],
         restartable: list[tuple[str, int | None]],
-    ) -> None:
+    ) -> bool:
         chat_ids = chat_id_store.get_all_chat_ids()
         if not chat_ids:
-            return
+            return False
 
         emoji = "\U0001f534" if "Critical" in title else "⚠️"
         alert_text = f"{emoji} {bold_markdown(title, escape_markdown_fn)}\n\n{message}"
@@ -298,7 +298,7 @@ def make_memory_alert_handler(
         restart_rows = [
             [InlineKeyboardButton(
                 text="🔄 Restart " + name + (f" ({format_bytes(mem)})" if mem else ""),
-                callback_data=fit_callback("mem_restart:", name),
+                callback_data=keyed_callback("mem_restart:", name),
             )]
             for name, mem in restartable
         ]
@@ -309,7 +309,7 @@ def make_memory_alert_handler(
             for name, mem in killable:
                 label = f"⏹ Stop {name}" + (f" ({format_bytes(mem)})" if mem else "")
                 buttons.append(
-                    [InlineKeyboardButton(text=label, callback_data=fit_callback("mem_kill:", name))]
+                    [InlineKeyboardButton(text=label, callback_data=keyed_callback("mem_kill:", name))]
                 )
             keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -317,12 +317,13 @@ def make_memory_alert_handler(
             buttons = []
             if killable:
                 target, mem = killable[0]
-                kill_label = f"⏹ Kill {target} Now" + (f" ({format_bytes(mem)})" if mem else "")
-                buttons.append([InlineKeyboardButton(text=kill_label, callback_data=fit_callback("mem_kill:", target))])
-                buttons.append([InlineKeyboardButton(text="❌ Cancel Auto-Kill", callback_data="mem_cancel_kill")])
+                kill_label = f"⏹ Stop {target} now" + (f" ({format_bytes(mem)})" if mem else "")
+                buttons.append([InlineKeyboardButton(text=kill_label, callback_data=keyed_callback("mem_kill:", target))])
+                buttons.append([InlineKeyboardButton(text="❌ Don't stop it", callback_data="mem_cancel_kill")])
             buttons.extend(restart_rows)
             keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
 
+        delivered = False
         for cid in chat_ids:
             try:
                 try:
@@ -337,11 +338,13 @@ def make_memory_alert_handler(
                     # eat a memory alert. Resend as plain text.
                     await send_with_retry(
                         bot.send_message,
-                        chat_id=cid, text=alert_text.replace("*", ""), reply_markup=keyboard,
+                        chat_id=cid, text=markdown_to_plain(alert_text), reply_markup=keyboard,
                         loudness=loudness,
                     )
+                delivered = True
             except Exception as e:
                 logger.error(f"Failed to send memory alert to {cid}: {e}")
+        return delivered
     return on_memory_alert
 
 
@@ -349,15 +352,16 @@ def make_ask_restart_handler(
     chat_id_store: ChatIdStore,
     bot: Bot,
     escape_markdown_fn: Callable[[str], str],
-) -> Callable[[str], Awaitable[None]]:
-    async def on_ask_restart(container: str) -> None:
+) -> Callable[[str], Awaitable[bool]]:
+    async def on_ask_restart(container: str) -> bool:
+        delivered = False
         bold_name = bold_markdown(container, escape_markdown_fn)
         for cid in chat_id_store.get_all_chat_ids():
             text = f"\U0001f4be Memory now at safe levels. Restart {bold_name}?"
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="✅ Yes", callback_data=fit_callback("mem_restart_yes:", container)),
-                    InlineKeyboardButton(text="❌ No", callback_data=fit_callback("mem_restart_no:", container)),
+                    InlineKeyboardButton(text="✅ Yes", callback_data=keyed_callback("mem_restart_yes:", container)),
+                    InlineKeyboardButton(text="❌ No", callback_data=keyed_callback("mem_restart_no:", container)),
                 ]
             ])
             try:
@@ -366,8 +370,10 @@ def make_ask_restart_handler(
                     bot.send_message, chat_id=cid, text=text, parse_mode="Markdown",
                     reply_markup=keyboard, loudness=Loudness.SILENT,
                 )
+                delivered = True
             except Exception as e:
                 logger.error(f"Failed to send restart prompt to {cid}: {e}")
+        return delivered
     return on_ask_restart
 
 

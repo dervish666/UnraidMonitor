@@ -54,6 +54,19 @@ def resolve_container(
     return matches[0], None
 
 
+# Confirmations already acted on, so a second tap does nothing.
+_MAX_CLAIMED = 200
+
+
+def _message_ref(callback: CallbackQuery) -> tuple[int, int] | None:
+    """(chat, message) of the tapped confirmation, or None when Telegram sent none."""
+    chat_id = getattr(getattr(callback.message, "chat", None), "id", None)
+    message_id = getattr(callback.message, "message_id", None)
+    if isinstance(chat_id, int) and isinstance(message_id, int):
+        return chat_id, message_id
+    return None
+
+
 def build_confirmation(action: str, container_name: str, status: str) -> tuple[str, InlineKeyboardMarkup]:
     """Build confirmation message and inline keyboard.
 
@@ -65,6 +78,11 @@ def build_confirmation(action: str, container_name: str, status: str) -> tuple[s
     text = f"""{emoji} {bold_markdown(f"{action.capitalize()} {container_name}?")}
 
 Current status: {escape_markdown(status)}"""
+    if action == "pull":
+        text += (
+            "\n\nThis downloads the latest image, then stops the container and recreates it. "
+            "The old one is kept until the new one stays up."
+        )
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -201,6 +219,7 @@ def create_ctrl_confirm_callback(
     controller: ContainerController,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for control confirmation callback handler."""
+    claimed: dict[tuple[int, int], None] = {}
 
     async def handler(callback: CallbackQuery) -> None:
         data = callback.data or ""
@@ -236,6 +255,17 @@ def create_ctrl_confirm_callback(
         if controller.is_protected(container_name):
             await callback.answer(f"🔒 {container_name} is protected")
             return
+
+        # Two taps arrive as two updates before the keyboard is edited away.
+        # Claimed with no await since the checks, so only one can pass.
+        ref = _message_ref(callback)
+        if ref is not None:
+            if ref in claimed:
+                await callback.answer("Already on it")
+                return
+            claimed[ref] = None
+            while len(claimed) > _MAX_CLAIMED:
+                del claimed[next(iter(claimed))]
 
         await callback.answer()
 

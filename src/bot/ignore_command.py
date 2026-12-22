@@ -313,6 +313,10 @@ def ignore_done_callback(
         # Clear pending state
         selection_state.clear_pending(user_id)
 
+        # Answered before the model runs: Telegram drops a callback left
+        # waiting, and answering it then raised after the ignores were saved.
+        await callback.answer("Working out patterns…" if pattern_analyzer else None)
+
         # Process each selected error (same logic as old ignore_selection_handler)
         added: list[tuple[str, str]] = []
         for i in sorted(selected):
@@ -357,7 +361,6 @@ def ignore_done_callback(
         else:
             text = "Those errors are already ignored."
 
-        await callback.answer()
         if callback.message:
             await safe_edit(callback.message, text, reply_markup=None)
 

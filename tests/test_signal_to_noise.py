@@ -304,6 +304,7 @@ def _memory_monitor(readings):
 
     async def on_alert(title, message, alert_type, killable=None, restartable=None):
         alerts.append(title)
+        return True
 
     config = MemoryConfig(
         enabled=True, warning_threshold=90, critical_threshold=95, safe_threshold=80,

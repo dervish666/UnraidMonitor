@@ -95,6 +95,7 @@ async def test_wizard_refuses_killable_on_a_priority_container(tmp_path):
     wizard = SetupWizard(str(tmp_path / "config.yaml"), MagicMock(), None, None)
     wizard.start(user_id=1)
     session = wizard.get_session_data(1)
+    session.scanned = True
     session.classifications = [ContainerClassification(name="db", image="pg", categories={"priority"})]
     callback = AsyncMock()
     callback.from_user = MagicMock(id=1)

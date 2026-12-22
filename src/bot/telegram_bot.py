@@ -815,6 +815,7 @@ def register_setup_wizard(
         create_adjust_callback,
         create_adjust_done_callback,
         create_relay_callback,
+        create_skip_unraid_callback,
     )
 
     # Middleware blocks non-wizard commands while setup is active
@@ -854,6 +855,10 @@ def register_setup_wizard(
     dp.callback_query.register(
         create_relay_callback(wizard),
         F.data.startswith("setup:relay:"),
+    )
+
+    dp.callback_query.register(
+        create_skip_unraid_callback(wizard), F.data == "setup:skip_unraid",
     )
 
     if register_start:

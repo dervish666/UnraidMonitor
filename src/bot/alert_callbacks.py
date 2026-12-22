@@ -36,6 +36,7 @@ from src.services.diagnostic import DiagnosticService
 from src.utils.formatting import (
     escape_markdown, validate_container_name, extract_alert_container, fit_callback,
     format_duration_minutes, format_bytes, keyed_callback, safe_edit, safe_reply, resolve_cut_name,
+    resolve_keyed_name,
 )
 from src.bot.diagnose_command import diagnosis_reply
 from src.utils.sanitize import sanitize_logs_for_display
@@ -70,6 +71,15 @@ async def _validate_and_resolve(
         resolved = resolve_cut_name(container_name, pool) if pool is not None else None
         if resolved is None:
             await callback.answer("Name too long for this button; use the command with the full name")
+            return None
+        container_name = resolved
+    elif container_name.startswith("#"):
+        # A keyed_callback() stand-in: it matches only the name it was made
+        # from, where a cut prefix takes whichever container shares it now.
+        pool = state.get_all_names() if state else (candidates() if candidates else ())
+        resolved = resolve_keyed_name(container_name, pool)
+        if resolved is None:
+            await callback.answer("I can't find that container any more")
             return None
         container_name = resolved
     if not validate_container_name(container_name):
@@ -453,7 +463,12 @@ def mem_kill_callback(
     known = state.get_all_names if state else None
 
     async def handler(callback: CallbackQuery) -> None:
-        # Format: mem_kill:container_name
+        # Format: mem_kill:container_name, or its keyed_callback() key. A cut
+        # name (alerts sent before keys) can point at a different container by
+        # now, and this button stops it without asking.
+        if (callback.data or "").endswith("…"):
+            await callback.answer("This button is from an older version; use /stop with the name")
+            return
         container_name = await _parse_container_callback(callback, candidates=known)
         if container_name is None:
             return

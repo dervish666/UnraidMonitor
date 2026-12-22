@@ -290,6 +290,7 @@ async def test_array_disk_fault_capacity_episode(quiet: bool) -> None:
         ("Disk 1 disabled", Loudness.URGENT),
         ("Still over after 6h", Loudness.SILENT),
         ("Array usage back to normal", Loudness.SILENT),
+        ("Disk 1 back to normal", Loudness.SILENT),
     ])
 
 

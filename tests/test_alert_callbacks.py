@@ -393,7 +393,7 @@ class TestMuteCallback:
         await handler(mock_callback)
 
         mute_manager.add_mute.assert_called_once_with("plex", timedelta(minutes=60))
-        mock_callback.answer.assert_called_once_with("Muted plex for 1 hour(s)")
+        mock_callback.answer.assert_called_once_with("Muted plex for 1 hour")
 
     @pytest.mark.asyncio
     async def test_mute_no_manager(self, state, mock_callback):
@@ -440,7 +440,7 @@ class TestMuteCallback:
 
         await handler(mock_callback)
 
-        mock_callback.answer.assert_called_once_with("Muted plex for 30 minute(s)")
+        mock_callback.answer.assert_called_once_with("Muted plex for 30 minutes")
 
     @pytest.mark.asyncio
     async def test_mute_duration_hours(self, state, mock_callback):
@@ -452,7 +452,7 @@ class TestMuteCallback:
 
         await handler(mock_callback)
 
-        mock_callback.answer.assert_called_once_with("Muted plex for 2 hour(s)")
+        mock_callback.answer.assert_called_once_with("Muted plex for 2 hours")
 
     @pytest.mark.asyncio
     async def test_mute_duration_days(self, state, mock_callback):
@@ -464,7 +464,7 @@ class TestMuteCallback:
 
         await handler(mock_callback)
 
-        mock_callback.answer.assert_called_once_with("Muted plex for 2 day(s)")
+        mock_callback.answer.assert_called_once_with("Muted plex for 2 days")
 
     @pytest.mark.asyncio
     async def test_mute_invalid_callback_data(self, state, mock_callback):
