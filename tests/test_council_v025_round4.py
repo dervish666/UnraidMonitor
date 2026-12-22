@@ -2,16 +2,19 @@
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import docker
 import pytest
+from aiogram.types import Message
 
-from src.bot.alert_callbacks import mem_restart_yes_callback
+from src.bot.alert_callbacks import mem_restart_no_callback, mem_restart_yes_callback
 from src.bot.nl_handler import create_nl_confirm_callback, create_nl_handler
 from src.bot.unraid_commands import _format_disk_line
 from src.constants import NOTIFICATION_MAX_PAGES, NOTIFICATION_PAGE_SIZE
+from src.utils.sanitize import redact_secrets
 from tests.test_council_v025_gaps import _run_events
 from tests.test_council_v025_memory import Host
 from tests.test_council_v025_monitors import _paged_client
@@ -33,7 +36,99 @@ async def test_a_failed_inspect_after_a_rename_keeps_the_owed_alert(tmp_path, mo
     assert len(bot.texts) == 1 and "new" in bot.texts[0]
 
 
+async def test_a_rename_of_a_replacement_does_not_inherit_the_old_announcement(tmp_path, monkeypatch):
+    monitor, bot, rename = _renamed(tmp_path, monkeypatch)
+    monitor._unhealthy_alerted["old"] = "predecessor"
+    await _run_events(monitor, [rename])
+    await monitor._reconcile_unhealthy()
+    assert len(bot.texts) == 1 and "new" in bot.texts[0]
+
+
+async def test_a_renamed_announcement_survives_a_bot_restart(tmp_path, monkeypatch):
+    monitor, _, rename = _renamed(tmp_path, monkeypatch)
+    monitor._alerted_path = str(tmp_path / "alerted.json")
+    await monitor._reconcile_unhealthy()
+    await _run_events(monitor, [rename])
+    assert json.loads((tmp_path / "alerted.json").read_text()) == {"new": "one"}
+
+
+async def test_a_reconcile_pass_during_a_rename_does_not_lose_the_alert(tmp_path, monkeypatch):
+    monitor, bot, rename = _renamed(tmp_path, monkeypatch)
+    loop, renamed = asyncio.get_running_loop(), monitor._client.containers.get.return_value
+
+    def get(_name):
+        asyncio.run_coroutine_threadsafe(monitor._reconcile_unhealthy(), loop).result(2)
+        return renamed
+
+    monitor._client.containers.get.side_effect = get
+    await _run_events(monitor, [rename])
+    await monitor._reconcile_unhealthy()
+    assert len(bot.texts) == 1 and "new" in bot.texts[0]
+
+
 # --- Restart questions ------------------------------------------------------------
+
+
+async def test_every_question_still_going_out_is_withdrawn():
+    host, hang = Host("a", "b"), asyncio.Event()
+    await host.at(97)
+    assert await host.stop_next()
+    await host.monitor._handle_critical(97)
+    assert await host.stop_next()
+    host.monitor._on_ask_restart = lambda _name: hang.wait()
+    host.monitor._check_interval = 0.001
+    await host.at(60, times=3)
+    assert len(host.monitor._late_sends) == 2
+    await host.at(85)
+    await _until(lambda: not host.monitor._late_sends)
+    assert not host.monitor._restart_asked
+
+
+async def test_no_while_yes_is_starting_the_container_promises_nothing():
+    host = Host("a")
+    await host.at(97)
+    assert await host.stop_next()
+    await host.at(60, times=2)
+    loop = asyncio.get_running_loop()
+    no = SimpleNamespace(data="mem_restart_no:a", answer=AsyncMock(), message=MagicMock())
+    again = SimpleNamespace(data="mem_restart_yes:a", answer=AsyncMock(), message=MagicMock())
+    get = host.monitor._docker.containers.get.side_effect
+
+    def slow(name):
+        tap = mem_restart_no_callback(host.monitor)(no)
+        asyncio.run_coroutine_threadsafe(tap, loop).result(2)
+        return get(name)
+
+    host.monitor._docker.containers.get.side_effect = slow
+    yes = SimpleNamespace(data="mem_restart_yes:a", answer=AsyncMock(), message=MagicMock())
+    await mem_restart_yes_callback(host.monitor)(yes)
+    assert "a" in host.running
+    assert "question is closed" in no.answer.await_args.args[0]
+    assert await host.monitor.confirm_restart("a") is None
+    await mem_restart_yes_callback(host.monitor)(again)
+    assert "question is closed" in again.answer.await_args.args[0]
+
+
+async def test_a_double_tap_on_yes_does_not_report_a_failure():
+    message = MagicMock(spec=Message, edit_text=AsyncMock(), answer=AsyncMock())
+    monitor = MagicMock(killed_containers=["a"])
+    monitor.restart_pressure.return_value = None
+    monitor.confirm_restart = AsyncMock(return_value=None)
+    tap = SimpleNamespace(data="mem_restart_yes:a", answer=AsyncMock(), message=message)
+    await mem_restart_yes_callback(monitor)(tap)
+    message.edit_text.assert_not_awaited()
+
+
+async def test_a_failed_start_keeps_the_question_open_without_asking_again():
+    host = Host("a")
+    await host.at(97)
+    assert await host.stop_next()
+    await host.at(60, times=2)
+    host.monitor._docker.containers.get.side_effect = RuntimeError("busy")
+    assert await host.monitor.confirm_restart("a") is False
+    assert host.monitor.killed_containers == ["a"]
+    await host.at(60, times=2)
+    assert host.asked == ["a"]
 
 
 async def test_a_restart_question_still_going_out_is_withdrawn_when_memory_climbs():
@@ -109,6 +204,141 @@ async def test_the_countdown_runs_once_from_the_alert_or_from_a_send_that_hangs(
     await host.monitor._handle_critical(97)
     assert host.monitor.get_pending_kill() == "b"
     assert not host.monitor._countdown_spent
+
+
+async def test_a_target_dropped_before_its_countdown_is_reported():
+    host = Host("a", "b")
+    await host.at(97)
+    assert await host.stop_next()
+    await host.monitor._handle_critical(97)
+    await host.at(91)
+    assert host.monitor.get_pending_kill() is None
+    assert host.titles[-2:] == ["Memory Critical", "Container Not Stopped"]
+    assert "b was left running" in host.alerts[-1][1]
+
+
+async def test_a_stop_alert_still_going_out_is_withdrawn_with_its_target():
+    host, hang = Host("a"), asyncio.Event()
+    host.monitor._on_alert = lambda *_: hang.wait()
+    host.percent = 97
+    real_wait = asyncio.wait
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            "src.monitors.memory_monitor.asyncio.wait",
+            lambda tasks, timeout: real_wait(tasks, timeout=0.001),
+        )
+        await host.monitor._check_memory()
+    alert = host.monitor._alert_send
+    host.percent = 91
+    await host.monitor._check_level()
+    await asyncio.sleep(0.001)
+    assert alert.cancelled()
+
+
+async def test_restarting_another_container_leaves_the_countdown_running():
+    host = Host("a", "b", killable=["a"])
+    await host.at(97)
+    await host.monitor.restart_container("b")
+    assert await host.stop_next()
+
+
+async def test_a_target_the_user_spared_is_not_reported():
+    host = Host("a")
+    await host.at(97)
+    assert await host.monitor.cancel_pending_kill()
+    await host.at(91)
+    assert host.titles == ["Memory Critical"]
+
+
+@pytest.mark.parametrize("act", ["kill_container", "restart_container"])
+@pytest.mark.parametrize("spared", [True, False])
+async def test_a_stop_or_restart_after_a_no_does_not_undo_it(act, spared):
+    host = Host("a", "b")
+    host.monitor._config.stabilization_wait = 0
+    await host.at(97)
+    if spared:
+        assert await host.monitor.cancel_pending_kill()
+    await getattr(host.monitor, act)("a")
+    assert not await host.stop_next()
+    await host.at(97)
+    assert (host.monitor.get_pending_kill() is None) is spared
+
+
+async def test_a_withdrawn_alert_that_had_just_failed_is_not_owed():
+    host = Host("a")
+    host.monitor._check_interval = 0
+    failing = asyncio.Event()
+
+    async def alert(*_):
+        await failing.wait()
+        return False
+
+    await host.monitor._send_alert(alert())
+    failing.set()
+    while not host.monitor._alert_send.done():
+        await asyncio.sleep(0)
+    assert host.monitor._late_sends, "its failure is not known yet"
+    host.monitor._withdraw_alert()
+    await asyncio.sleep(0.001)
+    assert not host.monitor._alert_owed
+
+
+# --- Redaction --------------------------------------------------------------------
+
+_BASIC = "Basic dXNlcjpodW50ZXIy"
+_VALUES = [
+    _BASIC, "NTLM TlRMTVNTUAADAAAAhunter2", "Vendor hunter2",
+    'Digest username="hunter1", response="hunter2"',
+]
+
+
+@pytest.mark.parametrize("value", _VALUES)
+def test_a_header_is_redacted_however_it_is_logged(value):
+    header, listed = {"Authorization": value, "ok": "kept"}, {"Authorization": [value], "ok": "kept"}
+    pair = {"name": "Authorization", "value": value}
+    quoted = json.dumps(value)
+    kept = [
+        str({"body": json.dumps(header)}),
+        json.dumps({"msg": json.dumps(listed)}),
+        '{"HTTP_AUTHORIZATION"=>%s, "ok"=>"kept"}' % quoted,
+    ]
+    lines = [
+        *kept, json.dumps(listed), str({"h": json.dumps(f"Authorization: {value}")}),
+        json.dumps(pair), json.dumps({"msg": json.dumps(pair)}),
+        f'headers["Authorization"] = {quoted}', json.dumps({"m": f'headers["Authorization"] = {quoted}'}),
+        f'["HTTP_AUTHORIZATION"]=> string(22) "{value}"', f"<Authorization>{value}</Authorization>",
+    ]
+    for line in lines:
+        redacted = redact_secrets(line)
+        assert not any(part in redacted for part in ("hunter", "dXNlcj", "TlRMTV")), line
+    assert all("kept" in redact_secrets(line) for line in kept)
+
+
+@pytest.mark.parametrize("credential", [
+    _BASIC, _BASIC[:-1], _BASIC[:-3], "NTLM TlRMTVNTUAADAAAA", "Negotiate YIIhunter2hunter2",
+])
+def test_a_credential_is_known_by_its_shape(credential):
+    scheme, secret = credential.split()
+    assert redact_secrets(f"sent {credential} upstream") == f"sent {scheme} ***REDACTED*** upstream"
+
+
+@pytest.mark.parametrize("prose", [
+    "basic authentication failed", "Basic functionality works", "Negotiate connection settings",
+    "Basic YWFhGjph",
+])
+def test_words_after_a_scheme_name_are_left_alone(prose):
+    assert redact_secrets(prose) == prose
+
+
+@pytest.mark.parametrize("unit", [
+    'authorization"="\\', '"authorization:\\"', 'authorization","value":"', "Basic ",
+    'authorization\\","\\value\\"', "authorization>",
+])
+def test_repeated_header_parts_do_not_stall_the_redaction(unit):
+    for line in (unit * (40000 // len(unit)), unit + "\\" * 40000):
+        started = time.perf_counter()
+        redact_secrets(line)
+        assert time.perf_counter() - started < 1
 
 
 # --- Notification relay -----------------------------------------------------------

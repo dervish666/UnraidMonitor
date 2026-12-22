@@ -667,6 +667,8 @@ def mem_restart_yes_callback(
         await callback.answer(f"Restarting {container_name}...")
 
         success = await memory_monitor.confirm_restart(container_name)
+        if success is None:
+            return  # a second tap; the first one reports
 
         if isinstance(callback.message, Message):
             if success:

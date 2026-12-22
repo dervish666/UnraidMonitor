@@ -227,7 +227,7 @@ async def test_critical_falling_straight_to_safe_ends_the_event():
     await host.at(60)
     assert host.monitor._state is MemoryState.NORMAL
     await host.at(92)
-    assert host.titles == ["Memory Critical", "Memory Warning"]
+    assert host.titles == ["Memory Critical", "Container Not Stopped", "Memory Warning"]
 
 
 @pytest.mark.parametrize("trouble", ["docker_down", "telegram_down"])

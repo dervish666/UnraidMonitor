@@ -1,5 +1,6 @@
 """Input sanitization utilities for AI prompt injection prevention."""
 
+import base64
 import re
 import unicodedata
 from typing import Callable
@@ -99,31 +100,53 @@ _AUTH_SCHEME = r"((?:Basic|Bearer|Digest|Token|ApiKey|Negotiate|NTLM)[ \t]+)?"
 # know (NTLM, AWS4-HMAC-SHA256, a vendor's own), so the whole field goes: to
 # the closing quote when the header or its value is quoted, and to the end of
 # the line when neither is. The name may follow an underscore, as in the
-# HTTP_AUTHORIZATION of a CGI or WSGI dump, or sit in PHP's [..] => . Apart from the rest because no literal prefix lets
-# ``re`` skip ahead: tried on every log line, they were a fifth of the cost.
+# HTTP_AUTHORIZATION of a CGI or WSGI dump, or sit in brackets, as in PHP's
+# [..] => and headers["Authorization"] = . The value may be the next field, as
+# in {"name": "Authorization", "value": "..."}. A run of backslashes is taken
+# whole (possessive), with the quote it escapes: repr() of JSON doubles them.
+# Apart from the rest because no literal prefix lets ``re`` skip ahead: tried
+# on every log line, they were a fifth of the cost.
 _AUTH_HEADER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(
         r"(?i)([\"'])((?:proxy-)?authorization[ \t]*[=:][ \t]*)" + _AUTH_SCHEME
-        + r"(?:\\.|(?!\1)[^\\\r\n])+"
+        + r"(?:(?!\1)[^\\\r\n]|\\++[^\r\n]?)+"
     ), r"\1\2\3***REDACTED***"),
     # "authorization": "...", and the ('authorization', '...') of a header list.
     (re.compile(
-        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization[\"']?[ \t]*[=:,]>?[ \t]*b?([\"']))" + _AUTH_SCHEME
-        + r"(?:\\.|(?!\2)[^\\\r\n])+"
+        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization[\"']?\]?[ \t]*[=:,]>?[ \t]*"
+        r"(?:[\"']value[\"'][ \t]*:[ \t]*)?b?([\"']))" + _AUTH_SCHEME
+        + r"(?:(?!\2)[^\\\r\n]|\\++[^\r\n]?)+"
     ), r"\1\3***REDACTED***"),
     # The same inside a JSON string, where every quote is escaped. The value
     # ends at a quote behind as many backslashes as the one that opened it; a
-    # longer run is a quote inside the value (Digest has several). Each run is
-    # taken whole (possessive), or a long one is scanned again from every step.
+    # longer run is a quote inside the value (Digest has several). Go logs the
+    # value as a list.
     (re.compile(
-        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization\\+[\"'][ \t]*[=:,]>?[ \t]*(\\+)([\"']))" + _AUTH_SCHEME
+        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization\\+[\"']\]?[ \t]*[=:,]>?[ \t]*"
+        r"(?:\\+[\"']value\\+[\"'][ \t]*:[ \t]*)?\[?(\\+)([\"']))" + _AUTH_SCHEME
         + r"(?:[^\\\r\n]|(?!\2\3)\\++)+"
     ), r"\1\4***REDACTED***"),
     (re.compile(
-        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization[\"'\]]?[ \t]*[=:]>?[ \t]*)"
-        r"(?![\"'\s]|(?:\w+[ \t]+)?\*\*\*REDACTED)" + _AUTH_SCHEME + r"[^\r\n]+"
+        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization(?:[\"']?\]?[ \t]*[=:]>?[ \t]*|>))"
+        r"(?![>\"'\s]|(?:\w+[ \t]+)?\*\*\*REDACTED)" + _AUTH_SCHEME + r"[^\r\n]+"
     ), r"\1\2***REDACTED***"),
 ]
+
+def _redact_basic(match: re.Match[str]) -> str:
+    """Drop Basic credentials, which are base64 of ``user:password``.
+
+    Decoding tells them from prose such as "basic authentication", so they are
+    found whatever syntax surrounds them. A clipped one is decoded as far as it
+    goes.
+    """
+    value = match.group(2).rstrip("=")
+    if len(value) % 4 == 1:
+        value = value[:-1]
+    decoded = base64.b64decode(value + "=" * (-len(value) % 4))
+    if b":" not in decoded or any(byte < 0x20 for byte in decoded):
+        return match.group(0)
+    return f"{match.group(1)}***REDACTED***"
+
 
 # Pre-compile patterns for sensitive data redaction
 _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
@@ -140,6 +163,10 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     # Bearer tokens. Before key=value, which would take "Bearer" itself as the
     # value of "token: Bearer abc..." and leave the token after it.
     (re.compile(r"(?i)Bearer\s+[\w\-\.+/=]+"), "Bearer ***REDACTED***"),
+    # The other schemes whose credential is known by its own shape, for a
+    # header written in a way the patterns above do not know.
+    (re.compile(r"(?i)\b(Basic[ \t]+)([A-Za-z0-9+/]{4,}={0,2})"), _redact_basic),
+    (re.compile(r"\b((?i:NTLM|Negotiate)[ \t]+)(?:TlRM|YI)[A-Za-z0-9+/=]{8,}"), r"\1***REDACTED***"),
     # key=value / key: value credentials, including base64 values. The key
     # may be quoted ("password": "x" in JSON logs), and a quoted value is
     # taken whole through its closing quote, escaped quotes and spaces

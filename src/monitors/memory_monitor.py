@@ -120,8 +120,8 @@ class MemoryMonitor:
         self._countdown_token = ""
         # The countdown ran out while its alert was still being sent.
         self._countdown_spent = False
-        # The restart question that may still be going out, by container.
-        self._question_send: tuple[str, asyncio.Future[bool]] | None = None
+        # Restart questions that may still be going out, by container.
+        self._question_sends: dict[str, asyncio.Future[bool]] = {}
         # Sends that outlasted the time the loop waits for one.
         self._late_sends: set[asyncio.Future[bool]] = set()
         # The latest warning or critical alert, which may still be going out.
@@ -296,6 +296,15 @@ class MemoryMonitor:
         del self._owed_results[:-MEMORY_MAX_OWED_RESULTS]
         self._send_owed_results()
 
+    def _report_not_stopped(self, name: str, percent: float) -> None:
+        self._report(
+            "Container Not Stopped",
+            f"Memory is at {percent:.1f}%, back under the {self._config.critical_threshold}% limit, "
+            f"so {escape_markdown(name)} was left running. "
+            "If it turns critical again, you get a new countdown.",
+            alert_type="notice",
+        )
+
     def _send_owed_results(self) -> None:
         """Start sending what is owed, unless a send is still under way."""
         if self._owed_results and (self._result_sender is None or self._result_sender.done()):
@@ -331,7 +340,7 @@ class MemoryMonitor:
         """Read memory and handle state transitions."""
         percent = self.get_memory_percent()
         if percent > self._config.safe_threshold:
-            self._withdraw_question()
+            self._withdraw_questions()
 
         if self._state == MemoryState.NORMAL:
             if percent >= self._config.critical_threshold:
@@ -362,6 +371,11 @@ class MemoryMonitor:
             # which it could not do while parked here after a cancelled or
             # skipped kill.
             if percent < self._config.critical_threshold - MEMORY_CRITICAL_EXIT_MARGIN:
+                dropped, cancel = self._pending_kill, self._kill_cancel_event
+                if dropped and not (cancel and cancel.is_set()):
+                    # Its "Will stop" alert went out just before this reading.
+                    self._withdraw_alert()
+                    self._report_not_stopped(dropped, percent)
                 self._drop_pending_kill()
                 self._selection_failed = False
                 if self._killed_containers:
@@ -456,24 +470,22 @@ class MemoryMonitor:
         # overwritten; taken back when no chat got the question.
         self._restart_asked.add(name)
         question = asyncio.ensure_future(self._on_ask_restart(name))
-        self._question_send = (name, question)
+        self._question_sends[name] = question
         await self._send_bounded(
             question, self._check_interval, lambda: self._restart_asked.discard(name),
         )
 
-    def _withdraw_question(self) -> None:
-        """Take back a restart question still going out; it is asked again later.
+    def _withdraw_questions(self) -> None:
+        """Take back restart questions still going out; they are asked again later.
 
         "Memory now at safe levels" used to arrive in the middle of the next
         pressure event, with a Yes that started the container.
         """
-        if self._question_send is None:
-            return
-        name, question = self._question_send
-        self._question_send = None
-        if not question.done():
-            question.cancel()
-            self._restart_asked.discard(name)
+        for name, question in self._question_sends.items():
+            if not question.done():
+                question.cancel()
+                self._restart_asked.discard(name)
+        self._question_sends.clear()
 
     def restart_pressure(self) -> float | None:
         """Memory in percent when it is too high to start a stopped container."""
@@ -603,12 +615,15 @@ class MemoryMonitor:
         """
         self._withdraw_alert()
 
-        def failed() -> None:
-            self._alert_owed = True
+        send = self._alert_send = asyncio.ensure_future(alert)
 
-        self._alert_send = asyncio.ensure_future(alert)
+        def failed() -> None:
+            # Not for one withdrawn in the moment between its failure and this.
+            if self._alert_send is send:
+                self._alert_owed = True
+
         return await self._send_bounded(
-            self._alert_send, self._check_interval if limit is None else limit, failed,
+            send, self._check_interval if limit is None else limit, failed,
         )
 
     async def _send_bounded(
@@ -717,13 +732,7 @@ class MemoryMonitor:
             else:
                 logger.info(f"Memory recovered, not killing {container_name}")
                 self._retarget_later()
-                self._report(
-                    "Container Not Stopped",
-                    f"Memory is at {percent:.1f}%, back under the {self._config.critical_threshold}% limit, "
-                    f"so {escape_markdown(container_name)} was left running. "
-                    "If it turns critical again, you get a new countdown.",
-                    alert_type="notice",
-                )
+                self._report_not_stopped(container_name, percent)
 
             self._pending_kill = None
             self._kill_cancel_event = None
@@ -743,8 +752,7 @@ class MemoryMonitor:
         Returns True if there was one to cancel.
 
         On its own this is the user's no: nothing else is chosen until memory
-        leaves the critical band. The Stop and Restart buttons cancel too, but
-        they mean "this one instead", so they call ``_retarget_later()``.
+        leaves the critical band.
         """
         async with self._kill_lock:
             if token is not None and token != self._countdown_token:
@@ -754,6 +762,19 @@ class MemoryMonitor:
                 self._retarget_at = None
                 return True
             return False
+
+    async def _cancel_for_another(self, target: str | None = None) -> None:
+        """End the countdown, only that of *target* if given, for a Stop or Restart tap.
+
+        They mean "this one instead", so another target is lined up if that was
+        not enough. Not after a "Don't stop it": that answer stands.
+        """
+        async with self._kill_lock:
+            cancel = self._kill_cancel_event
+            if cancel is None or cancel.is_set() or target not in (None, self._pending_kill):
+                return
+            cancel.set()
+            self._retarget_later()
 
     async def kill_container(self, name: str) -> KillResult:
         """Kill a container immediately (from button press).
@@ -767,8 +788,7 @@ class MemoryMonitor:
             return KillResult(False, name)
 
         # Cancel any pending auto-kill to avoid double-stopping
-        if await self.cancel_pending_kill():
-            self._retarget_later()
+        await self._cancel_for_another()
 
         # Capture usage before stopping -- afterwards the container is gone.
         freed = await self._container_memory_bytes(name)
@@ -808,10 +828,7 @@ class MemoryMonitor:
         memory. Returns a KillResult whose freed_bytes is what the container
         was using just before the restart.
         """
-        async with self._kill_lock:
-            if self._pending_kill == name and self._kill_cancel_event:
-                self._kill_cancel_event.set()
-                self._retarget_later()
+        await self._cancel_for_another(name)
 
         # Capture usage before restarting -- afterwards it starts fresh.
         freed = await self._container_memory_bytes(name)
@@ -832,14 +849,17 @@ class MemoryMonitor:
             logger.error(f"Failed to restart container {name}: {e}")
             return KillResult(False, name)
 
-    async def confirm_restart(self, name: str) -> bool:
-        """Confirm restart of a killed container.
+    async def confirm_restart(self, name: str) -> bool | None:
+        """Start a stopped container whose restart question was answered with Yes.
 
-        Returns True if container was started successfully.
+        Returns whether it started, or None when another tap answered first.
         """
         async with self._kill_lock:
             if name not in self._killed_containers:
-                return False
+                return None
+            # Before the start, which takes seconds: a No in that time used to
+            # be told "It will stay stopped".
+            self._settle_offer(name)
 
         try:
             def _do_start() -> None:
@@ -849,13 +869,15 @@ class MemoryMonitor:
             await asyncio.to_thread(_do_start)
 
             async with self._kill_lock:
-                self._settle_offer(name)
                 logger.info(f"Restarted container {name}")
                 self._end_recovery_if_answered()
 
             return True
         except Exception as e:
             logger.error(f"Failed to restart container {name}: {e}")
+            # Still stopped by the monitor, and the question was asked.
+            self._record_stopped(name)
+            self._restart_asked.add(name)
             return False
 
     async def decline_restart(self, name: str) -> None:
