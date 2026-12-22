@@ -280,6 +280,7 @@ def make_memory_alert_handler(
         killable: list[tuple[str, int | None]],
         restartable: list[tuple[str, int | None]],
         countdown_token: str = "",
+        on_arrival: Callable[[], None] | None = None,
     ) -> bool:
         chat_ids = chat_id_store.get_all_chat_ids()
         if not chat_ids:
@@ -347,6 +348,8 @@ def make_memory_alert_handler(
                         loudness=loudness,
                     )
                 delivered = True
+                if on_arrival is not None:
+                    on_arrival()  # the next chat may hang for minutes
             except Exception as e:
                 logger.error(f"Failed to send memory alert to {cid}: {e}")
         return delivered

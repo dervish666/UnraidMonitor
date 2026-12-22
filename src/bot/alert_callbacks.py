@@ -654,21 +654,34 @@ def mem_restart_yes_callback(
         if container_name is None:
             return
 
-        percent = memory_monitor.restart_pressure()
-        if percent is not None:
-            # The question can be hours old, or have sat in a slow Telegram.
-            await callback.answer(
+        def too_full() -> str | None:
+            """The question can be hours old, or have sat in a slow Telegram."""
+            percent = memory_monitor.restart_pressure()
+            if percent is None:
+                return None
+            return (
                 f"Memory is at {percent:.0f}% again, so {container_name[:60]} stays stopped for now. "
-                "Tap Yes once it drops, or use /start",
-                show_alert=True,
+                "Tap Yes once it drops, or use /start"
             )
+
+        refusal = too_full()
+        if refusal is not None:
+            await callback.answer(refusal, show_alert=True)
             return
 
         await callback.answer(f"Restarting {container_name}...")
 
         success = await memory_monitor.confirm_restart(container_name)
         if success is None:
-            return  # a second tap; the first one reports
+            # A second tap, which the first one reports for, or memory that
+            # climbed while Telegram took the answer above.
+            refusal = too_full()
+            if (
+                refusal is not None and container_name in memory_monitor.killed_containers
+                and isinstance(callback.message, Message)
+            ):
+                await callback.message.answer(refusal)
+            return
 
         if isinstance(callback.message, Message):
             if success:

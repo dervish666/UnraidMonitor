@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,12 +15,14 @@ from src.bot.alert_callbacks import mem_restart_no_callback, mem_restart_yes_cal
 from src.bot.nl_handler import create_nl_confirm_callback, create_nl_handler
 from src.bot.unraid_commands import _format_disk_line
 from src.constants import NOTIFICATION_MAX_PAGES, NOTIFICATION_PAGE_SIZE
+from src.monitor_callbacks import make_memory_alert_handler
 from src.utils.sanitize import redact_secrets
-from tests.test_council_v025_gaps import _run_events
+from tests.test_council_v025_gaps import _info, _run_events
 from tests.test_council_v025_memory import Host
-from tests.test_council_v025_monitors import _paged_client
+from tests.test_council_v025_monitors import _lifecycle, _paged_client
 from tests.test_council_v025_round2 import _array
 from tests.test_council_v025_round3 import _Loop, _renamed, _until
+from tests.test_event_sequences import _docker_monitor
 from tests.test_nl_confirmation import Chat, _ask, _controller, _end, _processor, _tool_turn
 from tests.test_notification_monitor import _monitor, _notification
 
@@ -66,6 +69,33 @@ async def test_a_reconcile_pass_during_a_rename_does_not_lose_the_alert(tmp_path
     assert len(bot.texts) == 1 and "new" in bot.texts[0]
 
 
+@pytest.mark.parametrize("cid,kept", [("one", "unhealthy"), ("two", "healthy")])
+async def test_a_health_event_counts_when_its_inspect_fails(tmp_path, monkeypatch, cid, kept):
+    monitor, _, _ = _renamed(tmp_path, monkeypatch, health="healthy")
+    monitor._client.containers.get.side_effect = docker.errors.APIError("busy")
+    await _run_events(monitor, [_lifecycle("old", "health_status: unhealthy", cid)])
+    assert monitor.state_manager.get("old").health == kept
+
+
+@pytest.mark.parametrize("renamed,status", [(True, "running"), (False, "running"), (False, "exited")])
+async def test_a_muted_alert_survives_failed_inspects(tmp_path, monkeypatch, renamed, status):
+    """It was dropped for the "healthy" the state still had."""
+    monkeypatch.chdir(tmp_path)
+    monitor, bot, mutes = _docker_monitor(tmp_path, [])
+    monitor.state_manager.update(_info("old", "one", status))
+    monitor._client.containers.get.side_effect = docker.errors.APIError("busy")
+    mutes.add_mute("old", timedelta(minutes=5))
+    await _run_events(monitor, [_lifecycle("old", "health_status: unhealthy", "one")])
+    assert bot.texts == []
+    mutes.remove_mute("old")
+    if renamed:
+        rename = _lifecycle("new", "rename", "one")
+        rename["Actor"]["Attributes"]["oldName"] = "/old"
+        await _run_events(monitor, [rename])
+    await monitor._reconcile_unhealthy()
+    assert len(bot.texts) == 1
+
+
 # --- Restart questions ------------------------------------------------------------
 
 
@@ -109,14 +139,39 @@ async def test_no_while_yes_is_starting_the_container_promises_nothing():
     assert "question is closed" in again.answer.await_args.args[0]
 
 
-async def test_a_double_tap_on_yes_does_not_report_a_failure():
+async def test_yes_starts_nothing_when_memory_climbs_during_the_answer():
+    host = Host("a")
+    await host.at(97)
+    assert await host.stop_next()
+    await host.at(60, times=2)
+
+    async def slow_answer(*_, **__):
+        host.percent = 99
+
+    message = MagicMock(spec=Message, edit_text=AsyncMock(), answer=AsyncMock())
+    tap = SimpleNamespace(data="mem_restart_yes:a", answer=slow_answer, message=message)
+    await mem_restart_yes_callback(host.monitor)(tap)
+    assert not host.running
+    assert host.monitor.killed_containers == ["a"], "the question stays open"
+    assert "99% again" in message.answer.await_args.args[0]
+    message.edit_text.assert_not_awaited()
+
+
+@pytest.mark.parametrize("percent", [None, 99])
+async def test_a_double_tap_on_yes_does_not_report_a_failure(percent):
     message = MagicMock(spec=Message, edit_text=AsyncMock(), answer=AsyncMock())
     monitor = MagicMock(killed_containers=["a"])
     monitor.restart_pressure.return_value = None
-    monitor.confirm_restart = AsyncMock(return_value=None)
+
+    async def answered_by_the_first_tap(_name):
+        monitor.killed_containers = []
+        monitor.restart_pressure.return_value = percent
+
+    monitor.confirm_restart = answered_by_the_first_tap
     tap = SimpleNamespace(data="mem_restart_yes:a", answer=AsyncMock(), message=message)
     await mem_restart_yes_callback(monitor)(tap)
     message.edit_text.assert_not_awaited()
+    message.answer.assert_not_awaited()
 
 
 async def test_a_failed_start_keeps_the_question_open_without_asking_again():
@@ -173,37 +228,59 @@ async def test_yes_does_not_start_a_container_while_memory_is_high(percent, star
 # --- The countdown ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("arrives", [False, True])
-async def test_the_countdown_runs_once_from_the_alert_or_from_a_send_that_hangs(monkeypatch, arrives):
-    host, waits = Host("a", "b"), []
+@pytest.mark.parametrize("outcome,left", [
+    ("delivered", 60), ("reaches two chats, hangs", 40), ("hangs", 0), ("fails", 10),
+])
+async def test_the_countdown_runs_from_the_first_chat_that_has_the_alert(monkeypatch, outcome, left):
+    """The first chat is reached after 40 s, the send ends after 50, or hangs past 60."""
+    host, waits, clock = Host("a", "b"), [], [1000.0]
     host.monitor._config.kill_delay_seconds = 60
     real_wait, real_wait_for = asyncio.wait, asyncio.wait_for
 
-    async def alert(title, *_):
-        if title == "Memory Critical" and not arrives:
+    async def alert(title, _message, _type, _killable, _restartable, _token, arrived):
+        clock[0] = 1040
+        if outcome in ("delivered", "reaches two chats, hangs"):
+            arrived()
+        clock[0] = 1050
+        if "hangs" in outcome:
+            if outcome != "hangs":
+                arrived()  # a second chat, still inside the first one's countdown
+            clock[0] = 1060
             await asyncio.Event().wait()
-        return True
-
-    def wait(tasks, timeout):
-        return real_wait(tasks, timeout=0.01)
+        return outcome == "delivered"
 
     def wait_for(awaitable, timeout):
-        waits.append(timeout)
+        waits.append(round(timeout))
         return real_wait_for(awaitable, 0.001)
 
+    monkeypatch.setattr("src.monitors.memory_monitor.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(
+        "src.monitors.memory_monitor.asyncio.wait",
+        lambda tasks, timeout: real_wait(tasks, timeout=0.01),
+    )
     host.monitor._on_alert = alert
-    monkeypatch.setattr("src.monitors.memory_monitor.asyncio.wait", wait)
-    await host.at(97)
+    host.percent = 97
+    await host.monitor._check_level()
+    host.monitor._on_alert = host._on_alert
     monkeypatch.setattr("src.monitors.memory_monitor.asyncio.wait_for", wait_for)
     assert await host.stop_next()
-    assert waits == [60 if arrives else 0]
+    assert waits == [left]
 
-    # The next countdown is its own: an earlier hung alert does not shorten it.
-    arrives = True
-    monkeypatch.setattr("src.monitors.memory_monitor.asyncio.wait_for", real_wait_for)
-    await host.monitor._handle_critical(97)
-    assert host.monitor.get_pending_kill() == "b"
-    assert not host.monitor._countdown_spent
+
+async def test_a_chat_that_has_the_alert_is_counted_while_the_next_one_hangs():
+    arrived, chats = asyncio.Event(), SimpleNamespace(get_all_chat_ids=lambda: [1, 2])
+
+    async def send(chat_id, **_):
+        if chat_id == 2:
+            await asyncio.Event().wait()
+
+    alert = make_memory_alert_handler(chats, SimpleNamespace(send_message=send), str)
+    sending = asyncio.create_task(
+        alert("Memory Critical", "", "critical", [("a", 1)], [], "token", arrived.set)
+    )
+    await asyncio.wait_for(arrived.wait(), 1)
+    assert not sending.done()
+    sending.cancel()
 
 
 async def test_a_target_dropped_before_its_countdown_is_reported():
@@ -376,7 +453,44 @@ async def test_an_owed_notification_archived_in_unraid_is_dropped(tmp_path):
     monitor, _, _ = _monitor([], state_path=str(path), primed=False)
     monitor._client, _ = _paged_client([_notification("old", "INFO")])
     await monitor.check_once()
+    assert json.loads(path.read_text())["owed"] == ["gone"], "it may have moved up a page"
+    await monitor.check_once()
     assert json.loads(path.read_text())["owed"] == []
+
+
+async def test_archiving_during_a_fetch_does_not_drop_another_owed_alert(tmp_path):
+    path = tmp_path / "relay.json"
+    known = [_notification(f"known-{i}", "INFO") for i in range(NOTIFICATION_PAGE_SIZE)]
+    path.write_text(json.dumps({"seen": [n["id"] for n in known], "owed": ["target"]}))
+    feed = [*known, _notification("target", "ALERT")]
+    monitor, _, _ = _monitor([], state_path=str(path), primed=False)
+    monitor._client, query = _paged_client(feed)
+    read = query.side_effect
+
+    def archive_after_the_first_page(q, variables):
+        rows = read(q, variables)
+        if variables["offset"] == 0:
+            feed.pop(0)
+        return rows
+
+    query.side_effect = archive_after_the_first_page
+    monitor._on_alert = AsyncMock(return_value=True)
+    assert await monitor.check_once() == 0
+    query.side_effect = read
+    feed.insert(0, _notification("new", "INFO"))
+    assert await monitor.check_once() == 1
+
+
+async def test_two_misses_with_a_capped_fetch_between_do_not_drop_an_owed_alert(tmp_path, monkeypatch):
+    monitor, _, _ = _monitor([], primed=False)
+    monitor._primed, monitor._owed = True, {"target"}
+    for complete in (True, False, True):
+        async def fetch(complete=complete):
+            monitor._read_to_the_end = complete
+            return []
+        monkeypatch.setattr(monitor, "_fetch_unread", fetch)
+        await monitor.check_once()
+    assert monitor._owed == {"target"}
 
 
 # --- Parity -----------------------------------------------------------------------
@@ -394,6 +508,26 @@ async def test_a_check_proved_read_only_never_excuses_a_disk_fault(last):
     for _ in range(3):
         await monitor.check_once()
     assert send.await_count == 2 and "disk1" in str(send.await_args.kwargs)
+
+
+@pytest.mark.parametrize("progress,excused", [
+    ((42, 1, 2), True), ((42, None, 1), True), ((42, 42, 43), False), ((42, None, None), False),
+    ((None, 42, 43), False),
+])
+async def test_progress_that_went_back_is_another_run(progress, excused):
+    """A rebuild started between two polls after a read-only check ended."""
+    send = AsyncMock(return_value=True)
+    first, *then = progress
+    monitor = _array([
+        {"parityCheckStatus": {"status": "RUNNING", "correcting": False, "progress": first}},
+        {"parityCheckStatus": {"status": "RUNNING", "correcting": None, "progress": then[0]}},
+        {"parityCheckStatus": {"status": "RUNNING", "correcting": None, "progress": then[1]},
+         "disks": [{"name": "disk1", "status": "DISK_INVALID"}]},
+    ], send)
+    for _ in range(3):
+        await monitor.check_once()
+    told = any("disk1" in str(call.kwargs) or "Disk 1" in str(call.kwargs) for call in send.await_args_list)
+    assert told is not excused
 
 
 @pytest.mark.parametrize("errors,follow_ups", [(9, 1), (0, 0)])

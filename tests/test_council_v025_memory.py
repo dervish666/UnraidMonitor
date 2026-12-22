@@ -282,7 +282,7 @@ async def test_a_hanging_alert_does_not_hold_up_the_countdown(monkeypatch):
     host.monitor._config.kill_delay_seconds = 30
     await asyncio.wait_for(host.at(97), 2)
     assert limits == [30], "no longer than one countdown"
-    host.monitor._config.kill_delay_seconds = 0.001
+    host.monitor._config.kill_delay_seconds, host.monitor._countdown_ends = 0.001, None
     assert host.monitor.get_pending_kill() == "a"
     release.set()
     assert await host.stop_next()

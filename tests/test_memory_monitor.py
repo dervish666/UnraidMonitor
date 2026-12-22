@@ -889,7 +889,7 @@ class TestWarningAlertContent:
         monitor = MemoryMonitor(mock_docker_client, config, mock_on_alert, mock_on_ask_restart)
         await monitor._check_memory()
 
-        title, message, alert_type, killable, restartable, _token = mock_on_alert.call_args[0]
+        title, message, alert_type, killable, restartable, *_ = mock_on_alert.call_args[0]
         assert title == "Memory Critical"
         assert killable == [("sab", 1 * GB)]  # auto-kill target keeps priority order
         assert restartable == [("plex", 8 * GB)]

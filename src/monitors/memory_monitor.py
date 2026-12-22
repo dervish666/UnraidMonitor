@@ -79,8 +79,9 @@ class MemoryMonitor:
                 (title, message, alert_type, killable, restartable).
                 alert_type is "warning", "critical", "info" (a stop, done or
                 failed) or "notice" (nothing was done, sent silently). With
-                a countdown there is a sixth argument, the token its
-                "Don't stop it" button gives to ``cancel_pending_kill()``.
+                a countdown there are two more arguments: the token its
+                "Don't stop it" button gives to ``cancel_pending_kill()``, and
+                a function to call as each chat gets the alert.
                 killable and restartable are lists of (name, memory_bytes | None)
                 tuples for the containers relevant to kill/restart buttons.
                 Returns True once a chat accepted it.
@@ -118,8 +119,8 @@ class MemoryMonitor:
         # Names one countdown, so an earlier alert's button cannot cancel a
         # later one, for the same container or after a bot restart either.
         self._countdown_token = ""
-        # The countdown ran out while its alert was still being sent.
-        self._countdown_spent = False
+        # When the countdown in progress runs out (monotonic).
+        self._countdown_ends: float | None = None
         # Restart questions that may still be going out, by container.
         self._question_sends: dict[str, asyncio.Future[bool]] = {}
         # Sends that outlasted the time the loop waits for one.
@@ -580,16 +581,24 @@ class MemoryMonitor:
                 f"to protect priority services."
             )
             # The countdown starts when the alert has arrived, so the user has
-            # all of it to say no. One that has not arrived within a countdown
-            # is the countdown: the stop goes ahead, and its result says so. A
-            # failure is not sent again for the same reason.
-            self._countdown_spent = not await self._send_alert(
+            # all of it to say no. A send still hanging after one countdown is
+            # not waited for: the time runs from the first chat that has the
+            # alert, or from the start when none does. A failure is not sent
+            # again, the stop goes ahead and its result says so.
+            started = time.monotonic()
+            arrivals: list[float] = []
+            finished = await self._send_alert(
                 self._on_alert(
                     "Memory Critical", message, "critical", [(next_kill, mem)], restartable,
-                    self._countdown_token,
+                    self._countdown_token, lambda: arrivals.append(time.monotonic()),
                 ),
                 limit=max(self._config.kill_delay_seconds, 1),
             )
+            if finished and not self._alert_owed:
+                started = time.monotonic()
+            elif arrivals:
+                started = arrivals[0]
+            self._countdown_ends = started + self._config.kill_delay_seconds
         else:
             message = f"Memory critical ({percent:.0f}%) but no killable containers available!"
             await self._send_alert(self._on_alert(
@@ -671,12 +680,13 @@ class MemoryMonitor:
                 self._kill_cancel_event = asyncio.Event()
             cancel_event = self._kill_cancel_event
 
+        remaining: float = self._config.kill_delay_seconds
+        if self._countdown_ends is not None:
+            remaining = max(self._countdown_ends - time.monotonic(), 0)
+
         # Wait outside the lock so cancel_pending_kill can acquire it
         try:
-            await asyncio.wait_for(
-                cancel_event.wait(),
-                timeout=0 if self._countdown_spent else self._config.kill_delay_seconds,
-            )
+            await asyncio.wait_for(cancel_event.wait(), timeout=remaining)
             async with self._kill_lock:
                 logger.info(f"Kill of {container_name} was cancelled")
                 self._pending_kill = None
@@ -852,10 +862,11 @@ class MemoryMonitor:
     async def confirm_restart(self, name: str) -> bool | None:
         """Start a stopped container whose restart question was answered with Yes.
 
-        Returns whether it started, or None when another tap answered first.
+        Returns whether it started, or None when nothing was tried: another
+        tap answered first, or memory is too high and the question stays open.
         """
         async with self._kill_lock:
-            if name not in self._killed_containers:
+            if name not in self._killed_containers or self.restart_pressure() is not None:
                 return None
             # Before the start, which takes seconds: a No in that time used to
             # be told "It will stay stopped".

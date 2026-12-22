@@ -322,6 +322,7 @@ class ArrayMonitor:
         self._parity_active = False  # Whether a parity op was running last poll
         self._parity_start_sent = False  # Its "running" notice reached a chat
         self._parity_read_only = False  # The running op is a non-correcting check
+        self._parity_progress: float | None = None  # Last reported, to tell a new run
         self._parity_gap = 0  # Polls in a row without a status during a run
         # What a finished run was called, while its error count is not known.
         self._parity_uncounted: str | None = None
@@ -441,9 +442,18 @@ class ArrayMonitor:
         else:
             active = parity_operation_active({"parityCheckStatus": parity_check})
             read_only = active and not parity_writing({"parityCheckStatus": parity_check})
-            if active and self._parity_active and parity_check.get("correcting") is None:
+            progress = parity_check.get("progress")
+            restarted = False
+            if isinstance(progress, (int, float)):
+                restarted = self._parity_progress is not None and progress < self._parity_progress
+                self._parity_progress = progress
+            if (
+                active and self._parity_active and not restarted
+                and parity_check.get("correcting") is None
+            ):
                 # Not reported this time. A run proved read-only stays so, or
-                # it would excuse a disk fault.
+                # it would excuse a disk fault. Progress that went back is
+                # another run, which may be a rebuild.
                 read_only = self._parity_read_only
 
         if self._parity_active and not active:

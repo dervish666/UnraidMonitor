@@ -939,7 +939,23 @@ class DockerEventMonitor:
             logger.warning(f"Container {container_name} not found after event")
         except Exception as e:
             logger.error(f"Error handling event for {container_name}: {e}")
+            self._note_event_health(event)
         return False
+
+    def _note_event_health(self, event: dict[str, Any]) -> None:
+        """Take a container's health from the event itself when its inspect failed.
+
+        The reconcile pass believes the state, so a stale "healthy" dropped the
+        alert it was holding. Docker checks the health of running containers only.
+        """
+        action, detail = split_event_action(event.get("Action", ""))
+        info = self.state_manager.get(event.get("Actor", {}).get("Attributes", {}).get("name", ""))
+        cid = event_container_id(event)
+        if action != "health_status" or info is None:
+            return
+        if cid and info.container_id and info.container_id != cid:
+            return
+        self.state_manager.update(replace(info, status="running", health=detail))
 
     async def _handle_crash_event(self, event: dict[str, Any]) -> None:
         """Handle a container crash event and send alert if appropriate."""

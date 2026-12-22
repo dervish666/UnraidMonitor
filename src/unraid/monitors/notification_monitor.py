@@ -145,6 +145,8 @@ class UnraidNotificationMonitor:
         self._owed: set[str] = set(owed) - self._seen_set
         # False when the last fetch stopped at the page limit.
         self._read_to_the_end = True
+        # Owed ids the last complete fetch did not find.
+        self._missing: set[str] = set()
         # Primed once a state file exists, even an empty one. Keying on a
         # non-empty list re-primed on every restart when the feed was empty,
         # silently marking anything that arrived meanwhile as seen.
@@ -254,8 +256,14 @@ class UnraidNotificationMonitor:
         # Whatever is not sent below stays owed; _remember() settles each one.
         # Saved before the sends, so a stop between two of them loses nothing.
         # One the fetch did not reach is still owed: a burst on top of it can
-        # be archived again, and nothing else would page as far as it.
-        unread_owed = set() if self._read_to_the_end else self._owed - self._examined
+        # be archived again, and nothing else would page as far as it. One
+        # missing from a complete fetch may have moved up a page in between
+        # (another was archived), so it is gone only after two of them.
+        unread_owed = self._owed - self._examined
+        if self._read_to_the_end:
+            unread_owed, self._missing = unread_owed - self._missing, unread_owed
+        else:
+            self._missing = set()
         self._owed = {str(n["id"]) for n in fresh} | unread_owed
         await self._save()
         if not fresh:
