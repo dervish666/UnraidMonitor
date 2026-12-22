@@ -1014,6 +1014,9 @@ class TestNoStuckStates:
         monitor = self._monitor(memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart)
         monitor._state = MemoryState.RECOVERING
         monitor._killed_containers = ["bitmagnet"]
+        mock_docker_client.containers.list.return_value = (
+            mock_docker_client.containers.list.return_value[1:]
+        )
         mock_psutil.virtual_memory.return_value = MagicMock(percent=97.0)
 
         await monitor._check_memory()
@@ -1030,7 +1033,7 @@ class TestNoStuckStates:
         monitor._state = MemoryState.RECOVERING
         monitor._killed_containers = ["bitmagnet", "obsidian"]
         mock_docker_client.containers.list.return_value = []
-        monitor._restart_prompted = True
+        monitor._restart_asked = {"bitmagnet"}
 
         await monitor.decline_restart("bitmagnet")
 
@@ -1088,6 +1091,9 @@ class TestNoStuckStates:
             if monitor._killed_containers:
                 raise asyncio.CancelledError()  # second countdown: stop here
             monitor._killed_containers.append("bitmagnet")
+            mock_docker_client.containers.list.return_value = [
+                c for c in mock_docker_client.containers.list.return_value if c.name != "bitmagnet"
+            ]
             monitor._pending_kill = None
             return True
 

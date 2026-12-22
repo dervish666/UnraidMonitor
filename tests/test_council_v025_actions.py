@@ -539,6 +539,7 @@ async def test_stopping_one_by_hand_still_lines_up_the_next():
     monitor.get_memory_percent = lambda: 99
     await monitor._check_memory()
     assert (await monitor.kill_container("app")).success
+    monitor._docker.containers.list.return_value = [other]
     assert not await monitor._execute_kill_countdown()
     await monitor._check_memory()
     assert monitor.get_pending_kill() == "other"

@@ -60,6 +60,8 @@ async def test_normal_boot_with_docker_down_still_registers_setup(tmp_path, monk
     monkeypatch.setattr(main_mod, "heartbeat_loop", fake_heartbeat)
     started = AsyncMock()
     monkeypatch.setattr(main_mod, "start_monitoring", started)
+    waited = AsyncMock()
+    monkeypatch.setattr(main_mod, "wait_until_safe", waited)
 
     await main_mod.main()
 
@@ -70,6 +72,7 @@ async def test_normal_boot_with_docker_down_still_registers_setup(tmp_path, monk
     hooks = beats["on_beat"]
     assert any(isinstance(getattr(h, "__self__", None), OffHostPing) for h in hooks)
     started.assert_awaited_once()
+    waited.assert_awaited_once()  # a /pull swap finishes before the process goes
     assert started.call_args.kwargs["heartbeat_ping"].target == "https://hc-ping.com/…"
     assert started.call_args.kwargs["last_alive"] is not None
 

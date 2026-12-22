@@ -89,7 +89,12 @@ class MemoryMonitor:
         self._stats_timeout = stats_timeout
         self._protected = set(protected_containers or [])
         self._state = MemoryState.NORMAL
+        # Containers stopped for memory, each owed a restart question. Only
+        # that: whether one may be stopped again is decided by it running.
         self._killed_containers: list[str] = []
+        # Those of them already asked about, so an unanswered (or failed)
+        # restart never holds back the question about the next one.
+        self._restart_asked: set[str] = set()
         # Stops that failed in this pressure event. Skipped when choosing the
         # next target, so a container Docker will not stop cannot pin the
         # monitor on one doomed attempt, and retries stay bounded.
@@ -97,7 +102,8 @@ class MemoryMonitor:
         self._running = False
         self._pending_kill: str | None = None
         self._kill_cancel_event: asyncio.Event | None = None
-        self._restart_prompted = False
+        # Alerts still being delivered after their countdown began.
+        self._late_sends: set[asyncio.Future[bool]] = set()
         # A warning or critical alert no chat accepted. Repeated on the next
         # check while the pressure lasts.
         self._alert_owed = False
@@ -145,8 +151,9 @@ class MemoryMonitor:
     def _killable_among(self, running: Iterable[str]) -> list[str]:
         """Killable containers in *running*.
 
-        Preserves the configured priority order (lowest priority first)
-        and excludes any already stopped in this pressure event.
+        Preserves the configured priority order (lowest priority first). One
+        stopped earlier in this event counts again once it is running: someone
+        started it, and it may be what is filling the memory now.
         """
         running_names = set(running)
         never = self._never_kill()
@@ -155,16 +162,11 @@ class MemoryMonitor:
             for name in self._config.killable_containers
             if name in running_names
             and name not in never
-            and name not in self._killed_containers
             and name not in self._failed_kills
         ]
 
     async def _get_next_killable(self) -> str | None:
-        """Get the next container to kill from the killable list.
-
-        Returns the first running container from killable_containers
-        that hasn't already been killed in this pressure event.
-        """
+        """The first running container from killable_containers, if any."""
         running_killable = self._killable_among(await self._list_running())
         return running_killable[0] if running_killable else None
 
@@ -262,7 +264,7 @@ class MemoryMonitor:
                 container.stop(timeout=10)
 
             await asyncio.to_thread(_do_stop)
-            self._killed_containers.append(name)
+            self._record_stopped(name)
             logger.info(f"Stopped container {name} due to memory pressure")
             return KillResult(True, name, freed)
         except docker.errors.NotFound:
@@ -306,8 +308,6 @@ class MemoryMonitor:
         percent = self.get_memory_percent()
 
         if self._state == MemoryState.NORMAL:
-            if percent >= self._config.warning_threshold:
-                await self._forget_restarted()
             if percent >= self._config.critical_threshold:
                 self._state = MemoryState.CRITICAL
                 await self._handle_critical(percent)
@@ -336,6 +336,7 @@ class MemoryMonitor:
             # which it could not do while parked here after a cancelled or
             # skipped kill.
             if percent < self._config.critical_threshold - MEMORY_CRITICAL_EXIT_MARGIN:
+                self._drop_pending_kill()
                 if self._killed_containers:
                     self._state = MemoryState.RECOVERING
                 elif percent < self._config.safe_threshold:
@@ -380,37 +381,48 @@ class MemoryMonitor:
     def _retarget_due(self) -> bool:
         return self._retarget_at is not None and time.monotonic() >= self._retarget_at
 
-    async def _forget_restarted(self) -> None:
-        """Drop stopped containers that are running again, started by someone else.
+    def _drop_pending_kill(self) -> None:
+        """Forget a target whose countdown has not started.
 
-        They need no restart offer, and in the next event they are ordinary
-        candidates again.
+        Left over, it was stopped at the next critical reading, whatever that
+        alert had just said.
         """
-        if not self._killed_containers:
-            return
-        try:
-            running = await self._list_running()
-        except Exception as e:
-            logger.warning(f"Could not check which stopped containers are back: {e}")
-            return
-        back = [name for name in self._killed_containers if name in running]
-        if back:
-            if self._killed_containers[0] in back:
-                self._restart_prompted = False  # that question answered itself
-            self._killed_containers = [n for n in self._killed_containers if n not in back]
+        self._pending_kill = None
+        self._kill_cancel_event = None
+
+    def _record_stopped(self, name: str) -> None:
+        """Owe a restart question for *name*, a new one if it was asked before."""
+        self._restart_asked.discard(name)
+        if name not in self._killed_containers:
+            self._killed_containers.append(name)
+
+    def _settle_offer(self, name: str) -> None:
+        """No restart question is owed for *name* any more."""
+        self._restart_asked.discard(name)
+        if name in self._killed_containers:
+            self._killed_containers.remove(name)
+
+    def _forget_restarted(self, running: Iterable[str]) -> None:
+        """Drop stopped containers that are running again, started by someone else."""
+        for name in set(running) & set(self._killed_containers):
+            self._settle_offer(name)
 
     async def _offer_restart(self) -> None:
-        """Ask about the first stopped container, one question at a time."""
-        if self._restart_prompted or not self._killed_containers:
+        """Ask about one stopped container per check, each of them once."""
+        if set(self._killed_containers) <= self._restart_asked:
             return
-        await self._forget_restarted()
-        if not self._killed_containers:
+        try:
+            self._forget_restarted(await self._list_running())
+        except Exception as e:
+            logger.warning(f"Could not check which stopped containers are back: {e}")
+        name = next((n for n in self._killed_containers if n not in self._restart_asked), None)
+        if name is None:
             return
         # Set before the send, so an answer that arrives during it is not
         # overwritten; taken back when no chat got the question.
-        self._restart_prompted = True
-        if not await self._on_ask_restart(self._killed_containers[0]):
-            self._restart_prompted = False
+        self._restart_asked.add(name)
+        if not await self._on_ask_restart(name):
+            self._restart_asked.discard(name)
 
     async def _handle_warning(self, percent: float) -> None:
         """Handle warning state - notify user.
@@ -433,6 +445,7 @@ class MemoryMonitor:
                 "warning", [], [],
             )
             return
+        self._forget_restarted(running)
         snapshot = await self._read_memory(list(running), running, "running")
         by_name = dict(snapshot)
         killable = self._sorted_by_memory(
@@ -462,6 +475,7 @@ class MemoryMonitor:
     async def _handle_critical(self, percent: float) -> None:
         """Handle critical state - prepare to kill."""
         self._retarget_at = None
+        self._drop_pending_kill()
         try:
             running = await self._list_running()
         except Exception as e:
@@ -480,6 +494,7 @@ class MemoryMonitor:
             )
             return
         self._selection_failed = False
+        self._forget_restarted(running)
         targets = self._killable_among(running)
         next_kill = targets[0] if targets else None
         restartable = await self.get_restartable_memory(running)
@@ -496,14 +511,34 @@ class MemoryMonitor:
                 f"Will stop {escape_markdown(next_kill)}{using} in {self._config.kill_delay_seconds} seconds "
                 f"to protect priority services."
             )
-            await self._on_alert(
+            await self._send_within_countdown(self._on_alert(
                 "Memory Critical", message, "critical", [(next_kill, mem)], restartable,
-            )
+            ))
         else:
             message = f"Memory critical ({percent:.0f}%) but no killable containers available!"
             self._alert_owed = not await self._on_alert(
                 "Memory Critical - No Action Available", message, "critical", [], restartable,
             )
+
+    async def _send_within_countdown(self, alert: Awaitable[bool]) -> None:
+        """Wait for the alert no longer than one countdown; it goes on being sent.
+
+        A Telegram that swallows packets takes minutes to fail, per chat, and
+        the stop used to wait for all of it.
+        """
+        send = asyncio.ensure_future(alert)
+        done, _ = await asyncio.wait({send}, timeout=max(self._config.kill_delay_seconds, 1))
+        if done:
+            send.result()
+            return
+        logger.warning("The critical memory alert is still being sent; starting the countdown")
+        self._late_sends.add(send)
+        send.add_done_callback(self._late_send_done)
+
+    def _late_send_done(self, send: "asyncio.Future[bool]") -> None:
+        self._late_sends.discard(send)
+        if not send.cancelled() and send.exception() is not None:
+            logger.error(f"Critical memory alert failed: {send.exception()}")
 
     async def _execute_kill_countdown(self) -> bool:
         """Execute the kill countdown for pending container.
@@ -631,8 +666,8 @@ class MemoryMonitor:
             # Outside one (a kill button on an Unraid server alert) nothing
             # would ever clear the entry, and it would be excluded from
             # auto-kill for the life of the process.
-            if self._state != MemoryState.NORMAL and name not in self._killed_containers:
-                self._killed_containers.append(name)
+            if self._state != MemoryState.NORMAL:
+                self._record_stopped(name)
             logger.info(f"Stopped container {name} via kill button")
             percent, available = self._system_memory()
             return KillResult(True, name, freed, percent, available)
@@ -697,10 +732,7 @@ class MemoryMonitor:
             await asyncio.to_thread(_do_start)
 
             async with self._kill_lock:
-                # Forgotten already when a new event began while it started.
-                if name in self._killed_containers:
-                    self._killed_containers.remove(name)
-                self._restart_prompted = False
+                self._settle_offer(name)
                 logger.info(f"Restarted container {name}")
                 self._end_recovery_if_answered()
 
@@ -713,18 +745,15 @@ class MemoryMonitor:
         """Decline restart of a killed container."""
         async with self._kill_lock:
             if name in self._killed_containers:
-                self._killed_containers.remove(name)
+                self._settle_offer(name)
                 logger.info(f"User declined restart of {name}")
-
-            # Re-arm so the next killed container gets its own prompt.
-            self._restart_prompted = False
             self._end_recovery_if_answered()
 
     def _end_recovery_if_answered(self) -> None:
         # Only from RECOVERING: an old question answered during a new event
         # must not reset it, which would strand a countdown in progress.
         if self._state == MemoryState.RECOVERING and not self._killed_containers:
-            self._state = MemoryState.NORMAL
+            self._close_event()
 
     def get_killed_containers(self) -> list[str]:
         """Get list of containers killed in this pressure event."""

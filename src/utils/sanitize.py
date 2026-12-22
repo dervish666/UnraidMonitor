@@ -152,7 +152,8 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     # Basic auth in URLs. Within one word: across spaces and lines it ran from
     # a plain URL to the next "@" anywhere below, deleting the log between,
     # and a long log with no "@" took seconds.
-    (re.compile(r"://[^:\s/@]{0,256}:[^@\s]{1,256}@"), "://***:***@"),
+    # Not host:port/path@..., which a registry digest or an email makes.
+    (re.compile(r"://[^:\s/@]{0,256}:(?!\d{1,5}/)[^@\s]{1,256}@"), "://***:***@"),
     # Connection strings (database URLs)
     (re.compile(r"(?i)(mysql|postgres|postgresql|mongodb|redis|amqp)://[^\s]+"), r"\1://***REDACTED***"),
     # Generic hex tokens (32+ chars, likely secrets)

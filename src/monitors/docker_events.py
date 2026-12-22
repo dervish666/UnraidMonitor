@@ -807,9 +807,14 @@ class DockerEventMonitor:
                     self._known_names.add(container_name)
                 elif action == "destroy":
                     self._forget_removed(container_name, event_container_id(event))
+                elif action == "rename":
+                    old = event.get("Actor", {}).get("Attributes", {}).get("oldName", "")
+                    self._forget_removed(old.lstrip("/"), event_container_id(event))
 
+                # "create" too: Unraid updates a stopped container by removing
+                # it and creating it again, with no start to bring it back.
                 oom_killed = False
-                if action in ("start", "die", "health_status"):
+                if action in ("create", "rename", "start", "die", "health_status"):
                     oom_killed = self._handle_event(event)
 
                 # Queue start events for recovery alert processing (thread-safe)
