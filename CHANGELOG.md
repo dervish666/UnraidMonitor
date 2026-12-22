@@ -2,6 +2,11 @@
 
 All notable changes to UnraidMonitor will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Anthropic library 0.102 → 2.23** (API version 2026-10-21), with multidict 7.3, pydantic-settings 2.16.4 and charset-normalizer 3.5.3. Nothing to change in a normal setup. If you point `ANTHROPIC_BASE_URL` at your own proxy, the API key now arrives as `Authorization: Bearer` instead of `X-Api-Key`.
+
 ## [0.25.0] - 2026-12-22
 
 A reliability release from a four-model review of the whole bot. No new settings.
