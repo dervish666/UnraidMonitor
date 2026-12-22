@@ -486,8 +486,10 @@ def ignore_similar_callback(
                 return
             full_error = error_preview
 
-        # Analyze with AI if available
+        # Analyze with AI if available. Answered first: Telegram drops a
+        # callback left waiting on a slow model, and a late answer raises.
         if pattern_analyzer:
+            await callback.answer("Working out a pattern…")
             result = await pattern_analyzer.analyze_error(
                 container=container,
                 error_message=full_error,
@@ -512,21 +514,27 @@ def ignore_similar_callback(
                             f"\u2705 Ignoring: {escape_markdown(result['explanation'])}\n"
                             f"Pattern: `{display}`",
                         )
-                    await callback.answer("Pattern added")
-                else:
-                    await callback.answer(f"Failed: {msg}")
+                elif callback.message:
+                    await safe_reply(
+                        _answerable(callback.message), f"Nothing added: {escape_markdown(msg)}",
+                    )
                 return
 
         # Fallback to substring — strip timestamps so the pattern matches
         # future errors regardless of when they occur
         pattern = strip_log_timestamps(full_error)
         if not ignore_manager.add_ignore(container, pattern):
-            await callback.answer("Already ignored, or nothing to match on")
+            refused = "Already ignored, or nothing to match on"
+            if not pattern_analyzer:
+                await callback.answer(refused)
+            elif callback.message:
+                await safe_reply(_answerable(callback.message), refused)
             return
         shown = redact_secrets(pattern)
         display = shown[:60] + "..." if len(shown) > 60 else shown
         if callback.message:
             await safe_reply(_answerable(callback.message), f"\u2705 Ignoring: `{display}`")
-        await callback.answer("Added to ignore list")
+        if not pattern_analyzer:
+            await callback.answer("Added to ignore list")
 
     return handler

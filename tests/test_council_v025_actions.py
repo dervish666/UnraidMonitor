@@ -339,3 +339,18 @@ async def test_an_instant_crash_reads_as_zero_uptime_not_unknown():
     bot = MagicMock(send_message=AsyncMock())
     await AlertManager(bot, chat_id=1).send_crash_alert("app", 1, "img", uptime_seconds=0)
     assert "unknown" not in bot.send_message.await_args.kwargs["text"]
+
+
+async def test_ignore_similar_answers_the_tap_before_the_model_runs():
+    from src.bot.ignore_command import ignore_similar_callback
+
+    order: list[str] = []
+    analyzer = MagicMock()
+    analyzer.analyze_error = AsyncMock(side_effect=lambda **_k: order.append("model"))
+    recent = MagicMock()
+    recent.get_recent.return_value = ["boom"]
+    callback = _tap("ignore_similar:app:boom")
+    callback.answer = AsyncMock(side_effect=lambda *_a, **_k: order.append("answer"))
+    await ignore_similar_callback(MagicMock(), analyzer, recent)(callback)
+    assert order == ["answer", "model"], "answered once, first"
+    callback.message.answer.assert_awaited_once()
