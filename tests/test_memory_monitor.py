@@ -91,7 +91,7 @@ class TestMemoryReading:
 
 class TestContainerControl:
     @pytest.mark.asyncio
-    async def test_get_next_killable_returns_first_running(
+    async def test_killable_among_puts_the_first_configured_first(
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
         # Mock running containers
@@ -113,11 +113,11 @@ class TestContainerControl:
         )
 
         # bitmagnet is first in killable list
-        result = await monitor._get_next_killable()
-        assert result == "bitmagnet"
+        result = monitor._killable_among(await monitor._list_running())
+        assert result == ["bitmagnet", "obsidian"]
 
     @pytest.mark.asyncio
-    async def test_get_next_killable_skips_already_killed(
+    async def test_killable_among_leaves_out_what_is_not_running(
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
         container1 = MagicMock()
@@ -139,11 +139,11 @@ class TestContainerControl:
         )
         monitor._killed_containers = ["bitmagnet"]
 
-        result = await monitor._get_next_killable()
-        assert result == "obsidian"
+        result = monitor._killable_among(await monitor._list_running())
+        assert result == ["obsidian"]
 
     @pytest.mark.asyncio
-    async def test_get_next_killable_returns_none_when_exhausted(
+    async def test_killable_among_is_empty_when_nothing_runs(
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
         mock_docker_client.containers.list.return_value = []
@@ -156,8 +156,7 @@ class TestContainerControl:
         )
         monitor._killed_containers = ["bitmagnet", "obsidian"]
 
-        result = await monitor._get_next_killable()
-        assert result is None
+        assert monitor._killable_among(await monitor._list_running()) == []
 
     @pytest.mark.asyncio
     async def test_stop_container(
@@ -201,7 +200,7 @@ class TestMemoryReporting:
         return c
 
     @pytest.mark.asyncio
-    async def test_get_killable_memory_includes_usage(
+    async def test_read_memory_includes_usage(
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
         mems = {"bitmagnet": 500 * 1024**2, "obsidian": 1500 * 1024**2}
@@ -216,11 +215,12 @@ class TestMemoryReporting:
             on_ask_restart=mock_on_ask_restart,
         )
 
-        result = await monitor.get_killable_memory()
+        running = await monitor._list_running()
+        result = await monitor._read_memory(list(running), running, "killable")
         assert result == [("bitmagnet", 500 * 1024**2), ("obsidian", 1500 * 1024**2)]
 
     @pytest.mark.asyncio
-    async def test_get_killable_memory_timeout_falls_back_to_names(
+    async def test_read_memory_timeout_falls_back_to_names(
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
         running = MagicMock()
@@ -241,7 +241,8 @@ class TestMemoryReporting:
 
         monitor._container_memory_bytes = slow  # type: ignore[assignment]
 
-        result = await monitor.get_killable_memory()
+        running = await monitor._list_running()
+        result = await monitor._read_memory(list(running), running, "killable")
         assert result == [("bitmagnet", None)]  # name kept, memory unknown
 
     @pytest.mark.asyncio
@@ -685,7 +686,7 @@ class TestRestartHandling:
         assert "bitmagnet" not in monitor._killed_containers
         assert monitor._state == MemoryState.NORMAL
 
-    def test_get_killed_containers(
+    def test_killed_containers_is_a_copy(
         self, memory_config, mock_docker_client, mock_on_alert, mock_on_ask_restart
     ):
         monitor = MemoryMonitor(
@@ -696,9 +697,9 @@ class TestRestartHandling:
         )
         monitor._killed_containers = ["bitmagnet", "obsidian"]
 
-        result = monitor.get_killed_containers()
+        monitor.killed_containers.clear()
 
-        assert result == ["bitmagnet", "obsidian"]
+        assert monitor.killed_containers == ["bitmagnet", "obsidian"]
 
 
 class TestPollingLoop:

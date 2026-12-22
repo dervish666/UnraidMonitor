@@ -31,7 +31,6 @@ class MemoryState(Enum):
     NORMAL = auto()
     WARNING = auto()  # Above warning threshold
     CRITICAL = auto()  # Above critical threshold
-    KILLING = auto()  # Kill pending (countdown active)
     RECOVERING = auto()  # Killed containers, waiting for safe level
 
 
@@ -113,9 +112,8 @@ class MemoryMonitor:
         self._kill_cancel_event: asyncio.Event | None = None
         # Sends that outlasted the time the loop waits for one.
         self._late_sends: set[asyncio.Future[bool]] = set()
-        # Bumped by every warning or critical alert. One that fails late is
-        # owed only while it is still the latest.
-        self._alert_seq = 0
+        # The latest warning or critical alert, which may still be going out.
+        self._alert_send: asyncio.Future[bool] | None = None
         # A warning or critical alert no chat accepted. Repeated on the next
         # check while the pressure lasts.
         self._alert_owed = False
@@ -179,11 +177,6 @@ class MemoryMonitor:
             and name not in self._failed_kills
         ]
 
-    async def _get_next_killable(self) -> str | None:
-        """The first running container from killable_containers, if any."""
-        running_killable = self._killable_among(await self._list_running())
-        return running_killable[0] if running_killable else None
-
     def _restartable_among(self, running: Iterable[str]) -> list[str]:
         """Restart-offer containers in *running*, config order."""
         running_names = set(running)
@@ -241,14 +234,6 @@ class MemoryMonitor:
             logger.warning(f"Timed out reading {what} container memory; showing names only")
             return [(name, None) for name in names]
         return list(zip(names, mems))
-
-    async def get_killable_memory(self) -> list[KillableEntry]:
-        """Running killable containers paired with their current memory usage.
-
-        Only the killable containers are read (not every running container).
-        """
-        running = await self._list_running()
-        return await self._read_memory(self._killable_among(running), running, "killable")
 
     async def get_restartable_memory(
         self, running: dict[str, Any] | None = None,
@@ -364,6 +349,7 @@ class MemoryMonitor:
             # skipped kill.
             if percent < self._config.critical_threshold - MEMORY_CRITICAL_EXIT_MARGIN:
                 self._drop_pending_kill()
+                self._selection_failed = False
                 if self._killed_containers:
                     self._state = MemoryState.RECOVERING
                 elif percent < self._config.safe_threshold:
@@ -387,12 +373,14 @@ class MemoryMonitor:
                 # warnings and a container that could not be stopped again.
                 self._close_event()
                 await self._offer_restart()
+            elif self._alert_owed and percent >= self._config.warning_threshold:
+                await self._handle_warning(percent)
 
     def _close_event(self) -> None:
         """Memory is safe again. Containers it stopped keep their restart offer."""
         self._state = MemoryState.NORMAL
         self._failed_kills.clear()
-        self._alert_owed = False
+        self._withdraw_alert()
         self._selection_failed = False
         self._retarget_at = None
         logger.info("Memory returned to normal levels")
@@ -535,8 +523,6 @@ class MemoryMonitor:
             # not only once every chat has been sent it.
             self._kill_cancel_event = asyncio.Event()
             self._pending_kill = next_kill
-            self._alert_owed = False
-            self._alert_seq += 1
             mem = await self._container_memory_bytes(next_kill, running[next_kill])
             using = f" (using {format_bytes(mem)})" if mem else ""
             message = (
@@ -544,13 +530,13 @@ class MemoryMonitor:
                 f"Will stop {escape_markdown(next_kill)}{using} in {self._config.kill_delay_seconds} seconds "
                 f"to protect priority services."
             )
-            # No longer than one countdown, and a failure is not owed: the
-            # stop goes ahead and its result says what happened.
-            await self._send_bounded(
+            # For no longer than one countdown. A failure is not sent again:
+            # the stop goes ahead and its result says what happened.
+            await self._send_alert(
                 self._on_alert(
                     "Memory Critical", message, "critical", [(next_kill, mem)], restartable,
                 ),
-                max(self._config.kill_delay_seconds, 1), lambda: None,
+                limit=max(self._config.kill_delay_seconds, 1),
             )
         else:
             message = f"Memory critical ({percent:.0f}%) but no killable containers available!"
@@ -558,17 +544,31 @@ class MemoryMonitor:
                 "Memory Critical - No Action Available", message, "critical", [], restartable,
             ))
 
-    async def _send_alert(self, alert: Awaitable[bool]) -> None:
-        """Send a warning or critical alert, owed again if no chat accepts it."""
-        self._alert_seq += 1
-        seq = self._alert_seq
+    def _withdraw_alert(self) -> None:
+        """Forget the last warning or critical alert, even one still going out.
+
+        It describes a moment that has passed: "Will stop a in 60 seconds"
+        used to arrive minutes after a was stopped.
+        """
         self._alert_owed = False
+        if self._alert_send is not None:
+            self._alert_send.cancel()
+            self._alert_send = None
+
+    async def _send_alert(self, alert: Awaitable[bool], limit: float | None = None) -> None:
+        """Send a warning or critical alert in place of the last one.
+
+        One that no chat accepts is sent again on the next check.
+        """
+        self._withdraw_alert()
 
         def failed() -> None:
-            if seq == self._alert_seq:
-                self._alert_owed = True
+            self._alert_owed = True
 
-        await self._send_bounded(alert, self._check_interval, failed)
+        self._alert_send = asyncio.ensure_future(alert)
+        await self._send_bounded(
+            self._alert_send, self._check_interval if limit is None else limit, failed,
+        )
 
     async def _send_bounded(
         self, message: Awaitable[bool], limit: float, failed: Callable[[], None],
@@ -625,6 +625,8 @@ class MemoryMonitor:
             return False
         except asyncio.TimeoutError:
             pass
+        finally:
+            self._withdraw_alert()
 
         async with self._kill_lock:
             if self._pending_kill != container_name:
@@ -703,6 +705,7 @@ class MemoryMonitor:
                 return False
             if self._pending_kill and self._kill_cancel_event:
                 self._kill_cancel_event.set()
+                self._retarget_at = None
                 return True
             return False
 
@@ -822,10 +825,6 @@ class MemoryMonitor:
         # must not reset it, which would strand a countdown in progress.
         if self._state == MemoryState.RECOVERING and not self._killed_containers:
             self._close_event()
-
-    def get_killed_containers(self) -> list[str]:
-        """Get list of containers killed in this pressure event."""
-        return self._killed_containers.copy()
 
     async def start(self) -> None:
         """Start the memory monitoring loop."""

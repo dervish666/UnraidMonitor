@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -16,13 +17,14 @@ from src.bot.control_commands import (
     PromptClaims, create_ctrl_cancel_callback, create_ctrl_confirm_callback,
 )
 from src.constants import MEMORY_MAX_OWED_RESULTS
+from src.monitors.memory_monitor import MemoryState, _OwedResult
 from src.state import ContainerStateManager
 from src.utils.sanitize import redact_secrets
 from tests.test_council_v025_gaps import _info, _run_events
-from tests.test_council_v025_memory import Host
+from tests.test_council_v025_memory import Host, results_sent
 from tests.test_council_v025_monitors import _clock, _lifecycle, _paged_client
 from tests.test_council_v025_round2 import _array
-from tests.test_event_sequences import _container, _docker_monitor
+from tests.test_event_sequences import _container, _docker_monitor, _health_event
 from tests.test_notification_monitor import _monitor, _notification
 from tests.test_ups_monitor import ONLINE, build
 
@@ -243,6 +245,183 @@ async def test_an_old_alert_that_fails_late_does_not_undo_a_no():
     assert host.monitor.get_pending_kill() is None and host.running == {"a"}
 
 
+async def test_a_critical_alert_still_going_out_is_withdrawn_when_the_countdown_ends(monkeypatch):
+    host, release, delivered = Host("a"), asyncio.Event(), []
+
+    async def slow(title, *_):
+        if title == "Memory Critical":
+            await release.wait()
+        delivered.append(title)
+        return True
+
+    host.monitor._on_alert = slow
+    real_wait = asyncio.wait
+    monkeypatch.setattr(
+        "src.monitors.memory_monitor.asyncio.wait",
+        lambda tasks, timeout: real_wait(tasks, timeout=0.01),
+    )
+    await host.at(97)
+    assert await host.stop_next()
+    release.set()
+    await _until(lambda: not host.monitor._late_sends)
+    assert delivered == ["Container Stopped"]
+
+
+async def test_a_warning_still_going_out_is_withdrawn_when_memory_is_safe():
+    host, release, delivered = Host("a"), asyncio.Event(), []
+    host.monitor._check_interval = 0.001
+
+    async def slow(title, *_):
+        await release.wait()
+        delivered.append(title)
+        return True
+
+    host.monitor._on_alert = slow
+    await host.at(92)
+    await host.at(60)
+    release.set()
+    await _until(lambda: not host.monitor._late_sends)
+    assert delivered == []
+
+
+async def test_nothing_left_to_stop_is_said_once():
+    host = Host("a")
+    await host.at(97)
+    await _cancelled_for(host, "a")
+    await host.at(97, times=3)
+    assert host.titles == ["Memory Critical", "Memory Critical - No Action Available"]
+
+
+async def test_the_next_alert_after_a_failed_stop_is_not_withdrawn():
+    host = Host("a", "b")
+    host.stubborn = {"a"}
+    await host.at(97)
+    assert not await host.stop_next()
+    assert host.titles.count("Memory Critical") == 2 and host.monitor.get_pending_kill() == "b"
+
+
+async def test_a_second_climb_is_announced_while_docker_is_still_down():
+    host = Host("a")
+    host.docker_down = True
+    await host.at(97)
+    await host.at(92)
+    await host.at(98)
+    assert host.titles == ["Memory Critical - Docker Not Answering"] * 2
+
+
+async def test_an_owed_alert_is_not_lost_while_an_old_question_is_open():
+    host = Host("a")
+    await host.at(97)
+    await host.stop_next()
+    await host.at(60, times=2)
+    assert host.asked == ["a"]
+    host.telegram_down = True
+    await host.at(97)
+    await host.at(91)
+    host.telegram_down = False
+    host.alerts.clear()
+    await host.at(91, times=2)
+    assert host.titles == ["Memory Warning"]
+
+
+# --- What comes after a countdown -------------------------------------------------
+
+
+async def _cancelled_for(host: Host, name: str) -> None:
+    """The user stops *name* instead of the pending target."""
+    assert (await host.monitor.kill_container(name)).success
+    assert not await host.stop_next()
+
+
+async def test_the_next_target_waits_for_the_last_stop_to_show():
+    host = Host("a", "b")
+    host.monitor._config.stabilization_wait = 180
+    await host.at(97)
+    await _cancelled_for(host, "b")
+    await host.at(97, times=3)
+    assert host.monitor.get_pending_kill() is None
+    host.monitor._retarget_at = time.monotonic()
+    await host.at(97)
+    assert host.monitor.get_pending_kill() == "a"
+
+
+async def test_a_no_after_the_next_target_was_chosen_still_means_no():
+    host = Host("a", "b")
+    await host.at(97)
+    await _cancelled_for(host, "b")
+    await host.at(97)
+    assert await host.monitor.cancel_pending_kill("a")
+    assert not await host.stop_next()
+    await host.at(97, times=3)
+    assert host.monitor.get_pending_kill() is None and host.running == {"a"}
+
+
+async def test_a_no_after_stopping_another_container_still_means_no():
+    host = Host("a", "b")
+    await host.at(97)
+    assert (await host.monitor.kill_container("b")).success
+    assert await host.monitor.cancel_pending_kill("a")
+    assert not await host.stop_next()
+    await host.at(97, times=3)
+    assert host.monitor.get_pending_kill() is None
+
+
+async def test_restarting_the_target_lines_up_another():
+    host = Host("a")
+    real = host.monitor._docker.containers.get.side_effect
+
+    def get(name):
+        container = real(name)
+        container.restart = lambda **_: None
+        return container
+
+    host.monitor._docker.containers.get.side_effect = get
+    await host.at(97)
+    assert (await host.monitor.restart_container("a")).success
+    assert not await host.stop_next()
+    await host.at(97)
+    assert host.monitor.get_pending_kill() == "a"
+
+
+async def test_an_owed_result_stays_behind_a_new_countdown():
+    host = Host("a", "b")
+    host.telegram_down = True
+    await host.at(97)
+    assert await host.stop_next()
+    host.telegram_down = False
+    await host.monitor._check_memory()
+    host.monitor._state = MemoryState.NORMAL
+    await results_sent(host.monitor)
+    host.monitor._owed_results.append(_OwedResult("Container Stopped", "x"))
+    host.alerts.clear()
+    await host.at(97)
+    assert host.titles == ["Memory Critical"]
+
+
+async def test_a_question_asked_before_is_asked_again_after_a_new_stop():
+    host = Host("a")
+    await host.at(97)
+    await host.stop_next()
+    await host.at(60, times=2)
+    host.docker_down = True  # nothing notices that "a" was started again
+    await host.at(92)
+    host.running.add("a")
+    assert (await host.monitor.kill_container("a")).success
+    host.docker_down = False
+    await host.at(60, times=2)
+    assert host.asked == ["a", "a"]
+
+
+async def test_a_question_closes_once_a_warning_sees_the_container_running():
+    host = Host("a")
+    await host.at(97)
+    await host.stop_next()
+    await host.at(60, times=2)
+    host.running.add("a")
+    await host.at(92)
+    assert host.monitor.killed_containers == []
+
+
 # --- "Don't stop it" --------------------------------------------------------------
 
 
@@ -325,6 +504,72 @@ async def test_a_flicker_does_not_lose_back_on_mains(monkeypatch, second_cut_del
     assert alerts.titles == ["UPS on battery", "UPS back on mains"]
 
 
+# --- Health events that overtake each other ---------------------------------------
+
+
+def _live_docker(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monitor, bot, mutes = _docker_monitor(tmp_path, [])
+    monitor._running, monitor._loop = True, asyncio.get_running_loop()
+    health = ["unhealthy"]
+    monitor._client.containers.get.side_effect = lambda _name: _container("sonarr", health[0])
+
+    def feed(status):
+        health[0] = status
+        monitor._client.events.return_value = iter([_health_event("sonarr", status)])
+        monitor._event_loop()
+
+    async def next_event():
+        return await asyncio.wait_for(monitor._pending_alerts.get(), 2)
+
+    return monitor, bot, mutes, feed, next_event
+
+
+async def test_a_recovery_during_a_reconcile_does_not_hide_the_next_failure(tmp_path, monkeypatch):
+    monitor, bot, mutes, feed, next_event = _live_docker(tmp_path, monkeypatch)
+    monitor._handle_event(_health_event("sonarr", "unhealthy"))
+    monitor._unhealthy_pending["sonarr"] = "abc123"
+    checks = []
+
+    def is_muted(name):
+        checks.append(name)
+        if len(checks) == 2:  # past the reconcile's own check, before the mark
+            feed("healthy")
+        return False
+
+    monkeypatch.setattr(mutes, "is_muted", is_muted)
+    await monitor._reconcile_unhealthy()
+    sent = len(bot.texts)
+    feed("unhealthy")
+    await monitor._handle_health_event(await next_event())
+    assert len(bot.texts) == sent + 1
+
+
+async def test_a_recovery_between_the_check_and_the_mark_does_not_hide_the_next_failure(
+    tmp_path, monkeypatch,
+):
+    monitor, bot, _, feed, next_event = _live_docker(tmp_path, monkeypatch)
+    feed("unhealthy")
+    event = await next_event()
+    real, threads = monitor._already_announced, []
+
+    def check(name, cid):
+        result = real(name, cid)
+        if not threads:
+            threads.append(threading.Thread(target=feed, args=("healthy",)))
+            threads[0].start()
+            threads[0].join(0.2)  # the lock holds it back
+        return result
+
+    monkeypatch.setattr(monitor, "_already_announced", check)
+    await monitor._handle_health_event(event)
+    await asyncio.to_thread(threads[0].join)
+    sent = len(bot.texts)
+    feed("unhealthy")
+    await monitor._handle_health_event(await next_event())
+    assert len(bot.texts) == sent + 1
+
+
 # --- Redaction --------------------------------------------------------------------
 
 
@@ -345,6 +590,21 @@ def test_a_digest_header_in_nested_json_is_redacted_whole(depth):
 @pytest.mark.parametrize("value", ['\\"CustomScheme hunter2secret\\"', "\\hunter2secret"])
 def test_a_value_behind_a_backslash_is_redacted(value):
     assert redact_secrets(f"Authorization: {value}") == "Authorization: ***REDACTED***"
+
+
+@pytest.mark.parametrize("line", [
+    "ERROR 'HTTP_AUTHORIZATION': 'Basic hunter2secret'",
+    "REDIRECT_HTTP_AUTHORIZATION=Basic hunter2secret",
+    "proxy_authorization: Digest hunter2secret",
+    "    [Authorization] => Basic hunter2secret",
+    "'HTTP_AUTHORIZATION' => 'Basic hunter2secret',",
+    '{"HTTP_AUTHORIZATION"=>"Basic hunter2secret", "a"=>1}',
+    '{\\"HTTP_AUTHORIZATION\\"=>\\"Basic hunter2secret\\"}',
+    "    [HTTP_AUTHORIZATION] => NTLM hunter2secret",
+    '{\\"HTTP_AUTHORIZATION\\": \\"Basic hunter2secret\\"}',
+])
+def test_a_header_dumped_under_its_cgi_name_is_redacted(line):
+    assert "hunter2secret" not in redact_secrets(line)
 
 
 def test_a_long_run_of_backslashes_does_not_stall_the_redaction():
@@ -377,6 +637,16 @@ async def test_a_failed_write_of_what_is_owed_is_tried_again(tmp_path, monkeypat
     restarted._client, _ = _paged_client(feed)
     await restarted.check_once()
     assert [title for title, _ in sent] == ["alert-24"]
+
+
+async def test_what_is_owed_is_saved_when_every_send_fails(tmp_path):
+    path = tmp_path / "seen.json"
+    path.write_text(json.dumps(["old"]))
+    monitor, _, _ = _monitor([], state_path=str(path), primed=False)
+    monitor._client, _ = _paged_client([_notification(str(i), "ALERT") for i in range(30)])
+    monitor._on_alert = AsyncMock(return_value=False)
+    await monitor.check_once()
+    assert len(json.loads(path.read_text())["owed"]) == 30
 
 
 async def test_an_unchanged_relay_state_is_not_written_again(tmp_path, monkeypatch):

@@ -98,7 +98,8 @@ _AUTH_SCHEME = r"((?:Basic|Bearer|Digest|Token|ApiKey|Negotiate|NTLM)[ \t]+)?"
 # Authorization headers. The credential follows a scheme word the bot may not
 # know (NTLM, AWS4-HMAC-SHA256, a vendor's own), so the whole field goes: to
 # the closing quote when the header or its value is quoted, and to the end of
-# the line when neither is. Apart from the rest because no literal prefix lets
+# the line when neither is. The name may follow an underscore, as in the
+# HTTP_AUTHORIZATION of a CGI or WSGI dump, or sit in PHP's [..] => . Apart from the rest because no literal prefix lets
 # ``re`` skip ahead: tried on every log line, they were a fifth of the cost.
 _AUTH_HEADER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(
@@ -107,7 +108,7 @@ _AUTH_HEADER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ), r"\1\2\3***REDACTED***"),
     # "authorization": "...", and the ('authorization', '...') of a header list.
     (re.compile(
-        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:,][ \t]*b?([\"']))" + _AUTH_SCHEME
+        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization[\"']?[ \t]*[=:,]>?[ \t]*b?([\"']))" + _AUTH_SCHEME
         + r"(?:\\.|(?!\2)[^\\\r\n])+"
     ), r"\1\3***REDACTED***"),
     # The same inside a JSON string, where every quote is escaped. The value
@@ -115,11 +116,11 @@ _AUTH_HEADER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # longer run is a quote inside the value (Digest has several). Each run is
     # taken whole (possessive), or a long one is scanned again from every step.
     (re.compile(
-        r"(?i)\b((?:proxy-)?authorization\\+[\"'][ \t]*[=:,][ \t]*(\\+)([\"']))" + _AUTH_SCHEME
+        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization\\+[\"'][ \t]*[=:,]>?[ \t]*(\\+)([\"']))" + _AUTH_SCHEME
         + r"(?:[^\\\r\n]|(?!\2\3)\\++)+"
     ), r"\1\4***REDACTED***"),
     (re.compile(
-        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:][ \t]*)"
+        r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization[\"'\]]?[ \t]*[=:]>?[ \t]*)"
         r"(?![\"'\s]|(?:\w+[ \t]+)?\*\*\*REDACTED)" + _AUTH_SCHEME + r"[^\r\n]+"
     ), r"\1\2***REDACTED***"),
 ]
