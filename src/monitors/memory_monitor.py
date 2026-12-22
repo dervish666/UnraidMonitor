@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any, Callable, Awaitable, Iterable
@@ -103,6 +104,9 @@ class MemoryMonitor:
         # Docker could not say what is running when memory went critical, so no
         # target was chosen. Tried again on each check while it is critical.
         self._selection_failed = False
+        # When (monotonic) to choose another target, if memory is critical then.
+        # Set when a countdown ends without a stop and the user did not say no.
+        self._retarget_at: float | None = None
         self._stats_semaphore = asyncio.Semaphore(10)
         # Results ("Container Stopped") no chat accepted, oldest first.
         self._owed_results: list[tuple[str, str]] = []
@@ -330,7 +334,7 @@ class MemoryMonitor:
                 else:
                     self._state = MemoryState.WARNING
             elif (
-                (self._alert_owed or self._selection_failed)
+                (self._alert_owed or self._selection_failed or self._retarget_due())
                 and percent >= self._config.critical_threshold
             ):
                 await self._handle_critical(percent)
@@ -353,7 +357,19 @@ class MemoryMonitor:
         self._failed_kills.clear()
         self._alert_owed = False
         self._selection_failed = False
+        self._retarget_at = None
         logger.info("Memory returned to normal levels")
+
+    def _retarget_later(self) -> None:
+        """Line up another target once the last action has had time to show.
+
+        Without this the monitor sat in CRITICAL with no countdown until memory
+        fell clear of the threshold, which it might never do.
+        """
+        self._retarget_at = time.monotonic() + self._config.stabilization_wait
+
+    def _retarget_due(self) -> bool:
+        return self._retarget_at is not None and time.monotonic() >= self._retarget_at
 
     async def _forget_restarted(self) -> None:
         """Drop stopped containers that are running again, started by someone else.
@@ -436,6 +452,7 @@ class MemoryMonitor:
 
     async def _handle_critical(self, percent: float) -> None:
         """Handle critical state - prepare to kill."""
+        self._retarget_at = None
         try:
             running = await self._list_running()
         except Exception as e:
@@ -550,6 +567,7 @@ class MemoryMonitor:
                     )
             else:
                 logger.info(f"Memory recovered, not killing {container_name}")
+                self._retarget_later()
 
             self._pending_kill = None
             self._kill_cancel_event = None
@@ -564,7 +582,12 @@ class MemoryMonitor:
         return killed
 
     async def cancel_pending_kill(self) -> bool:
-        """Cancel a pending kill. Returns True if there was one to cancel."""
+        """Cancel a pending kill. Returns True if there was one to cancel.
+
+        On its own this is the user's no: nothing else is chosen until memory
+        leaves the critical band. The Stop and Restart buttons cancel too, but
+        they mean "this one instead", so they call ``_retarget_later()``.
+        """
         async with self._kill_lock:
             if self._pending_kill and self._kill_cancel_event:
                 self._kill_cancel_event.set()
@@ -583,7 +606,8 @@ class MemoryMonitor:
             return KillResult(False, name)
 
         # Cancel any pending auto-kill to avoid double-stopping
-        await self.cancel_pending_kill()
+        if await self.cancel_pending_kill():
+            self._retarget_later()
 
         # Capture usage before stopping -- afterwards the container is gone.
         freed = await self._container_memory_bytes(name)
@@ -626,6 +650,7 @@ class MemoryMonitor:
         async with self._kill_lock:
             if self._pending_kill == name and self._kill_cancel_event:
                 self._kill_cancel_event.set()
+                self._retarget_later()
 
         # Capture usage before restarting -- afterwards it starts fresh.
         freed = await self._container_memory_bytes(name)

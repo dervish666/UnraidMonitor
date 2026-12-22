@@ -12,7 +12,7 @@ from aiogram.types import Message
 
 from src.alerts.manager import AlertManager
 from src.alerts.mute_manager import MuteManager
-from src.bot.alert_callbacks import logs_callback, mem_kill_callback
+from src.bot.alert_callbacks import logs_callback, mem_cancel_kill_callback, mem_kill_callback
 from src.bot.commands import format_container_details, logs_command
 from src.bot.control_commands import create_ctrl_confirm_callback
 from src.bot.ignore_command import IgnoreSelectionState, ignore_done_callback
@@ -513,3 +513,47 @@ async def test_a_button_for_a_removed_container_does_not_reach_a_similar_name():
     await logs_callback(state, docker)(tap)
     docker.containers.get.assert_not_called()
     assert "not found" in tap.answer.await_args.args[0]
+
+
+async def test_a_dip_as_the_countdown_ends_does_not_park_the_monitor():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, target = _memory(bot)
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    critical = monitor._config.critical_threshold
+    monitor.get_memory_percent = lambda: critical - 0.4
+    assert not await monitor._execute_kill_countdown()
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    assert monitor.get_pending_kill() == "app"
+
+
+async def test_stopping_one_by_hand_still_lines_up_the_next():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, first = _memory(bot, killable_containers=["app", "other"])
+    other = MagicMock(status="running")
+    other.name = "other"
+    monitor._docker.containers.list.return_value = [first, other]
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    assert (await monitor.kill_container("app")).success
+    assert not await monitor._execute_kill_countdown()
+    await monitor._check_memory()
+    assert monitor.get_pending_kill() == "other"
+
+
+async def test_saying_no_stops_nothing_else_while_memory_stays_critical():
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    monitor, _ = _memory(bot)
+    monitor.get_memory_percent = lambda: 99
+    await monitor._check_memory()
+    tap = _tap("mem_cancel_kill")
+    tap.answer = AsyncMock()
+    await mem_cancel_kill_callback(monitor)(tap)
+    assert "Won't stop app. Nothing else" in tap.message.answer.await_args.args[0]
+    assert not await monitor._execute_kill_countdown()
+    await monitor._check_memory()
+    assert monitor.get_pending_kill() is None

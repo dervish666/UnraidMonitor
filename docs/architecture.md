@@ -105,6 +105,8 @@ Callback handlers are registered with `F.data.startswith("prefix:")` filters in 
 
 **An event ends when memory is safe, not when someone answers.** At the safe level the state returns to NORMAL and the restart question goes out. The stopped containers stay in `_killed_containers`, so the answer works hours later, and one that is running again when the next event starts is dropped from the list and can be chosen again. The event used to wait for the answer: an ignored question kept the monitor in RECOVERING, which sends no warnings. Answering an old question resets the state only from RECOVERING, never from a live event.
 
+**A countdown that ends without a stop lines up another.** Memory dipping as it expires, or the user stopping or restarting a container instead, sets `_retarget_at` one `stabilization_wait` ahead; if memory is critical then, a new target is chosen with its own alert. Only an explicit "Don't stop it" leaves the event parked until memory clears the critical band.
+
 **Docker not answering is an alert, not a skipped check.** Pressure is when Docker is slowest. If the container list fails at critical, the user is told nothing can be stopped yet, `_selection_failed` stays set, and each later check tries to pick a target again.
 
 ## Model output and redaction

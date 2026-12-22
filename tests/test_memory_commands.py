@@ -32,7 +32,7 @@ class TestCancelKillCommand:
 
         mock_memory_monitor.cancel_pending_kill.assert_called_once()
         mock_message.answer.assert_called_once()
-        assert "cancelled" in mock_message.answer.call_args[0][0].lower()
+        assert "won't stop" in mock_message.answer.call_args[0][0].lower()
 
     @pytest.mark.asyncio
     async def test_cancel_kill_nothing_pending(self, mock_message):
@@ -45,7 +45,7 @@ class TestCancelKillCommand:
         handler = cancel_kill_command(monitor)
         await handler(mock_message)
 
-        assert "no pending" in mock_message.answer.call_args[0][0].lower()
+        assert "nothing is waiting" in mock_message.answer.call_args[0][0].lower()
 
     @pytest.mark.asyncio
     async def test_cancel_kill_monitor_disabled(self, mock_message):

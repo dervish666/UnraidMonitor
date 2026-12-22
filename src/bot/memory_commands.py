@@ -5,6 +5,8 @@ from typing import Callable, Awaitable, TYPE_CHECKING
 
 from aiogram.types import Message
 
+from src.bot.alert_callbacks import kill_cancelled_text
+
 if TYPE_CHECKING:
     from src.monitors.memory_monitor import MemoryMonitor
 
@@ -23,9 +25,9 @@ def cancel_kill_command(
 
         pending = memory_monitor.get_pending_kill()
         if await memory_monitor.cancel_pending_kill():
-            await message.answer(f"Cancelled pending kill of {pending}.")
+            await message.answer(kill_cancelled_text(pending))
             logger.info(f"User cancelled kill of {pending}")
         else:
-            await message.answer("No pending kill to cancel.")
+            await message.answer("Nothing is waiting to be stopped.")
 
     return handler

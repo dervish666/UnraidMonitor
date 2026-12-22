@@ -600,7 +600,10 @@ When system memory exceeds the critical threshold:
 3. If memory is still critical, it waits and kills the next one
 4. When memory drops below the safe threshold, the bot offers to restart killed containers
 
-Use `/cancel_kill` to abort a pending kill during the countdown.
+Tap **❌ Don't stop it** or use `/cancel_kill` during the countdown to call it off.
+Nothing else is stopped until memory drops and becomes critical again. Tapping
+**⏹ Stop** or **🔄 Restart** yourself also ends the countdown, but if memory is still
+critical a few minutes later the bot picks the next container.
 
 **The memory restart list** is for services that grab memory and only give it
 back after a bounce (Plex is the classic case) — a restart usually fixes the

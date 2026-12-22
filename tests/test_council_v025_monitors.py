@@ -343,3 +343,12 @@ async def test_a_request_timeout_is_a_connection_error_with_words():
     client._session = session
     with pytest.raises(UnraidConnectionError, match="timed out"):
         await client._post({})
+
+
+async def test_a_repaired_disk_says_so_once():
+    send = AsyncMock(side_effect=[True, False, True])
+    monitor = _array_monitor([_disk("DISK_DSBL")] + [_disk("DISK_OK")] * 3, send)
+    for _ in range(4):
+        await monitor.check_once()
+    assert send.await_count == 3, "alert, a lost recovery, its retry, then quiet"
+    assert "back to normal" in str(send.await_args)

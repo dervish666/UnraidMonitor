@@ -567,20 +567,27 @@ def mem_restart_callback(
     return handler
 
 
+def kill_cancelled_text(name: str | None) -> str:
+    """The reply to "Don't stop it" and /cancel_kill, plain text."""
+    return (
+        f"Won't stop {name}. Nothing else will be stopped automatically unless "
+        "memory drops and then becomes critical again."
+    )
+
+
 def mem_cancel_kill_callback(
     memory_monitor: "MemoryMonitor",
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
     """Factory for cancel auto-kill button callback handler."""
 
     async def handler(callback: CallbackQuery) -> None:
-        cancelled = await memory_monitor.cancel_pending_kill()
-
-        if cancelled:
-            await callback.answer("Auto-kill cancelled")
+        pending = memory_monitor.get_pending_kill()
+        if await memory_monitor.cancel_pending_kill():
+            await callback.answer(f"Won't stop {pending}"[:200])
             if callback.message:
-                await callback.message.answer("❌ Auto-kill cancelled.")
+                await callback.message.answer(kill_cancelled_text(pending))
         else:
-            await callback.answer("No pending kill to cancel")
+            await callback.answer("Nothing is waiting to be stopped")
 
     return handler
 
