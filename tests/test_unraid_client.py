@@ -126,6 +126,8 @@ async def test_unraid_client_not_connected():
         host="192.168.1.100",
         api_key="test-key",
     )
+    # A real attempt waits out the connect timeout on a network with no such host.
+    wrapper.connect = AsyncMock(side_effect=UnraidConnectionError("no route"))
 
     with pytest.raises(UnraidConnectionError):
         await wrapper.get_system_metrics()

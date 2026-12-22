@@ -95,6 +95,35 @@ def _redact_key_value(match: re.Match[str]) -> str:
 # Scheme words kept in a redacted Authorization header, to show which was used.
 _AUTH_SCHEME = r"((?:Basic|Bearer|Digest|Token|ApiKey|Negotiate|NTLM)[ \t]+)?"
 
+# Authorization headers. The credential follows a scheme word the bot may not
+# know (NTLM, AWS4-HMAC-SHA256, a vendor's own), so the whole field goes: to
+# the closing quote when the header or its value is quoted, and to the end of
+# the line when neither is. Apart from the rest because no literal prefix lets
+# ``re`` skip ahead: tried on every log line, they were a fifth of the cost.
+_AUTH_HEADER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(
+        r"(?i)([\"'])((?:proxy-)?authorization[ \t]*[=:][ \t]*)" + _AUTH_SCHEME
+        + r"(?:\\.|(?!\1)[^\\\r\n])+"
+    ), r"\1\2\3***REDACTED***"),
+    # "authorization": "...", and the ('authorization', '...') of a header list.
+    (re.compile(
+        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:,][ \t]*b?([\"']))" + _AUTH_SCHEME
+        + r"(?:\\.|(?!\2)[^\\\r\n])+"
+    ), r"\1\3***REDACTED***"),
+    # The same inside a JSON string, where every quote is escaped. The value
+    # ends at a quote behind as many backslashes as the one that opened it; a
+    # longer run is a quote inside the value (Digest has several). Each run is
+    # taken whole (possessive), or a long one is scanned again from every step.
+    (re.compile(
+        r"(?i)\b((?:proxy-)?authorization\\+[\"'][ \t]*[=:,][ \t]*(\\+)([\"']))" + _AUTH_SCHEME
+        + r"(?:[^\\\r\n]|(?!\2\3)\\++)+"
+    ), r"\1\4***REDACTED***"),
+    (re.compile(
+        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:][ \t]*)"
+        r"(?![\"'\s]|(?:\w+[ \t]+)?\*\*\*REDACTED)" + _AUTH_SCHEME + r"[^\r\n]+"
+    ), r"\1\2***REDACTED***"),
+]
+
 # Pre-compile patterns for sensitive data redaction
 _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # Chat/webhook URLs carry their secret in the path
@@ -107,28 +136,6 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     (re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,})"), "***API_KEY_REDACTED***"),
     # AWS-style keys
     (re.compile(r"(?i)(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}"), "***AWS_KEY_REDACTED***"),
-    # Authorization headers. The credential follows a scheme word the bot may
-    # not know (NTLM, AWS4-HMAC-SHA256, a vendor's own), so the whole field
-    # goes: to the closing quote when the header or its value is quoted, and
-    # to the end of the line when neither is.
-    (re.compile(
-        r"(?i)([\"'])((?:proxy-)?authorization[ \t]*[=:][ \t]*)" + _AUTH_SCHEME
-        + r"(?:\\.|(?!\1)[^\\\r\n])+"
-    ), r"\1\2\3***REDACTED***"),
-    # "authorization": "...", and the ('authorization', '...') of a header list.
-    (re.compile(
-        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:,][ \t]*b?([\"']))" + _AUTH_SCHEME
-        + r"(?:\\.|(?!\2)[^\\\r\n])+"
-    ), r"\1\3***REDACTED***"),
-    # The same inside a JSON string, where every quote is escaped.
-    (re.compile(
-        r"(?i)\b((?:proxy-)?authorization\\+[\"'][ \t]*[=:,][ \t]*\\+([\"']))" + _AUTH_SCHEME
-        + r"(?:(?!\\+\2)[^\r\n])+"
-    ), r"\1\3***REDACTED***"),
-    (re.compile(
-        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:][ \t]*)"
-        r"(?![\\\"'\s]|(?:\w+[ \t]+)?\*\*\*REDACTED)" + _AUTH_SCHEME + r"[^\r\n]+"
-    ), r"\1\2***REDACTED***"),
     # Bearer tokens. Before key=value, which would take "Bearer" itself as the
     # value of "token: Bearer abc..." and leave the token after it.
     (re.compile(r"(?i)Bearer\s+[\w\-\.+/=]+"), "Bearer ***REDACTED***"),
@@ -167,6 +174,9 @@ def redact_secrets(text: str) -> str:
     """Replace credentials (keys, tokens, passwords, DSNs, webhook URLs) in text."""
     if not text:
         return ""
+    if "authorization" in text.lower():
+        for header, kept in _AUTH_HEADER_PATTERNS:
+            text = header.sub(kept, text)
     for pattern, replacement in _SENSITIVE_DATA_PATTERNS:
         text = pattern.sub(replacement, text)
     return text

@@ -396,11 +396,12 @@ class UpsMonitor:
             if self._on_battery_since is not None:
                 elapsed = format_duration(time.monotonic() - self._on_battery_since)
                 self._mains_owed = f"Mains is back after {elapsed}."
-        if "OB" in flags:
-            # A new cut overtakes the notice. Holding OB "known" until it was
-            # delivered made this cut look like the last one, still running.
-            self._mains_owed = None
-        elif self._mains_owed and "OL" in flags and await self._alert(
+        # Held apart from the flags: holding OB "known" until this was
+        # delivered made a second cut look like the last one, still running.
+        # A cut the user hears about writes a new notice when it ends. One too
+        # short to announce leaves the old one owed, or "on battery" would
+        # stay the last word.
+        if "OB" not in flags and self._mains_owed and "OL" in flags and await self._alert(
             "UPS back on mains",
             f"{self._mains_owed}\n{self._describe_now(variables)}",
             loudness=Loudness.SILENT, severity=Severity.GOOD,

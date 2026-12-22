@@ -440,7 +440,7 @@ async def _confirm_stale_memory_action(
 ) -> None:
     """Route a stale memory button through the same confirmation as /stop."""
     text, keyboard = build_confirmation(
-        action, container_name, "memory alert is no longer current, so this needs a confirm",
+        action, container_name, "not checked, because this memory alert is out of date",
     )
     await callback.answer()
     if isinstance(callback.message, Message):
@@ -617,6 +617,26 @@ def mem_cancel_kill_callback(
     return handler
 
 
+async def _restart_question(
+    callback: CallbackQuery, memory_monitor: "MemoryMonitor",
+) -> str | None:
+    """The container a "Restart it?" button asks about, while the question is open.
+
+    It is closed once answered in another chat, once the container was started
+    some other way, and by a bot restart. Answers the tap itself then.
+    """
+    container_name = await _parse_container_callback(
+        callback, candidates=lambda: memory_monitor.killed_containers,
+    )
+    if container_name is not None and container_name not in memory_monitor.killed_containers:
+        await callback.answer(
+            f"This question is closed. Check {container_name[:60]} with /status, start it with /start",
+            show_alert=True,
+        )
+        return None
+    return container_name
+
+
 def mem_restart_yes_callback(
     memory_monitor: "MemoryMonitor",
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
@@ -625,9 +645,7 @@ def mem_restart_yes_callback(
     async def handler(callback: CallbackQuery) -> None:
         if await _refuse_cut_name(callback, "start"):
             return
-        container_name = await _parse_container_callback(
-            callback, candidates=lambda: memory_monitor.killed_containers,
-        )
+        container_name = await _restart_question(callback, memory_monitor)
         if container_name is None:
             return
 
@@ -660,11 +678,10 @@ def mem_restart_no_callback(
     """Factory for memory restart No button callback handler."""
 
     async def handler(callback: CallbackQuery) -> None:
-        if await _refuse_cut_name(callback, "start"):
+        if (callback.data or "").endswith("…"):
+            await callback.answer("This button is from an older version. Nothing was restarted")
             return
-        container_name = await _parse_container_callback(
-            callback, candidates=lambda: memory_monitor.killed_containers,
-        )
+        container_name = await _restart_question(callback, memory_monitor)
         if container_name is None:
             return
 

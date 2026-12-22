@@ -453,6 +453,7 @@ class ArrayMonitor:
             # when the "running" notice never got through.
             self._parity_active = True
             self._parity_read_only = read_only
+        if active and not self._parity_start_sent and not self._parity_results:
             progress = parity_check.get("progress")
             speed = parity_check.get("speed")
             verb = "paused" if state == "PAUSED" else "running"

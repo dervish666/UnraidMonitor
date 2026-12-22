@@ -2,24 +2,29 @@
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 import src.unraid.monitors.notification_monitor as relay
-from src.bot.alert_callbacks import mem_cancel_kill_callback
+from src.bot.alert_callbacks import (
+    mem_cancel_kill_callback, mem_restart_no_callback, mem_restart_yes_callback,
+)
 from src.bot.control_commands import (
     PromptClaims, create_ctrl_cancel_callback, create_ctrl_confirm_callback,
 )
 from src.constants import MEMORY_MAX_OWED_RESULTS
 from src.state import ContainerStateManager
+from src.utils.sanitize import redact_secrets
 from tests.test_council_v025_gaps import _info, _run_events
 from tests.test_council_v025_memory import Host
-from tests.test_council_v025_monitors import _lifecycle, _paged_client
+from tests.test_council_v025_monitors import _clock, _lifecycle, _paged_client
 from tests.test_council_v025_round2 import _array
 from tests.test_event_sequences import _container, _docker_monitor
 from tests.test_notification_monitor import _monitor, _notification
+from tests.test_ups_monitor import ONLINE, build
 
 
 # --- Confirm and Cancel -----------------------------------------------------------
@@ -262,6 +267,93 @@ async def test_cancelling_by_name_leaves_another_target_alone():
     assert await host.monitor.cancel_pending_kill("a")
 
 
+async def test_the_restart_question_follows_the_late_news_of_the_stop():
+    host = Host("a")
+    host.telegram_down = True
+    await host.at(97)
+    assert await host.stop_next()
+    await host.at(60, times=2)
+    host.telegram_down = False
+    await host.at(60)
+    assert host.titles == ["Container Stopped"] and host.asked == []
+    await host.at(60)
+    assert host.asked == ["a"]
+
+
+async def test_a_countdown_that_ends_without_a_stop_says_so():
+    host = Host("a")
+    await host.at(97)
+    host.percent = 90
+    assert not await host.stop_next()
+    title, message = host.alerts[-1]
+    assert title == "Container Not Stopped" and "90%" in message and "a was left running" in message
+    assert host.running == {"a"}
+
+
+@pytest.mark.parametrize("factory", [mem_restart_yes_callback, mem_restart_no_callback])
+async def test_a_closed_restart_question_claims_nothing(factory):
+    host = Host("a")
+    tap = SimpleNamespace(data="mem_restart_x:a", answer=AsyncMock(), message=MagicMock())
+    await factory(host.monitor)(tap)
+    tap.answer.assert_awaited_once()
+    assert "question is closed" in tap.answer.await_args.args[0]
+    tap.message.edit_text.assert_not_called()
+
+
+async def test_an_old_no_button_does_not_point_at_start():
+    tap = SimpleNamespace(data="mem_restart_no:abc…", answer=AsyncMock(), message=MagicMock())
+    await mem_restart_no_callback(Host("a").monitor)(tap)
+    assert "Nothing was restarted" in tap.answer.await_args.args[0]
+
+
+# --- UPS --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("second_cut_delivered", [True, False])
+async def test_a_flicker_does_not_lose_back_on_mains(monkeypatch, second_cut_delivered):
+    clock = _clock(monkeypatch)
+    battery = {"ups.status": "OB", "battery.charge": "80"}
+    monitor, alerts = build([ONLINE, battery, ONLINE, battery, ONLINE])
+    down = False
+
+    async def send(**kw):
+        return False if down else await alerts(**kw)
+
+    monitor._on_alert = send
+    for clock.now, down in ((0, False), (10, False), (20, True), (30, not second_cut_delivered), (40, False)):
+        await monitor.check_once()
+    assert alerts.titles == ["UPS on battery", "UPS back on mains"]
+
+
+# --- Redaction --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_a_digest_header_in_nested_json_is_redacted_whole(depth):
+    text = 'Digest username="admin", response="hunter2secret"'
+    payload: object = {"Authorization": text, "ok": 1}
+    for _ in range(depth):
+        payload = {"raw": json.dumps(payload)}
+    redacted = redact_secrets(json.dumps(payload))
+    assert "hunter2secret" not in redacted and "admin" not in redacted
+    inner = redacted
+    for _ in range(depth):
+        inner = json.loads(inner)["raw"]
+    assert json.loads(inner) == {"Authorization": "Digest ***REDACTED***", "ok": 1}
+
+
+@pytest.mark.parametrize("value", ['\\"CustomScheme hunter2secret\\"', "\\hunter2secret"])
+def test_a_value_behind_a_backslash_is_redacted(value):
+    assert redact_secrets(f"Authorization: {value}") == "Authorization: ***REDACTED***"
+
+
+def test_a_long_run_of_backslashes_does_not_stall_the_redaction():
+    for line in ('authorization\\"=\\"' + "\\" * 40000 + "x", 'authorization\\"=' + "\\" * 40000):
+        started = time.perf_counter()
+        redact_secrets(line)
+        assert time.perf_counter() - started < 1
+
+
 # --- Notification relay -----------------------------------------------------------
 
 
@@ -314,6 +406,28 @@ async def test_a_missing_parity_status_does_not_end_the_run():
         await monitor.check_once()
         assert send.await_count == expected
     assert "Errors: 9" in send.await_args.kwargs["message"]
+
+
+async def test_a_new_parity_run_is_not_announced_before_the_last_result():
+    running = {"parityCheckStatus": {"status": "RUNNING"}}
+    refused, sent = 1, []
+
+    async def send(**kw):
+        nonlocal refused
+        if "Final status" in kw["message"] and refused:
+            refused -= 1
+            return False
+        sent.append(kw["message"].splitlines()[0])
+        return True
+
+    done = {"parityCheckStatus": {"status": "COMPLETED", "errors": 9}}
+    monitor = _array([running, done, running, running], send)
+    refused = 2
+    for _ in range(3):
+        await monitor.check_once()
+    assert len(sent) == 1, "the new run waits for the last one's result"
+    await monitor.check_once()
+    assert [line.startswith("Final status") for line in sent] == [False, True, False]
 
 
 # --- Rename -----------------------------------------------------------------------

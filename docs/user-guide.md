@@ -602,7 +602,7 @@ When system memory exceeds the critical threshold:
 
 Tap **❌ Don't stop it** or use `/cancel_kill` during the countdown to call it off.
 Nothing else is stopped until memory drops and becomes critical again. Tapping
-**⏹ Stop** or **🔄 Restart** yourself also ends the countdown, but if memory is still
+**⏹ Stop**, or **🔄 Restart** on the container it names, also ends the countdown, but if memory is still
 critical a few minutes later the bot picks the next container.
 
 **The memory restart list** is for services that grab memory and only give it

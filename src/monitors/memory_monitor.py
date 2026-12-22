@@ -435,8 +435,11 @@ class MemoryMonitor:
             self._settle_offer(name)
 
     async def _offer_restart(self) -> None:
-        """Ask about one stopped container per check, each of them once."""
-        if set(self._killed_containers) <= self._restart_asked:
+        """Ask about one stopped container per check, each of them once.
+
+        After the news that it was stopped, which an outage may still hold.
+        """
+        if self._owed_results or set(self._killed_containers) <= self._restart_asked:
             return
         try:
             self._forget_restarted(await self._list_running())
@@ -656,18 +659,23 @@ class MemoryMonitor:
                     self._report(
                         "Container Stopped",
                         f"Stopped {escape_markdown(container_name)} to free memory.{freed_note} "
-                        f"System memory now {now_percent:.0f}% ({format_bytes(available)} free).",
+                        f"System memory after that: {now_percent:.0f}% ({format_bytes(available)} free).",
                     )
                 else:
                     stop_failed = True
                     self._report(
                         "Could Not Stop Container",
                         f"Tried to stop {escape_markdown(container_name)} to free memory, and Docker refused. "
-                        f"System memory still {now_percent:.0f}% ({format_bytes(available)} free).",
+                        f"System memory after that: {now_percent:.0f}% ({format_bytes(available)} free).",
                     )
             else:
                 logger.info(f"Memory recovered, not killing {container_name}")
                 self._retarget_later()
+                self._report(
+                    "Container Not Stopped",
+                    f"Memory fell to {percent:.0f}% in time, so {escape_markdown(container_name)} "
+                    "was left running. If it turns critical again, you get a new countdown.",
+                )
 
             self._pending_kill = None
             self._kill_cancel_event = None
