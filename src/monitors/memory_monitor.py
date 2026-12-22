@@ -46,6 +46,15 @@ class KillResult:
     system_available_bytes: int | None = None  # system memory free afterwards
 
 
+@dataclass(eq=False)
+class _OwedResult:
+    """The outcome of a stop, until a chat has it."""
+
+    title: str
+    message: str
+    late: bool = False
+
+
 class MemoryMonitor:
     """Monitors system memory and manages container lifecycle under pressure."""
 
@@ -102,8 +111,11 @@ class MemoryMonitor:
         self._running = False
         self._pending_kill: str | None = None
         self._kill_cancel_event: asyncio.Event | None = None
-        # Alerts still being delivered after their countdown began.
+        # Sends that outlasted the time the loop waits for one.
         self._late_sends: set[asyncio.Future[bool]] = set()
+        # Bumped by every warning or critical alert. One that fails late is
+        # owed only while it is still the latest.
+        self._alert_seq = 0
         # A warning or critical alert no chat accepted. Repeated on the next
         # check while the pressure lasts.
         self._alert_owed = False
@@ -114,8 +126,10 @@ class MemoryMonitor:
         # Set when a countdown ends without a stop and the user did not say no.
         self._retarget_at: float | None = None
         self._stats_semaphore = asyncio.Semaphore(10)
-        # Results ("Container Stopped") no chat accepted, oldest first.
-        self._owed_results: list[tuple[str, str]] = []
+        # Results ("Container Stopped") no chat has yet, oldest first, and the
+        # one task that sends them.
+        self._owed_results: list[_OwedResult] = []
+        self._result_sender: asyncio.Task[None] | None = None
         self._kill_lock = asyncio.Lock()
 
     @property
@@ -274,34 +288,47 @@ class MemoryMonitor:
         self._failed_kills.add(name)
         return KillResult(False, name, freed)
 
-    async def _report(self, title: str, message: str) -> None:
-        """Send the outcome of a stop, keeping it for the next check if it fails.
+    def _report(self, title: str, message: str) -> None:
+        """Queue the outcome of a stop for the chat, without waiting for it.
 
-        The stop itself never waits for Telegram: protecting the priority
-        services is the point, and an outage is no reason to let the host run
-        out of memory. What was done must still reach the user.
+        Protecting the priority services is the point, and neither an outage
+        nor a Telegram that hangs is a reason to let the host run out of
+        memory: the next stop must not wait for this one's message.
         """
-        if not await self._on_alert(title, message, "info", [], []):
-            self._owed_results.append((title, message))
-            del self._owed_results[:-MEMORY_MAX_OWED_RESULTS]
+        self._owed_results.append(_OwedResult(title, message))
+        del self._owed_results[:-MEMORY_MAX_OWED_RESULTS]
+        self._send_owed_results()
 
-    async def _send_owed_results(self) -> None:
+    def _send_owed_results(self) -> None:
+        """Start sending what is owed, unless a send is still under way."""
+        if self._owed_results and (self._result_sender is None or self._result_sender.done()):
+            self._result_sender = asyncio.create_task(self._deliver_results())
+
+    async def _deliver_results(self) -> None:
+        """Send owed results in order. The first failure leaves the rest to the next check."""
         while self._owed_results:
-            title, message = self._owed_results[0]
-            late = f"{message}\n\nSent late: Telegram could not be reached at the time."
-            if not await self._on_alert(title, late, "info", [], []):
+            result = self._owed_results[0]
+            message = result.message
+            if result.late:
+                message += "\n\nSent late: Telegram could not be reached at the time."
+            try:
+                sent = await self._on_alert(result.title, message, "info", [], [])
+            except Exception as e:
+                logger.error(f"Could not send '{result.title}': {e}")
+                sent = False
+            if not sent:
+                for owed in self._owed_results:
+                    owed.late = True
                 return
-            self._owed_results.pop(0)
+            # By identity: the bound may have dropped it during the send.
+            if result in self._owed_results:
+                self._owed_results.remove(result)
 
     async def _check_memory(self) -> None:
-        """Check memory and act on it, then send what an outage held back.
-
-        Last, and never ahead of a countdown: old news must not delay the
-        reading or the stop that protects the priority services.
-        """
+        """Check memory and act on it, then retry what an outage held back."""
         await self._check_level()
         if self._pending_kill is None:
-            await self._send_owed_results()
+            self._send_owed_results()
 
     async def _check_level(self) -> None:
         """Read memory and handle state transitions."""
@@ -421,8 +448,10 @@ class MemoryMonitor:
         # Set before the send, so an answer that arrives during it is not
         # overwritten; taken back when no chat got the question.
         self._restart_asked.add(name)
-        if not await self._on_ask_restart(name):
-            self._restart_asked.discard(name)
+        await self._send_bounded(
+            self._on_ask_restart(name), self._check_interval,
+            lambda: self._restart_asked.discard(name),
+        )
 
     async def _handle_warning(self, percent: float) -> None:
         """Handle warning state - notify user.
@@ -438,12 +467,12 @@ class MemoryMonitor:
             running = await self._list_running()
         except Exception as e:
             logger.warning(f"Could not list containers for a memory warning: {e}")
-            self._alert_owed = not await self._on_alert(
+            await self._send_alert(self._on_alert(
                 "Memory Warning",
                 f"Memory at {percent:.0f}%.\n\n"
                 "Docker did not answer, so I can't say which containers are using it.",
                 "warning", [], [],
-            )
+            ))
             return
         self._forget_restarted(running)
         snapshot = await self._read_memory(list(running), running, "running")
@@ -468,9 +497,9 @@ class MemoryMonitor:
             )
         if not killable and not restartable:
             lines.append("\nNo killable or restartable containers are running.")
-        self._alert_owed = not await self._on_alert(
+        await self._send_alert(self._on_alert(
             "Memory Warning", "\n".join(lines), "warning", killable, restartable,
-        )
+        ))
 
     async def _handle_critical(self, percent: float) -> None:
         """Handle critical state - prepare to kill."""
@@ -486,12 +515,12 @@ class MemoryMonitor:
             if self._selection_failed and not self._alert_owed:
                 return  # already told; keep trying
             self._selection_failed = True
-            self._alert_owed = not await self._on_alert(
+            await self._send_alert(self._on_alert(
                 "Memory Critical - Docker Not Answering",
                 f"Memory critical ({percent:.0f}%), and Docker did not answer, "
                 "so I can't stop anything yet. I'll keep trying.",
                 "critical", [], [],
-            )
+            ))
             return
         self._selection_failed = False
         self._forget_restarted(running)
@@ -504,6 +533,7 @@ class MemoryMonitor:
             self._kill_cancel_event = asyncio.Event()
             self._pending_kill = next_kill
             self._alert_owed = False
+            self._alert_seq += 1
             mem = await self._container_memory_bytes(next_kill, running[next_kill])
             using = f" (using {format_bytes(mem)})" if mem else ""
             message = (
@@ -511,34 +541,60 @@ class MemoryMonitor:
                 f"Will stop {escape_markdown(next_kill)}{using} in {self._config.kill_delay_seconds} seconds "
                 f"to protect priority services."
             )
-            await self._send_within_countdown(self._on_alert(
-                "Memory Critical", message, "critical", [(next_kill, mem)], restartable,
-            ))
+            # No longer than one countdown, and a failure is not owed: the
+            # stop goes ahead and its result says what happened.
+            await self._send_bounded(
+                self._on_alert(
+                    "Memory Critical", message, "critical", [(next_kill, mem)], restartable,
+                ),
+                max(self._config.kill_delay_seconds, 1), lambda: None,
+            )
         else:
             message = f"Memory critical ({percent:.0f}%) but no killable containers available!"
-            self._alert_owed = not await self._on_alert(
+            await self._send_alert(self._on_alert(
                 "Memory Critical - No Action Available", message, "critical", [], restartable,
-            )
+            ))
 
-    async def _send_within_countdown(self, alert: Awaitable[bool]) -> None:
-        """Wait for the alert no longer than one countdown; it goes on being sent.
+    async def _send_alert(self, alert: Awaitable[bool]) -> None:
+        """Send a warning or critical alert, owed again if no chat accepts it."""
+        self._alert_seq += 1
+        seq = self._alert_seq
+        self._alert_owed = False
+
+        def failed() -> None:
+            if seq == self._alert_seq:
+                self._alert_owed = True
+
+        await self._send_bounded(alert, self._check_interval, failed)
+
+    async def _send_bounded(
+        self, message: Awaitable[bool], limit: float, failed: Callable[[], None],
+    ) -> None:
+        """Wait at most *limit* seconds for a send, which then goes on by itself.
 
         A Telegram that swallows packets takes minutes to fail, per chat, and
-        the stop used to wait for all of it.
+        the loop used to take no reading and stop nothing for all of it.
+        *failed* is called if no chat accepted it, however late that is known.
         """
-        send = asyncio.ensure_future(alert)
-        done, _ = await asyncio.wait({send}, timeout=max(self._config.kill_delay_seconds, 1))
-        if done:
-            send.result()
-            return
-        logger.warning("The critical memory alert is still being sent; starting the countdown")
-        self._late_sends.add(send)
-        send.add_done_callback(self._late_send_done)
+        send = asyncio.ensure_future(message)
 
-    def _late_send_done(self, send: "asyncio.Future[bool]") -> None:
-        self._late_sends.discard(send)
-        if not send.cancelled() and send.exception() is not None:
-            logger.error(f"Critical memory alert failed: {send.exception()}")
+        def finish(done: "asyncio.Future[bool]") -> None:
+            self._late_sends.discard(done)
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                logger.error(f"Memory alert failed: {error}")
+            if error is not None or not done.result():
+                failed()
+
+        done, _ = await asyncio.wait({send}, timeout=limit)
+        if done:
+            finish(send)
+            return
+        logger.warning("Telegram is slow; a memory alert is still being sent")
+        self._late_sends.add(send)
+        send.add_done_callback(finish)
 
     async def _execute_kill_countdown(self) -> bool:
         """Execute the kill countdown for pending container.
@@ -597,14 +653,14 @@ class MemoryMonitor:
                         f" It was using ~{format_bytes(result.freed_bytes)}."
                         if result.freed_bytes else ""
                     )
-                    await self._report(
+                    self._report(
                         "Container Stopped",
                         f"Stopped {escape_markdown(container_name)} to free memory.{freed_note} "
                         f"System memory now {now_percent:.0f}% ({format_bytes(available)} free).",
                     )
                 else:
                     stop_failed = True
-                    await self._report(
+                    self._report(
                         "Could Not Stop Container",
                         f"Tried to stop {escape_markdown(container_name)} to free memory, and Docker refused. "
                         f"System memory still {now_percent:.0f}% ({format_bytes(available)} free).",
@@ -625,14 +681,18 @@ class MemoryMonitor:
                 await self._handle_critical(percent)
         return killed
 
-    async def cancel_pending_kill(self) -> bool:
-        """Cancel a pending kill. Returns True if there was one to cancel.
+    async def cancel_pending_kill(self, name: str | None = None) -> bool:
+        """Cancel a pending kill, only that of *name* when given.
+
+        Returns True if there was one to cancel.
 
         On its own this is the user's no: nothing else is chosen until memory
         leaves the critical band. The Stop and Restart buttons cancel too, but
         they mean "this one instead", so they call ``_retarget_later()``.
         """
         async with self._kill_lock:
+            if name is not None and self._pending_kill != name:
+                return False
             if self._pending_kill and self._kill_cancel_event:
                 self._kill_cancel_event.set()
                 return True

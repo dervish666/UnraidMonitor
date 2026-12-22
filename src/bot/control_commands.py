@@ -54,8 +54,34 @@ def resolve_container(
     return matches[0], None
 
 
-# Confirmations already acted on, so a second tap does nothing.
 _MAX_CLAIMED = 200
+
+
+class PromptClaims:
+    """Confirmation prompts already answered, each by its first tap.
+
+    Two taps arrive as two updates before the keyboard is edited away, so
+    Confirm and Cancel share one of these: a Confirm that is handled after a
+    Cancel would otherwise still act.
+    """
+
+    def __init__(self) -> None:
+        self._answers: dict[tuple[int, int], str] = {}
+
+    def claim(self, callback: CallbackQuery, answer: str) -> str | None:
+        """Record *answer* for the tapped prompt, or return the one it already has.
+
+        No await in here, so of two taps only one can pass.
+        """
+        ref = _message_ref(callback)
+        if ref is None:
+            return None
+        earlier = self._answers.get(ref)
+        if earlier is None:
+            self._answers[ref] = answer
+            while len(self._answers) > _MAX_CLAIMED:
+                del self._answers[next(iter(self._answers))]
+        return earlier
 
 
 def _message_ref(callback: CallbackQuery) -> tuple[int, int] | None:
@@ -229,9 +255,13 @@ async def _show_progress(message: Message, action: str, container_name: str) -> 
 def create_ctrl_confirm_callback(
     state: ContainerStateManager,
     controller: ContainerController,
+    claims: PromptClaims | None = None,
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for control confirmation callback handler."""
-    claimed: dict[tuple[int, int], None] = {}
+    """Factory for control confirmation callback handler.
+
+    *claims* is shared with ``create_ctrl_cancel_callback()``.
+    """
+    claims = PromptClaims() if claims is None else claims
 
     async def handler(callback: CallbackQuery) -> None:
         data = callback.data or ""
@@ -268,16 +298,12 @@ def create_ctrl_confirm_callback(
             await callback.answer(f"🔒 {container_name} is protected")
             return
 
-        # Two taps arrive as two updates before the keyboard is edited away.
-        # Claimed with no await since the checks, so only one can pass.
-        ref = _message_ref(callback)
-        if ref is not None:
-            if ref in claimed:
-                await callback.answer("Already on it")
-                return
-            claimed[ref] = None
-            while len(claimed) > _MAX_CLAIMED:
-                del claimed[next(iter(claimed))]
+        earlier = claims.claim(callback, "confirm")
+        if earlier is not None:
+            await callback.answer(
+                "Already on it" if earlier == "confirm" else "This was cancelled. Send the command again"
+            )
+            return
 
         # The user has confirmed and the button is spent, so a Telegram failure
         # here must not stop the action: it would leave "Already on it" as the
@@ -308,10 +334,19 @@ def create_ctrl_confirm_callback(
     return handler
 
 
-def create_ctrl_cancel_callback() -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for control cancel callback handler."""
+def create_ctrl_cancel_callback(
+    claims: PromptClaims | None = None,
+) -> Callable[[CallbackQuery], Awaitable[None]]:
+    """Factory for control cancel callback handler.
+
+    *claims* is shared with ``create_ctrl_confirm_callback()``.
+    """
+    claims = PromptClaims() if claims is None else claims
 
     async def handler(callback: CallbackQuery) -> None:
+        if claims.claim(callback, "cancel") == "confirm":
+            await callback.answer("Too late to cancel: already confirmed")
+            return
         await callback.answer("Cancelled")
         if isinstance(callback.message, Message):
             await safe_edit(callback.message, "Action cancelled.")

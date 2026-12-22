@@ -73,7 +73,7 @@ async def test_critical_kill_and_cancel_then_restart_rows():
         keyboard = retry.call_args.kwargs["reply_markup"]
 
     data = [b.callback_data for b in _flatten(keyboard)]
-    assert data == ["mem_kill:sab", "mem_cancel_kill", "mem_restart:plex"]
+    assert data == ["mem_kill:sab", "mem_cancel_kill:sab", "mem_restart:plex"]
 
 
 @pytest.mark.asyncio

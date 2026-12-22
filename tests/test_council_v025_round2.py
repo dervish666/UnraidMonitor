@@ -24,6 +24,7 @@ from src.unraid.monitors.array_monitor import ArrayMonitor
 from src.utils.formatting import fit_callback
 from src.utils.sanitize import redact_secrets
 from tests.test_council_v025_actions import _memory
+from tests.test_council_v025_memory import results_sent
 from tests.test_council_v025_monitors import _clock, _paged_client
 from tests.test_event_sequences import _container, _docker_monitor, _health_event
 from tests.test_notification_monitor import _monitor, _notification
@@ -282,6 +283,7 @@ async def test_a_late_stop_notice_does_not_delay_the_memory_reading():
     monitor.get_memory_percent = MagicMock(return_value=99)
     await monitor._check_memory()
     assert await monitor._execute_kill_countdown()
+    await results_sent(monitor)
     monitor.get_memory_percent.reset_mock()
     read_before_notice = []
 
@@ -292,4 +294,5 @@ async def test_a_late_stop_notice_does_not_delay_the_memory_reading():
 
     bot.send_message = AsyncMock(side_effect=send)
     await monitor._check_memory()
+    await results_sent(monitor)
     assert set(read_before_notice) == {1}

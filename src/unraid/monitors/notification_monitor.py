@@ -97,13 +97,14 @@ def _load_state(path: str) -> tuple[list[str], list[str]]:
     return _ids(path, data.get("seen", [])), _ids(path, data.get("owed", []))
 
 
-def _save_state(path: str, seen: list[str], owed: list[str]) -> None:
-    """Persist both lists atomically; failures are logged, never raised."""
+def _save_state(path: str, seen: list[str], owed: list[str]) -> bool:
+    """Persist both lists atomically. False (logged, never raised) on failure."""
     try:
         atomic_write_json(path, {"seen": seen, "owed": owed})
     except (OSError, TypeError) as e:
         logger.error(f"Could not persist relayed notifications to {path}: {e}")
-
+        return False
+    return True
 
 
 class UnraidNotificationMonitor:
@@ -142,11 +143,16 @@ class UnraidNotificationMonitor:
         # known, so after a restart an older owed one would never be read.
         self._examined: set[str] = set()
         self._owed: set[str] = set(owed) - self._seen_set
-        self._saved_owed = set(self._owed)
         # Primed once a state file exists, even an empty one. Keying on a
         # non-empty list re-primed on every restart when the feed was empty,
         # silently marking anything that arrived meanwhile as seen.
-        self._primed = bool(self._seen) or bool(state_path and os.path.exists(state_path))
+        on_disk = bool(state_path and os.path.exists(state_path))
+        self._primed = bool(self._seen) or on_disk
+        # What the file holds, None while there is none. Only a write that
+        # succeeded counts, so a failed one is tried again on the next poll.
+        self._saved: tuple[list[str], list[str]] | None = (
+            (list(self._seen), sorted(self._owed)) if on_disk else None
+        )
         # Shown on /health. Kept out of the shared Unraid outage ladder on
         # purpose: the relay is opt-in, and a feed that fails on its own
         # (an API key without notification access) must not page "Unraid API
@@ -244,8 +250,7 @@ class UnraidNotificationMonitor:
         # Whatever is not sent below stays owed; _remember() settles each one.
         # Saved before the sends, so a stop between two of them loses nothing.
         self._owed = {str(n["id"]) for n in fresh}
-        if self._owed != self._saved_owed:
-            await self._save()
+        await self._save()
         if not fresh:
             return 0
 
@@ -312,11 +317,12 @@ class UnraidNotificationMonitor:
         return relayed
 
     async def _save(self) -> None:
-        self._saved_owed = set(self._owed)
-        if self._state_path:
-            await asyncio.to_thread(
-                _save_state, self._state_path, list(self._seen), sorted(self._owed),
-            )
+        """Write the state file when it differs from what it already holds."""
+        state = (list(self._seen), sorted(self._owed))
+        if not self._state_path or state == self._saved:
+            return
+        if await asyncio.to_thread(_save_state, self._state_path, *state):
+            self._saved = state
 
     def _remember(self, ids: list[str]) -> None:
         """Record ids as relayed, keeping the history bounded."""

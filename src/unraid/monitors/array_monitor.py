@@ -428,8 +428,13 @@ class ArrayMonitor:
             False: it writes nothing, so it excuses no disk status.
         """
         state = str(parity_check.get("status") or "").upper()
-        active = parity_operation_active({"parityCheckStatus": parity_check})
-        read_only = active and not parity_writing({"parityCheckStatus": parity_check})
+        if not state and self._parity_active:
+            # No status is no reading: the run stays open, and its result
+            # waits for a status that says how it ended.
+            active, read_only = True, self._parity_read_only
+        else:
+            active = parity_operation_active({"parityCheckStatus": parity_check})
+            read_only = active and not parity_writing({"parityCheckStatus": parity_check})
 
         if self._parity_active and not active:
             self._parity_finished(state, parity_check.get("errors"))

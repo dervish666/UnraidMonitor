@@ -29,6 +29,7 @@ from src.bot.control_commands import (
     stop_command,
     start_command,
     pull_command,
+    PromptClaims,
     create_ctrl_confirm_callback,
     create_ctrl_cancel_callback,
 )
@@ -408,7 +409,7 @@ def _register_memory_commands(
             mem_kill_callback(memory_monitor, protected_containers=protected_containers, state=state),
             F.data.startswith("mem_kill:"),
         )
-        dp.callback_query.register(mem_cancel_kill_callback(memory_monitor), F.data == "mem_cancel_kill")
+        dp.callback_query.register(mem_cancel_kill_callback(memory_monitor), F.data.startswith("mem_cancel_kill"))
         # "mem_restart_yes:"/"mem_restart_no:" don't match startswith("mem_restart:")
         # (underscore vs colon after the prefix), so the three handlers are disjoint.
         if memory_config is not None:
@@ -615,8 +616,11 @@ def register_commands(
         dp.message.register(stop_command(state, controller), Command("stop"))
         dp.message.register(start_command(state, controller), Command("start"))
         dp.message.register(pull_command(state, controller), Command("pull"))
-        dp.callback_query.register(create_ctrl_confirm_callback(state, controller), F.data.startswith("ctrl_confirm:"))
-        dp.callback_query.register(create_ctrl_cancel_callback(), F.data == "ctrl_cancel")
+        claims = PromptClaims()
+        dp.callback_query.register(
+            create_ctrl_confirm_callback(state, controller, claims), F.data.startswith("ctrl_confirm:"),
+        )
+        dp.callback_query.register(create_ctrl_cancel_callback(claims), F.data == "ctrl_cancel")
 
         diagnostic_service = DiagnosticService(
             docker_client,

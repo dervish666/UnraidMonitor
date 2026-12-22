@@ -95,14 +95,17 @@ async def test_a_stop_during_an_outage_is_reported_once_telegram_is_back():
     monitor.get_memory_percent = lambda: 99
     await monitor._check_memory()
     assert await monitor._execute_kill_countdown()
+    await monitor._result_sender
     target.stop.assert_called_once()
 
     bot.send_message = AsyncMock()
     monitor.get_memory_percent = lambda: 85
     await monitor._check_memory()
+    await monitor._result_sender
     assert any("Container Stopped" in t and "Sent late" in t for t in _texts(bot))
     bot.send_message.reset_mock()
     await monitor._check_memory()
+    assert monitor._result_sender.done() and not monitor._owed_results
     assert not any("Container Stopped" in t for t in _texts(bot))
 
 
@@ -551,7 +554,7 @@ async def test_saying_no_stops_nothing_else_while_memory_stays_critical():
     monitor, _ = _memory(bot)
     monitor.get_memory_percent = lambda: 99
     await monitor._check_memory()
-    tap = _tap("mem_cancel_kill")
+    tap = _tap("mem_cancel_kill:app")
     tap.answer = AsyncMock()
     await mem_cancel_kill_callback(monitor)(tap)
     assert "Won't stop app. Nothing else" in tap.message.answer.await_args.args[0]

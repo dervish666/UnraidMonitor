@@ -319,7 +319,7 @@ def make_memory_alert_handler(
                 target, mem = killable[0]
                 kill_label = f"⏹ Stop {target} now" + (f" ({format_bytes(mem)})" if mem else "")
                 buttons.append([InlineKeyboardButton(text=kill_label, callback_data=keyed_callback("mem_kill:", target))])
-                buttons.append([InlineKeyboardButton(text="❌ Don't stop it", callback_data="mem_cancel_kill")])
+                buttons.append([InlineKeyboardButton(text="❌ Don't stop it", callback_data=keyed_callback("mem_cancel_kill:", target))])
             buttons.extend(restart_rows)
             keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
 

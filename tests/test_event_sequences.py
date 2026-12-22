@@ -266,6 +266,7 @@ async def test_failed_auto_stop_is_reported_and_moves_to_next_target():
 
     async def on_alert(title, message, alert_type, killable, restartable):
         alerts.append((title, message))
+        return True
 
     monitor = MemoryMonitor(docker_client, config, on_alert, AsyncMock(), stats_timeout=0.1)
     monitor.get_memory_percent = MagicMock(return_value=97.0)  # type: ignore[method-assign]
@@ -281,6 +282,8 @@ async def test_failed_auto_stop_is_reported_and_moves_to_next_target():
     assert monitor.get_pending_kill() == "next"
 
     assert await monitor._execute_kill_countdown() is True
+    assert monitor._result_sender is not None
+    await monitor._result_sender
     assert [t for t, _ in alerts][-1] == "Container Stopped"
     nxt.stop.assert_called_once()
 

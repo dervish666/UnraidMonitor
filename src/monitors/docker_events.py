@@ -816,6 +816,11 @@ class DockerEventMonitor:
                 oom_killed = False
                 if action in ("create", "rename", "start", "die", "health_status"):
                     oom_killed = self._handle_event(event)
+                if action == "rename":
+                    # After the state knows the new name, or a reconcile pass
+                    # in between would drop what is carried over.
+                    old = event.get("Actor", {}).get("Attributes", {}).get("oldName", "")
+                    self._carry_health(old.lstrip("/"), container_name, event_container_id(event))
 
                 # Queue start events for recovery alert processing (thread-safe)
                 if action == "start" and self.alert_manager:
@@ -869,6 +874,29 @@ class DockerEventMonitor:
                 # Re-raise to trigger reconnection in start()
                 raise
             logger.debug(f"Suppressed exception during shutdown: {e}")
+
+    def _carry_health(self, old: str, new: str, cid: str | None) -> None:
+        """Move a renamed container's health record to its new name.
+
+        Docker sends no health event for a rename, so an alert owed (or still
+        queued) under the old name would never go out. One already announced
+        stays announced. Anything else is put up for the reconcile pass, which
+        drops it unless the container is running and unhealthy.
+        """
+        with self._health_lock:
+            self._health_seq[old] = self._health_seq.get(old, 0) + 1
+            announced = (
+                old in self._unhealthy_alerted
+                and old not in self._unhealthy_inflight
+                and self._already_announced(old, cid)
+            )
+            self._unhealthy_alerted.pop(old, None)
+            self._unhealthy_pending.pop(old, None)
+            if announced:
+                self._unhealthy_alerted[new] = cid
+            else:
+                self._unhealthy_pending[new] = cid
+        self._save_alerted()
 
     def _forget_removed(self, name: str, cid: str | None) -> None:
         """Drop a destroyed container from the state, unless a replacement holds the name."""

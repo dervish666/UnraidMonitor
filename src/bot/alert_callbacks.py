@@ -589,11 +589,25 @@ def kill_cancelled_text(name: str | None) -> str:
 def mem_cancel_kill_callback(
     memory_monitor: "MemoryMonitor",
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for cancel auto-kill button callback handler."""
+    """Factory for the "Don't stop it" button (mem_cancel_kill:<name>).
+
+    It answers only for the container its own alert named. A stop is followed
+    by the next countdown, so an earlier card is still on screen by then.
+    """
 
     async def handler(callback: CallbackQuery) -> None:
         pending = memory_monitor.get_pending_kill()
-        if await memory_monitor.cancel_pending_kill():
+        if pending is None:
+            await callback.answer("Nothing is waiting to be stopped")
+            return
+        _, _, value = (callback.data or "").partition(":")
+        if resolve_keyed_name(value, [pending]) is None:
+            await callback.answer(
+                f"This alert is out of date. {pending[:80]} is next: "
+                "use its own alert, or /cancel_kill"
+            )
+            return
+        if await memory_monitor.cancel_pending_kill(pending):
             await callback.answer(f"Won't stop {pending}"[:200])
             if callback.message:
                 await callback.message.answer(kill_cancelled_text(pending))

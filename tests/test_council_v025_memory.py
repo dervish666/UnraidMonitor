@@ -73,9 +73,18 @@ class Host:
         self.percent = percent
         for _ in range(times):
             await self.monitor._check_memory()
+            await results_sent(self.monitor)
 
     async def stop_next(self) -> bool:
-        return await self.monitor._execute_kill_countdown()
+        stopped = await self.monitor._execute_kill_countdown()
+        await results_sent(self.monitor)
+        return stopped
+
+
+async def results_sent(monitor: MemoryMonitor) -> None:
+    """Let the task that sends stop results finish what it was started for."""
+    if monitor._result_sender is not None:
+        await monitor._result_sender
 
 
 # --- Restart questions ------------------------------------------------------------
