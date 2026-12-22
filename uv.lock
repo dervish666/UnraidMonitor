@@ -2215,7 +2215,7 @@ wheels = [
 
 [[package]]
 name = "unraid-monitor-bot"
-version = "0.24.0"
+version = "0.25.0"
 source = { virtual = "." }
 dependencies = [
     { name = "aiogram" },

@@ -41,14 +41,15 @@ A Telegram bot for monitoring Docker containers and Unraid servers. Get real-tim
 | <img src="screenshots/manage-dashboard.png" alt="The /manage dashboard showing server CPU, RAM and uptime with buttons for Status, Resources, Server, Disks, Manage Ignores, Manage Mutes and Features" width="420"> | <img src="screenshots/command-menu.png" alt="Telegram autocomplete listing the bot commands with a one-line description of each" width="420"> |
 | **The `/manage` hub.** Server vitals at the top, then every panel one tap away, feature toggles included. | **Commands, if you want them.** The menu is built from what your install actually has enabled, so it never offers something the bot cannot do. |
 
-## What's New in v0.24.0
+## What's New in v0.25.0
 
-- **Good news arrives silently.** Recoveries, reminders and digests no longer buzz your phone. Optional [quiet hours](#quiet-hours) let only urgent alerts ring overnight: crashes, disk faults, the UPS on battery
-- **Cache pools and thresholds.** A cache pool filling up now alerts, and `/manage` → 🎚️ Thresholds shows the server, array, cache and UPS thresholds with buttons to raise or lower them
-- **Choose watched logs from Telegram.** `/manage` → ⚙️ Features → Configure log watching. A container you install later gets one question: watch its logs?
-- **An away report.** After the bot has been offline, the startup message says for how long, and a few minutes later one alert lists containers that did not come back, with Start buttons
-- **Diagnose works without AI.** With no provider set it shows Docker's facts and the recent log lines
-- **A safer `/pull`.** It pulls the tag the container follows, keeps the old container until the new one has stayed up, and puts it back if the new one fails
+A reliability release: no new settings, and nothing to change when you update.
+
+- **Fewer lost alerts.** Crashes, unhealthy containers, power cuts, parity errors and relayed Unraid notifications survive a Telegram or Docker hiccup at the wrong moment
+- **Safer memory pressure handling.** **Don't stop it** works while the alert is still going out, nothing is stopped if memory has already dropped, and the restart button won't start a container while memory is still high
+- **Better hidden secrets.** Many more forms of passwords, tokens and login headers in log lines are redacted before they reach Telegram or an AI provider
+- **Interruptions are handled.** Restarting the bot during a `/pull` waits for the swap to finish, and tapping Confirm twice acts once
+- **Lighter on Docker.** Resource and memory checks make fewer, cheaper calls
 
 Older releases and every fix are in the [changelog](CHANGELOG.md).
 

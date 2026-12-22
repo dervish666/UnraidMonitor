@@ -191,6 +191,13 @@ AUTOHEAL_WINDOW_MINUTES = 60
 # Shown once when BOT_VERSION first differs from data/announced_version.json.
 ANNOUNCED_VERSION_PATH = "data/announced_version.json"
 WHATS_NEW: dict[str, list[str]] = {
+    "0.25.0": [
+        "Fewer lost alerts. Crashes, unhealthy containers, power cuts, parity errors and relayed Unraid notifications now survive a Telegram or Docker hiccup at the wrong moment",
+        "Memory pressure: \"Don't stop it\" works while the alert is still going out, nothing is stopped if memory has already dropped, and Yes won't start a container while memory is still high",
+        "Many more passwords, tokens and login headers in log lines are hidden before they reach this chat or the AI",
+        "Restarting the bot during a /pull waits for the swap to finish, and tapping Confirm twice acts once",
+        "Lighter on Docker: resource and memory checks make fewer, cheaper calls",
+    ],
     "0.24.0": [
         "Good news arrives silently, and optional quiet hours in config.yaml let only urgent alerts ring overnight. Crashes, disk faults and the UPS on battery still ring",
         "A cache pool filling up now alerts, and /manage → Thresholds shows the server, array, cache and UPS thresholds with buttons to raise or lower them",

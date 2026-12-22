@@ -2,6 +2,37 @@
 
 All notable changes to UnraidMonitor will be documented in this file.
 
+## [0.25.0] - 2026-12-22
+
+A reliability release from a four-model review of the whole bot. No new settings.
+
+### Changed
+- **Memory pressure stops are easier to call off.** The countdown gives every chat that received the alert its full time to answer, and the button now says "Don't stop it". If memory has dropped back under the threshold when the countdown ends, the container is left running and the bot says so. If memory is still critical after a countdown that stopped nothing, the bot picks another container, unless you tapped "Don't stop it".
+- **The restart question after a memory stop is checked against the memory at that moment.** Yes does not start the container while memory is at or above the warning threshold, and the question stays open. It is asked again if Telegram loses it, and withdrawn if memory climbs while it is still being sent.
+- **Threshold buttons say what they change**, "Raise CPU threshold" or "Raise memory threshold".
+- **Fewer and cheaper Docker calls.** One container list per poll, single-shot memory reads, one registry lookup per image, and a stopped container's log is read once instead of again and again. AI libraries load only when they are used.
+
+### Fixed
+- **Crash after a recovery.** A container that crashed, recovered and crashed again soon after was silent the second time.
+- **Unhealthy containers.** The alert could be lost when the container recovered and failed again quickly, was renamed, when many events arrived at once, or when Docker could not be asked about it at that moment.
+- **Unraid notification relay.** Unread notifications past the 25th were never relayed (it now reads up to 200), and one that Telegram refused was forgotten if the bot restarted.
+- **Power cuts.** A second cut within a minute of the first could go unreported, and an "UPS back on mains" still waiting to be sent could be dropped.
+- **Parity.** A check's errors were not reported when its start message had been refused, when the next run started before the result was sent, or when the error count arrived late. A rebuild straight after a read-only check is no longer reported as a disk fault.
+- **Disks.** A disk whose fault changes alerts again, and a poll with no status for a disk no longer counts as recovered. /disks shows ❔ for it instead of a tick.
+- **A slow or unreachable Telegram held up memory monitoring.** The memory check no longer waits for it. As before, a container you listed as killable is still stopped when no chat can be reached, and the result arrives when Telegram is back.
+- **Old memory buttons could act on a different countdown or container.** Each countdown has its own button, and one from an earlier countdown is refused.
+- **Docker not answering during memory pressure** was silent. It is now an alert, and the bot keeps retrying.
+- **Restarting the bot in the middle of a /pull could leave the original stopped with no replacement.** A restart or shutdown waits for the swap. /pull also keeps the container's shutdown grace period (`StopTimeout`).
+- **Tapping Confirm twice, or Confirm after Cancel, could act twice or act anyway.** The first tap decides.
+- **Removed and recreated containers.** A deleted container could stay listed as running, and a stopped container could disappear from the bot after an update.
+- **Unraid API.** Two polls reconnecting at once closed each other's session, and a timeout could leave /health showing a dead connection as connected.
+- /ups gives the same answer twice in a row during a polling outage.
+- The setup wizard can go on without Unraid, and an old wizard button no longer acts on a finished or expired setup.
+
+### Security
+- **More credentials are hidden in log lines** before they reach the chat, or the AI provider: `Authorization` headers of any scheme (Basic, Digest, NTLM, Negotiate and custom ones), and passwords, tokens and API keys inside escaped JSON, lists, and PHP or Ruby style dumps. One example is Caddy's access log, which writes `X-Plex-Token` as a list. Log views hide secrets before they cut a line, so half a secret no longer shows. `Cookie` headers are still not hidden.
+- Log lines crafted to be slow to redact no longer stall the bot.
+
 ## [0.24.0] - 2026-11-30
 
 ### Added
