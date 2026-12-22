@@ -582,9 +582,10 @@ class MemoryMonitor:
             )
             # The countdown starts when the alert has arrived, so the user has
             # all of it to say no. A send still hanging after one countdown is
-            # not waited for: the time runs from the first chat that has the
-            # alert, or from the start when none does. A failure is not sent
-            # again, the stop goes ahead and its result says so.
+            # given up: the time runs from the last chat that has the alert, or
+            # from the start when none does. Left going, it told a later chat
+            # "in 60 seconds" with ten left. A failure is not sent again, the
+            # stop goes ahead and its result says so.
             started = time.monotonic()
             arrivals: list[float] = []
             finished = await self._send_alert(
@@ -597,7 +598,9 @@ class MemoryMonitor:
             if finished and not self._alert_owed:
                 started = time.monotonic()
             elif arrivals:
-                started = arrivals[0]
+                started = arrivals[-1]
+            if not finished:
+                self._withdraw_alert()
             self._countdown_ends = started + self._config.kill_delay_seconds
         else:
             message = f"Memory critical ({percent:.0f}%) but no killable containers available!"
@@ -866,30 +869,34 @@ class MemoryMonitor:
         tap answered first, or memory is too high and the question stays open.
         """
         async with self._kill_lock:
-            if name not in self._killed_containers or self.restart_pressure() is not None:
+            if name not in self._killed_containers:
                 return None
             # Before the start, which takes seconds: a No in that time used to
             # be told "It will stay stopped".
             self._settle_offer(name)
 
-        try:
-            def _do_start() -> None:
-                container = self._docker.containers.get(name)
-                container.start()
-
-            await asyncio.to_thread(_do_start)
-
-            async with self._kill_lock:
-                logger.info(f"Restarted container {name}")
-                self._end_recovery_if_answered()
-
+        def _do_start() -> bool:
+            container = self._docker.containers.get(name)
+            # Read last: a slow Telegram or Docker leaves time for it to climb.
+            if self.restart_pressure() is not None:
+                return False
+            container.start()
             return True
+
+        outcome: bool | None = None
+        try:
+            if await asyncio.to_thread(_do_start):
+                async with self._kill_lock:
+                    logger.info(f"Restarted container {name}")
+                    self._end_recovery_if_answered()
+                return True
         except Exception as e:
             logger.error(f"Failed to restart container {name}: {e}")
-            # Still stopped by the monitor, and the question was asked.
-            self._record_stopped(name)
-            self._restart_asked.add(name)
-            return False
+            outcome = False
+        # Still stopped by the monitor, and the question was asked.
+        self._record_stopped(name)
+        self._restart_asked.add(name)
+        return outcome
 
     async def decline_restart(self, name: str) -> None:
         """Decline restart of a killed container."""

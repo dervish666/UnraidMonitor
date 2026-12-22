@@ -949,11 +949,18 @@ class DockerEventMonitor:
         alert it was holding. Docker checks the health of running containers only.
         """
         action, detail = split_event_action(event.get("Action", ""))
-        info = self.state_manager.get(event.get("Actor", {}).get("Attributes", {}).get("name", ""))
-        cid = event_container_id(event)
-        if action != "health_status" or info is None:
+        if action != "health_status":
             return
-        if cid and info.container_id and info.container_id != cid:
+        attributes = event.get("Actor", {}).get("Attributes", {})
+        name, cid = attributes.get("name", ""), event_container_id(event)
+        info = self.state_manager.get(name)
+        if info is None:
+            # A new container none of whose inspects has worked yet.
+            info = ContainerInfo(
+                name=name, status="running", health=detail,
+                image=attributes.get("image", "unknown"), started_at=None, container_id=cid,
+            )
+        elif cid and info.container_id and info.container_id != cid:
             return
         self.state_manager.update(replace(info, status="running", health=detail))
 

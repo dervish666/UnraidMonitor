@@ -85,6 +85,24 @@ async def test_a_health_event_counts_when_its_inspect_fails(tmp_path, monkeypatc
     assert monitor.state_manager.get("old").health == kept
 
 
+async def test_a_new_container_is_known_from_its_health_event(tmp_path, monkeypatch):
+    """Every inspect since it was created failed, so the state had no entry."""
+    monkeypatch.chdir(tmp_path)
+    monitor, bot, mutes = _docker_monitor(tmp_path, [])
+    monitor._client.containers.get.side_effect = docker.errors.APIError("busy")
+    mutes.add_mute("app", timedelta(minutes=5))
+    event = _lifecycle("app", "health_status: unhealthy", "two")
+    event["Actor"]["Attributes"]["image"] = "repo/app"
+    await _run_events(monitor, [
+        _lifecycle("app", "create", "two"), _lifecycle("app", "start", "two"), event,
+    ])
+    known = monitor.state_manager.get("app")
+    assert (known.image, known.container_id) == ("repo/app", "two")
+    mutes.remove_mute("app")
+    await monitor._reconcile_unhealthy()
+    assert len(bot.texts) == 1
+
+
 @pytest.mark.parametrize("renamed,status", [(True, "running"), (False, "running"), (False, "exited")])
 async def test_a_muted_alert_survives_failed_inspects(tmp_path, monkeypatch, renamed, status):
     """It was dropped for the "healthy" the state still had."""
@@ -147,17 +165,27 @@ async def test_no_while_yes_is_starting_the_container_promises_nothing():
     assert "question is closed" in again.answer.await_args.args[0]
 
 
-async def test_yes_starts_nothing_when_memory_climbs_during_the_answer():
+@pytest.mark.parametrize("slow", ["telegram", "docker"])
+async def test_yes_starts_nothing_when_memory_climbs_on_the_way(slow):
     host = Host("a")
     await host.at(97)
     assert await host.stop_next()
     await host.at(60, times=2)
 
-    async def slow_answer(*_, **__):
+    get = host.monitor._docker.containers.get.side_effect
+
+    def climb(*_, **__):
         host.percent = 99
 
+    def slow_get(name):
+        climb()
+        return get(name)
+
+    if slow == "docker":
+        host.monitor._docker.containers.get.side_effect = slow_get
+    answer = AsyncMock(side_effect=climb if slow == "telegram" else None)
     message = MagicMock(spec=Message, edit_text=AsyncMock(), answer=AsyncMock())
-    tap = SimpleNamespace(data="mem_restart_yes:a", answer=slow_answer, message=message)
+    tap = SimpleNamespace(data="mem_restart_yes:a", answer=answer, message=message)
     await mem_restart_yes_callback(host.monitor)(tap)
     assert not host.running
     assert host.monitor.killed_containers == ["a"], "the question stays open"
@@ -237,10 +265,10 @@ async def test_yes_does_not_start_a_container_while_memory_is_high(percent, star
 
 
 @pytest.mark.parametrize("outcome,left", [
-    ("delivered", 60), ("reaches two chats, hangs", 40), ("hangs", 0), ("fails", 10),
+    ("delivered", 60), ("reaches two chats, hangs", 50), ("hangs", 0), ("fails", 10),
 ])
-async def test_the_countdown_runs_from_the_first_chat_that_has_the_alert(monkeypatch, outcome, left):
-    """The first chat is reached after 40 s, the send ends after 50, or hangs past 60."""
+async def test_the_countdown_runs_from_the_last_chat_that_has_the_alert(monkeypatch, outcome, left):
+    """Chats are reached after 40 and 50 s; a send that hangs is given up at 60."""
     host, waits, clock = Host("a", "b"), [], [1000.0]
     host.monitor._config.kill_delay_seconds = 60
     real_wait, real_wait_for = asyncio.wait, asyncio.wait_for
@@ -252,7 +280,7 @@ async def test_the_countdown_runs_from_the_first_chat_that_has_the_alert(monkeyp
         clock[0] = 1050
         if "hangs" in outcome:
             if outcome != "hangs":
-                arrived()  # a second chat, still inside the first one's countdown
+                arrived()  # a second chat, which gets the whole countdown too
             clock[0] = 1060
             await asyncio.Event().wait()
         return outcome == "delivered"
@@ -269,6 +297,7 @@ async def test_the_countdown_runs_from_the_first_chat_that_has_the_alert(monkeyp
     host.monitor._on_alert = alert
     host.percent = 97
     await host.monitor._check_level()
+    assert host.monitor._alert_send is None or host.monitor._alert_send.done(), "no chat gets it late"
     host.monitor._on_alert = host._on_alert
     monkeypatch.setattr("src.monitors.memory_monitor.asyncio.wait_for", wait_for)
     assert await host.stop_next()
@@ -302,22 +331,13 @@ async def test_a_target_dropped_before_its_countdown_is_reported():
     assert "b was left running" in host.alerts[-1][1]
 
 
-async def test_a_stop_alert_still_going_out_is_withdrawn_with_its_target():
-    host, hang = Host("a"), asyncio.Event()
-    host.monitor._on_alert = lambda *_: hang.wait()
-    host.percent = 97
-    real_wait = asyncio.wait
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(
-            "src.monitors.memory_monitor.asyncio.wait",
-            lambda tasks, timeout: real_wait(tasks, timeout=0.001),
-        )
-        await host.monitor._check_memory()
-    alert = host.monitor._alert_send
-    host.percent = 91
-    await host.monitor._check_level()
-    await asyncio.sleep(0.001)
-    assert alert.cancelled()
+async def test_a_failed_stop_alert_is_not_owed_once_its_target_is_dropped():
+    host = Host("a")
+    host.telegram_down = True
+    await host.at(97)
+    assert host.monitor._alert_owed
+    await host.at(91)
+    assert not host.monitor._alert_owed
 
 
 async def test_restarting_another_container_leaves_the_countdown_running():
@@ -593,6 +613,21 @@ async def test_an_error_count_that_comes_after_the_finish_is_reported(errors, fo
     sent = [call.kwargs["message"] for call in send.await_args_list[2:]]
     assert len(sent) == follow_ups
     assert all("Errors: 9" in message for message in sent)
+
+
+async def test_the_last_runs_progress_says_nothing_about_the_next_one():
+    send = AsyncMock(return_value=True)
+    running = {"status": "RUNNING", "correcting": None}
+    monitor = _array([
+        {"parityCheckStatus": {"status": "RUNNING", "correcting": False, "progress": 99}},
+        *[{"parityCheckStatus": {"status": "COMPLETED", "errors": 0, "progress": 100}}] * 2,
+        {"parityCheckStatus": {"status": "RUNNING", "correcting": False, "progress": None}},
+        {"parityCheckStatus": {**running, "progress": 12},
+         "disks": [{"name": "disk1", "status": "DISK_INVALID"}]},
+    ], send)
+    for _ in range(5):
+        await monitor.check_once()
+    assert "disk1" in str(send.await_args.kwargs)
 
 
 async def test_a_rebuild_after_a_finished_read_only_check_excuses_its_disk():

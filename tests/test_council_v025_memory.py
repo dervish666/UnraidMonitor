@@ -286,6 +286,5 @@ async def test_a_hanging_alert_does_not_hold_up_the_countdown(monkeypatch):
     assert host.monitor.get_pending_kill() == "a"
     release.set()
     assert await host.stop_next()
-    await asyncio.sleep(0)
-    assert "Memory Critical" in delivered, "the alert still goes out"
+    assert delivered == ["Container Stopped"], "no countdown is announced after it ran"
     assert not host.monitor._late_sends

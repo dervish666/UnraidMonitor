@@ -444,7 +444,7 @@ class ArrayMonitor:
             read_only = active and not parity_writing({"parityCheckStatus": parity_check})
             progress = parity_check.get("progress")
             restarted = False
-            if isinstance(progress, (int, float)):
+            if active and isinstance(progress, (int, float)):
                 restarted = self._parity_progress is not None and progress < self._parity_progress
                 self._parity_progress = progress
             if (
@@ -533,6 +533,7 @@ class ArrayMonitor:
         # excused by the sync.
         self._alerted_disks.clear()
         self._parity_start_sent = False
+        self._parity_progress = None
 
     def _parity_counted(self, noun: str, state: str, errors: Any) -> None:
         """The error count came after the result. Say so, unless it is zero."""
