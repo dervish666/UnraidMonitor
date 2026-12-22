@@ -413,7 +413,8 @@ def _format_disk_line(
     """One disk: used/size (NN%) where it has a filesystem, else its size."""
     name = escape_markdown(disk_label(str(disk.get("name") or "unknown"), disk_type))
     status = str(disk.get("status") or "")
-    icon = _VERDICT_ICON[disk_status_verdict(status, rebuilding)]
+    # No status is no all-clear: the line reads UNKNOWN.
+    icon = _VERDICT_ICON[disk_status_verdict(status, rebuilding)] if status else "❔"
 
     parts = []
     usage = fs_usage(disk)

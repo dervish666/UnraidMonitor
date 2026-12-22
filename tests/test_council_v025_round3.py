@@ -240,7 +240,7 @@ async def test_an_old_alert_that_fails_late_does_not_undo_a_no():
     await host.at(97)
     host.docker_down = False
     await host.at(97)
-    assert await host.monitor.cancel_pending_kill("a")
+    assert await host.monitor.cancel_pending_kill(host.monitor._countdown_token)
     assert not await host.stop_next()
     release.set()
     await _until(lambda: not host.monitor._late_sends)
@@ -353,7 +353,7 @@ async def test_a_no_after_the_next_target_was_chosen_still_means_no():
     await host.at(97)
     await _cancelled_for(host, "b")
     await host.at(97)
-    assert await host.monitor.cancel_pending_kill("a")
+    assert await host.monitor.cancel_pending_kill(host.monitor._countdown_token)
     assert not await host.stop_next()
     await host.at(97, times=3)
     assert host.monitor.get_pending_kill() is None and host.running == {"a"}
@@ -363,7 +363,7 @@ async def test_a_no_after_stopping_another_container_still_means_no():
     host = Host("a", "b")
     await host.at(97)
     assert (await host.monitor.kill_container("b")).success
-    assert await host.monitor.cancel_pending_kill("a")
+    assert await host.monitor.cancel_pending_kill(host.monitor._countdown_token)
     assert not await host.stop_next()
     await host.at(97, times=3)
     assert host.monitor.get_pending_kill() is None
@@ -428,25 +428,22 @@ async def test_a_question_closes_once_a_warning_sees_the_container_running():
 # --- "Don't stop it" --------------------------------------------------------------
 
 
-@pytest.mark.parametrize("data", ["mem_cancel_kill:a", "mem_cancel_kill"])
-async def test_an_old_card_does_not_cancel_the_next_countdown(data):
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("next_target", ["a", "b"])
+async def test_an_old_card_does_not_cancel_the_next_countdown(next_target, legacy):
     host = Host("a", "b")
     await host.at(97)
+    data = "mem_cancel_kill" if legacy else f"mem_cancel_kill:{host.monitor._countdown_token}"
     assert await host.stop_next()
+    if next_target == "a":
+        host.running.add("a")  # started again by hand: the same name, a new countdown
     await host.monitor._handle_critical(97)
     tap = SimpleNamespace(data=data, answer=AsyncMock(), message=MagicMock(answer=AsyncMock()))
     await mem_cancel_kill_callback(host.monitor)(tap)
     said = tap.answer.await_args.args[0]
-    assert "b is next" in said and "/cancel_kill" in said
+    assert f"{next_target} is next" in said and "/cancel_kill" in said
     tap.message.answer.assert_not_awaited()
-    assert await host.stop_next(), "b's countdown went on"
-
-
-async def test_cancelling_by_name_leaves_another_target_alone():
-    host = Host("a", "b")
-    await host.at(97)
-    assert not await host.monitor.cancel_pending_kill("b")
-    assert await host.monitor.cancel_pending_kill("a")
+    assert await host.stop_next(), "the countdown went on"
 
 
 async def test_the_restart_question_follows_the_late_news_of_the_stop():

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
@@ -809,7 +810,7 @@ class DockerEventMonitor:
                     self._forget_removed(container_name, event_container_id(event))
                 elif action == "rename":
                     old = event.get("Actor", {}).get("Attributes", {}).get("oldName", "")
-                    self._forget_removed(old.lstrip("/"), event_container_id(event))
+                    self._rename_state(old.lstrip("/"), container_name, event_container_id(event))
 
                 # "create" too: Unraid updates a stopped container by removing
                 # it and creating it again, with no start to bring it back.
@@ -874,6 +875,17 @@ class DockerEventMonitor:
                 # Re-raise to trigger reconnection in start()
                 raise
             logger.debug(f"Suppressed exception during shutdown: {e}")
+
+    def _rename_state(self, old: str, new: str, cid: str | None) -> None:
+        """Move what is known of a renamed container to its new name.
+
+        The inspect that follows refreshes it. If that one fails, the reconcile
+        pass still finds the container instead of dropping its owed alert.
+        """
+        info = self.state_manager.get(old)
+        self._forget_removed(old, cid)
+        if info is not None and self.state_manager.get(old) is None:
+            self.state_manager.update(replace(info, name=new))
 
     def _carry_health(self, old: str, new: str, cid: str | None) -> None:
         """Move a renamed container's health record to its new name.

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import secrets
 import time
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -62,7 +63,7 @@ class MemoryMonitor:
         self,
         docker_client: DockerClientLike,
         config: MemoryConfig,
-        on_alert: Callable[[str, str, str, list[KillableEntry], list[KillableEntry]], Awaitable[bool]],
+        on_alert: Callable[..., Awaitable[bool]],
         on_ask_restart: Callable[[str], Awaitable[bool]],
         check_interval: int = 10,
         error_sleep: int = 30,
@@ -77,7 +78,9 @@ class MemoryMonitor:
             on_alert: Callback for sending alerts
                 (title, message, alert_type, killable, restartable).
                 alert_type is "warning", "critical", "info" (a stop, done or
-                failed) or "notice" (nothing was done, sent silently).
+                failed) or "notice" (nothing was done, sent silently). With
+                a countdown there is a sixth argument, the token its
+                "Don't stop it" button gives to ``cancel_pending_kill()``.
                 killable and restartable are lists of (name, memory_bytes | None)
                 tuples for the containers relevant to kill/restart buttons.
                 Returns True once a chat accepted it.
@@ -112,6 +115,13 @@ class MemoryMonitor:
         self._running = False
         self._pending_kill: str | None = None
         self._kill_cancel_event: asyncio.Event | None = None
+        # Names one countdown, so an earlier alert's button cannot cancel a
+        # later one, for the same container or after a bot restart either.
+        self._countdown_token = ""
+        # The countdown ran out while its alert was still being sent.
+        self._countdown_spent = False
+        # The restart question that may still be going out, by container.
+        self._question_send: tuple[str, asyncio.Future[bool]] | None = None
         # Sends that outlasted the time the loop waits for one.
         self._late_sends: set[asyncio.Future[bool]] = set()
         # The latest warning or critical alert, which may still be going out.
@@ -320,6 +330,8 @@ class MemoryMonitor:
     async def _check_level(self) -> None:
         """Read memory and handle state transitions."""
         percent = self.get_memory_percent()
+        if percent > self._config.safe_threshold:
+            self._withdraw_question()
 
         if self._state == MemoryState.NORMAL:
             if percent >= self._config.critical_threshold:
@@ -443,10 +455,30 @@ class MemoryMonitor:
         # Set before the send, so an answer that arrives during it is not
         # overwritten; taken back when no chat got the question.
         self._restart_asked.add(name)
+        question = asyncio.ensure_future(self._on_ask_restart(name))
+        self._question_send = (name, question)
         await self._send_bounded(
-            self._on_ask_restart(name), self._check_interval,
-            lambda: self._restart_asked.discard(name),
+            question, self._check_interval, lambda: self._restart_asked.discard(name),
         )
+
+    def _withdraw_question(self) -> None:
+        """Take back a restart question still going out; it is asked again later.
+
+        "Memory now at safe levels" used to arrive in the middle of the next
+        pressure event, with a Yes that started the container.
+        """
+        if self._question_send is None:
+            return
+        name, question = self._question_send
+        self._question_send = None
+        if not question.done():
+            question.cancel()
+            self._restart_asked.discard(name)
+
+    def restart_pressure(self) -> float | None:
+        """Memory in percent when it is too high to start a stopped container."""
+        percent = self.get_memory_percent()
+        return percent if percent >= self._config.warning_threshold else None
 
     async def _handle_warning(self, percent: float) -> None:
         """Handle warning state - notify user.
@@ -527,6 +559,7 @@ class MemoryMonitor:
             # not only once every chat has been sent it.
             self._kill_cancel_event = asyncio.Event()
             self._pending_kill = next_kill
+            self._countdown_token = secrets.token_hex(4)
             mem = await self._container_memory_bytes(next_kill, running[next_kill])
             using = f" (using {format_bytes(mem)})" if mem else ""
             message = (
@@ -534,11 +567,14 @@ class MemoryMonitor:
                 f"Will stop {escape_markdown(next_kill)}{using} in {self._config.kill_delay_seconds} seconds "
                 f"to protect priority services."
             )
-            # For no longer than one countdown. A failure is not sent again:
-            # the stop goes ahead and its result says what happened.
-            await self._send_alert(
+            # The countdown starts when the alert has arrived, so the user has
+            # all of it to say no. One that has not arrived within a countdown
+            # is the countdown: the stop goes ahead, and its result says so. A
+            # failure is not sent again for the same reason.
+            self._countdown_spent = not await self._send_alert(
                 self._on_alert(
                     "Memory Critical", message, "critical", [(next_kill, mem)], restartable,
+                    self._countdown_token,
                 ),
                 limit=max(self._config.kill_delay_seconds, 1),
             )
@@ -559,10 +595,11 @@ class MemoryMonitor:
             self._alert_send.cancel()
             self._alert_send = None
 
-    async def _send_alert(self, alert: Awaitable[bool], limit: float | None = None) -> None:
+    async def _send_alert(self, alert: Awaitable[bool], limit: float | None = None) -> bool:
         """Send a warning or critical alert in place of the last one.
 
-        One that no chat accepts is sent again on the next check.
+        One that no chat accepts is sent again on the next check. False while
+        it is still going out at the end of the wait.
         """
         self._withdraw_alert()
 
@@ -570,14 +607,16 @@ class MemoryMonitor:
             self._alert_owed = True
 
         self._alert_send = asyncio.ensure_future(alert)
-        await self._send_bounded(
+        return await self._send_bounded(
             self._alert_send, self._check_interval if limit is None else limit, failed,
         )
 
     async def _send_bounded(
         self, message: Awaitable[bool], limit: float, failed: Callable[[], None],
-    ) -> None:
+    ) -> bool:
         """Wait at most *limit* seconds for a send, which then goes on by itself.
+
+        True when it finished in time, delivered or not.
 
         A Telegram that swallows packets takes minutes to fail, per chat, and
         the loop used to take no reading and stop nothing for all of it.
@@ -598,10 +637,11 @@ class MemoryMonitor:
         done, _ = await asyncio.wait({send}, timeout=limit)
         if done:
             finish(send)
-            return
+            return True
         logger.warning("Telegram is slow; a memory alert is still being sent")
         self._late_sends.add(send)
         send.add_done_callback(finish)
+        return False
 
     async def _execute_kill_countdown(self) -> bool:
         """Execute the kill countdown for pending container.
@@ -620,7 +660,7 @@ class MemoryMonitor:
         try:
             await asyncio.wait_for(
                 cancel_event.wait(),
-                timeout=self._config.kill_delay_seconds
+                timeout=0 if self._countdown_spent else self._config.kill_delay_seconds,
             )
             async with self._kill_lock:
                 logger.info(f"Kill of {container_name} was cancelled")
@@ -697,8 +737,8 @@ class MemoryMonitor:
                 await self._handle_critical(percent)
         return killed
 
-    async def cancel_pending_kill(self, name: str | None = None) -> bool:
-        """Cancel a pending kill, only that of *name* when given.
+    async def cancel_pending_kill(self, token: str | None = None) -> bool:
+        """Cancel a pending kill, only that of one countdown when *token* is given.
 
         Returns True if there was one to cancel.
 
@@ -707,7 +747,7 @@ class MemoryMonitor:
         they mean "this one instead", so they call ``_retarget_later()``.
         """
         async with self._kill_lock:
-            if name is not None and self._pending_kill != name:
+            if token is not None and token != self._countdown_token:
                 return False
             if self._pending_kill and self._kill_cancel_event:
                 self._kill_cancel_event.set()

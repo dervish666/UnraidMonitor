@@ -272,13 +272,14 @@ def make_memory_alert_handler(
     chat_id_store: ChatIdStore,
     bot: Bot,
     escape_markdown_fn: Callable[[str], str],
-) -> Callable[[str, str, str, list[tuple[str, int | None]], list[tuple[str, int | None]]], Awaitable[bool]]:
+) -> Callable[..., Awaitable[bool]]:
     async def on_memory_alert(
         title: str,
         message: str,
         alert_type: str,
         killable: list[tuple[str, int | None]],
         restartable: list[tuple[str, int | None]],
+        countdown_token: str = "",
     ) -> bool:
         chat_ids = chat_id_store.get_all_chat_ids()
         if not chat_ids:
@@ -323,7 +324,7 @@ def make_memory_alert_handler(
                 target, mem = killable[0]
                 kill_label = f"⏹ Stop {target} now" + (f" ({format_bytes(mem)})" if mem else "")
                 buttons.append([InlineKeyboardButton(text=kill_label, callback_data=keyed_callback("mem_kill:", target))])
-                buttons.append([InlineKeyboardButton(text="❌ Don't stop it", callback_data=keyed_callback("mem_cancel_kill:", target))])
+                buttons.append([InlineKeyboardButton(text="❌ Don't stop it", callback_data=f"mem_cancel_kill:{countdown_token}")])
             buttons.extend(restart_rows)
             keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
 

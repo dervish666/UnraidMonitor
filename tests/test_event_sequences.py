@@ -264,7 +264,7 @@ async def test_failed_auto_stop_is_reported_and_moves_to_next_target():
     docker_client.containers.get.side_effect = lambda n: {"stubborn": stubborn, "next": nxt}[n]
     alerts: list[tuple[str, str]] = []
 
-    async def on_alert(title, message, alert_type, killable, restartable):
+    async def on_alert(title, message, *_):
         alerts.append((title, message))
         return True
 

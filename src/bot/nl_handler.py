@@ -1,4 +1,5 @@
 """Natural language message handler for Telegram bot, and the reply when chat is off."""
+import asyncio
 import html
 import logging
 import time
@@ -59,6 +60,16 @@ def _message_ref(callback: Any) -> tuple[int | None, int | None]:
     )
 
 
+async def _show_typing(message: Message) -> None:
+    bot = getattr(message, "bot", None)
+    if bot is None:
+        return
+    try:
+        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+    except Exception as e:
+        logger.debug(f"Could not show typing: {e}")
+
+
 def create_nl_handler(processor: Any) -> Callable[[Message], Awaitable[None]]:
     """Create a message handler for natural language queries.
 
@@ -77,14 +88,13 @@ def create_nl_handler(processor: Any) -> Callable[[Message], Awaitable[None]]:
 
         logger.debug(f"NL query from {user_id}: {text[:50]}...")
 
-        bot = getattr(message, "bot", None)
-        if bot is not None:
-            try:
-                await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-            except Exception as e:
-                logger.debug(f"Could not show typing: {e}")
-
-        result = await processor.process(user_id=user_id, message=text)
+        # Beside the processing, never ahead of it: process() retires the last
+        # confirmation, and a slow Telegram kept that one's button live.
+        typing = asyncio.create_task(_show_typing(message))
+        try:
+            result = await processor.process(user_id=user_id, message=text)
+        finally:
+            typing.cancel()
 
         # The LLM returns CommonMark Markdown; render it as Telegram HTML so
         # bold/italic/headings display instead of leaking literal '*' characters.

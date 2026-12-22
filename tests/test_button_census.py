@@ -28,7 +28,6 @@ from src.bot.alert_callbacks import (
     array_threshold_callback,
     diagnose_callback,
     logs_callback,
-    mem_cancel_kill_callback,
     mem_kill_callback,
     mem_restart_callback,
     mem_restart_no_callback,
@@ -588,18 +587,11 @@ async def _probe(world: World, data: str) -> str | None:
             acted = monitor.restart_container
         return acted.call_args[0][0] if acted.called else None
 
-    if prefix == "mem_cancel_kill:":
-        monitor = MagicMock()
-        monitor.get_pending_kill = MagicMock(return_value=world.name)
-        monitor.cancel_pending_kill = AsyncMock(return_value=False)
-        await mem_cancel_kill_callback(monitor)(cb)
-        acted = monitor.cancel_pending_kill
-        return acted.call_args[0][0] if acted.called else None
-
     if prefix in ("mem_restart_yes:", "mem_restart_no:"):
         monitor = MagicMock()
         monitor.killed_containers = world.memory_monitor.killed_containers
         monitor.confirm_restart = AsyncMock(return_value=False)
+        monitor.restart_pressure.return_value = None
         monitor.decline_restart = AsyncMock()
         if prefix == "mem_restart_yes:":
             await mem_restart_yes_callback(monitor)(cb)

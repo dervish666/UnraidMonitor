@@ -183,7 +183,7 @@ class OfflineCensus:
         missing = frozenset([name for name, _ in stopped] + gone)
         if not missing:
             logger.info("Every container that ran before the bot went offline is back")
-            self._finish()
+            await self._finish()
             return True
         if missing != self._missing:
             self._missing = missing
@@ -197,7 +197,7 @@ class OfflineCensus:
             now=self._now(),
         )
         if report is None:
-            self._finish()
+            await self._finish()
             return True
         chat_ids = self._chat_id_store.get_all_chat_ids()
         if not chat_ids:
@@ -216,12 +216,12 @@ class OfflineCensus:
         if not delivered:
             return False
         logger.info("Sent the did-not-come-back alert")
-        self._finish()
+        await self._finish()
         return True
 
-    def _finish(self) -> None:
+    async def _finish(self) -> None:
         self.done = True
-        self._last_alive.close_census()
+        await self._last_alive.close_census()
 
 
 def start_ask_callback(

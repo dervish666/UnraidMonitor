@@ -323,6 +323,8 @@ class ArrayMonitor:
         self._parity_start_sent = False  # Its "running" notice reached a chat
         self._parity_read_only = False  # The running op is a non-correcting check
         self._parity_gap = 0  # Polls in a row without a status during a run
+        # What a finished run was called, while its error count is not known.
+        self._parity_uncounted: str | None = None
         # Finished runs whose result has not reached a chat yet, oldest first.
         self._parity_results: list[tuple[str, str, Loudness, Severity]] = []
 
@@ -439,9 +441,17 @@ class ArrayMonitor:
         else:
             active = parity_operation_active({"parityCheckStatus": parity_check})
             read_only = active and not parity_writing({"parityCheckStatus": parity_check})
+            if active and self._parity_active and parity_check.get("correcting") is None:
+                # Not reported this time. A run proved read-only stays so, or
+                # it would excuse a disk fault.
+                read_only = self._parity_read_only
 
         if self._parity_active and not active:
             self._parity_finished(state, parity_check.get("errors"))
+        elif active:
+            self._parity_read_only = read_only
+        elif self._parity_uncounted and state and parity_check.get("errors") is not None:
+            self._parity_counted(self._parity_uncounted, state, parity_check["errors"])
         # Before any new run's notice, so the two read in order.
         while self._parity_results:
             title, message, loudness, severity = self._parity_results[0]
@@ -456,7 +466,6 @@ class ArrayMonitor:
             # Recorded before the send: a finish with errors has to alert even
             # when the "running" notice never got through.
             self._parity_active = True
-            self._parity_read_only = read_only
         if active and not self._parity_start_sent and not self._parity_results:
             progress = parity_check.get("progress")
             speed = parity_check.get("speed")
@@ -501,6 +510,7 @@ class ArrayMonitor:
         # "0 errors" would be an invention.
         error_line = f"Errors: {errors}" if errors is not None else "Error count: not reported"
         noun = "Parity check" if self._parity_read_only else "Parity operation"
+        self._parity_uncounted = noun if errors is None else None
         title, severity = parity_outcome(noun, state, errors)
         clean = state == "COMPLETED" and _reported_zero(errors)
         self._parity_results.append((
@@ -513,6 +523,19 @@ class ArrayMonitor:
         # excused by the sync.
         self._alerted_disks.clear()
         self._parity_start_sent = False
+
+    def _parity_counted(self, noun: str, state: str, errors: Any) -> None:
+        """The error count came after the result. Say so, unless it is zero."""
+        self._parity_uncounted = None
+        if _reported_zero(errors):
+            return
+        title, severity = parity_outcome(noun, state, errors)
+        self._parity_results.append((
+            title,
+            f"Final status: {state}\nErrors: {errors}\nUnraid reported the count after the finish.",
+            Loudness.NORMAL,
+            severity,
+        ))
 
     async def _check_capacity(self, status: dict[str, Any]) -> None:
         """Alert once per episode while the array is past its usage threshold."""

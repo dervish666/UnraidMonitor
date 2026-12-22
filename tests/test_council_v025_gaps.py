@@ -157,17 +157,20 @@ async def test_a_closed_census_is_not_put_back_by_a_beat_in_progress(tmp_path, m
     real = last_alive.atomic_write_json
 
     def slow(target, data):
-        if threading.current_thread() is not threading.main_thread():
+        if not writing.is_set():
             writing.set()
-            go.wait(1)
+            assert go.wait(2)
         real(target, data)
 
     monkeypatch.setattr(last_alive, "atomic_write_json", slow)
     beat = asyncio.create_task(record.beat())
     assert await asyncio.to_thread(writing.wait, 2)
-    threading.Timer(0.1, go.set).start()
-    record.close_census()
-    await beat
+    closing = asyncio.create_task(record.close_census())
+    # The bot goes on working while the beat holds the lock on a slow disk.
+    await asyncio.sleep(0.02)
+    assert not closing.done()
+    go.set()
+    await asyncio.gather(beat, closing)
     assert "census" not in json.loads(path.read_text())
 
 

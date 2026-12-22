@@ -326,12 +326,13 @@ async def test_logs_never_asks_docker_for_the_whole_log():
     assert docker.containers.get.return_value.logs.call_args.kwargs["tail"] == 1
 
 
-async def test_chat_shows_typing_before_the_model_runs():
+async def test_chat_shows_typing_while_the_model_runs():
     message = _message("hello")
     message.bot = MagicMock(send_chat_action=AsyncMock())
     processor = MagicMock()
 
     async def process(**_kwargs):
+        await asyncio.sleep(0)
         message.bot.send_chat_action.assert_awaited_once()
         return SimpleNamespace(response="hi", pending_action=None)
 
@@ -554,7 +555,7 @@ async def test_saying_no_stops_nothing_else_while_memory_stays_critical():
     monitor, _ = _memory(bot)
     monitor.get_memory_percent = lambda: 99
     await monitor._check_memory()
-    tap = _tap("mem_cancel_kill:app")
+    tap = _tap(f"mem_cancel_kill:{monitor._countdown_token}")
     tap.answer = AsyncMock()
     await mem_cancel_kill_callback(monitor)(tap)
     assert "Won't stop app. Nothing else" in tap.message.answer.await_args.args[0]

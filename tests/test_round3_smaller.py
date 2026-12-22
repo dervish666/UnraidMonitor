@@ -42,6 +42,7 @@ def _memory_monitor() -> MagicMock:
     mm.restart_container = AsyncMock(return_value=KillResult(True, LONG))
     mm.confirm_restart = AsyncMock(return_value=True)
     mm.killed_containers = [LONG]
+    mm.restart_pressure.return_value = None
     return mm
 
 

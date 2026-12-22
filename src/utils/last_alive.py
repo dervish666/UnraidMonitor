@@ -218,10 +218,14 @@ class LastAlive:
         self.write()
         return self._census
 
-    def close_census(self) -> None:
-        """The check was delivered, or found nothing: never run it again."""
+    async def close_census(self) -> None:
+        """The check was delivered, or found nothing: never run it again.
+
+        Written on a thread, because a beat may be holding the lock on a slow
+        disk. Closed first, so whichever of the two writes last leaves it out.
+        """
         self._census = None
-        self.write()
+        await asyncio.to_thread(self.write)
 
     async def beat(self) -> None:
         """Heartbeat hook: write when armed and the last write is older than the interval."""
@@ -265,10 +269,11 @@ class LastAlive:
             "version": self._version,
             "containers": self._containers,
         }
-        if self._census is not None:
+        census = self._census  # the event loop may close it meanwhile
+        if census is not None:
             record["census"] = {
-                "since": self._census.since.isoformat(),
-                "containers": self._census.containers,
+                "since": census.since.isoformat(),
+                "containers": census.containers,
             }
         try:
             atomic_write_json(self._path, record)

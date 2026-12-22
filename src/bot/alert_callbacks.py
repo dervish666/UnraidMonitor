@@ -589,10 +589,10 @@ def kill_cancelled_text(name: str | None) -> str:
 def mem_cancel_kill_callback(
     memory_monitor: "MemoryMonitor",
 ) -> Callable[[CallbackQuery], Awaitable[None]]:
-    """Factory for the "Don't stop it" button (mem_cancel_kill:<name>).
+    """Factory for the "Don't stop it" button (mem_cancel_kill:<countdown token>).
 
-    It answers only for the container its own alert named. A stop is followed
-    by the next countdown, so an earlier card is still on screen by then.
+    It answers only for the countdown its own alert announced. Earlier alerts
+    stay on screen, and one of them may name the same container.
     """
 
     async def handler(callback: CallbackQuery) -> None:
@@ -601,18 +601,17 @@ def mem_cancel_kill_callback(
             await callback.answer("Nothing is waiting to be stopped")
             return
         _, _, value = (callback.data or "").partition(":")
-        if resolve_keyed_name(value, [pending]) is None:
-            await callback.answer(
-                f"This alert is out of date. {pending[:80]} is next: "
-                "use its own alert, or /cancel_kill"
-            )
-            return
-        if await memory_monitor.cancel_pending_kill(pending):
+        if await memory_monitor.cancel_pending_kill(value):
             await callback.answer(f"Won't stop {pending}"[:200])
             if callback.message:
                 await callback.message.answer(kill_cancelled_text(pending))
-        else:
+        elif memory_monitor.get_pending_kill() is None:
             await callback.answer("Nothing is waiting to be stopped")
+        else:
+            await callback.answer(
+                f"This alert is out of date. {pending[:80]} is next: "
+                "use the latest alert, or /cancel_kill"
+            )
 
     return handler
 
@@ -653,6 +652,16 @@ def mem_restart_yes_callback(
             return
         container_name = await _restart_question(callback, memory_monitor)
         if container_name is None:
+            return
+
+        percent = memory_monitor.restart_pressure()
+        if percent is not None:
+            # The question can be hours old, or have sat in a slow Telegram.
+            await callback.answer(
+                f"Memory is at {percent:.0f}% again, so {container_name[:60]} stays stopped for now. "
+                "Tap Yes once it drops, or use /start",
+                show_alert=True,
+            )
             return
 
         await callback.answer(f"Restarting {container_name}...")

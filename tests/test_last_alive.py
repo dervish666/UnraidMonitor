@@ -223,7 +223,7 @@ def test_write_failure_is_logged_once_per_streak(tmp_path, caplog):
 # ---------------------------------------------------------------------------
 
 
-def test_census_survives_a_restart_inside_the_grace_period(tmp_path):
+async def test_census_survives_a_restart_inside_the_grace_period(tmp_path):
     path = tmp_path / "last_alive.json"
     _record(path, START - timedelta(hours=1), containers=["plex", "sonarr", "vpn"])
 
@@ -242,7 +242,7 @@ def test_census_survives_a_restart_inside_the_grace_period(tmp_path):
     assert second.census.containers == ["plex", "sonarr", "vpn"]
     assert second.census.since == START - timedelta(hours=1)
 
-    second.close_census()
+    await second.close_census()
     third = _store(path, now=START + timedelta(minutes=10))
     assert third.census is None
 

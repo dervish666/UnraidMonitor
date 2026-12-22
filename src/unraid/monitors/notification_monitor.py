@@ -143,6 +143,8 @@ class UnraidNotificationMonitor:
         # known, so after a restart an older owed one would never be read.
         self._examined: set[str] = set()
         self._owed: set[str] = set(owed) - self._seen_set
+        # False when the last fetch stopped at the page limit.
+        self._read_to_the_end = True
         # Primed once a state file exists, even an empty one. Keying on a
         # non-empty list re-primed on every restart when the feed was empty,
         # silently marking anything that arrived meanwhile as seen.
@@ -197,6 +199,7 @@ class UnraidNotificationMonitor:
         """
         unread: list[dict[str, Any]] = []
         ids: set[str] = set()
+        self._read_to_the_end = True
         for page in range(NOTIFICATION_MAX_PAGES):
             batch = await self._client.get_notifications(
                 limit=NOTIFICATION_PAGE_SIZE, offset=page * NOTIFICATION_PAGE_SIZE,
@@ -211,6 +214,7 @@ class UnraidNotificationMonitor:
                 return unread
             if batch_ids & (self._seen_set | self._examined) and self._owed <= ids:
                 return unread
+        self._read_to_the_end = False
         logger.warning(f"More than {len(unread)} unread Unraid notifications; reading the newest only")
         return unread
 
@@ -249,7 +253,10 @@ class UnraidNotificationMonitor:
         ]
         # Whatever is not sent below stays owed; _remember() settles each one.
         # Saved before the sends, so a stop between two of them loses nothing.
-        self._owed = {str(n["id"]) for n in fresh}
+        # One the fetch did not reach is still owed: a burst on top of it can
+        # be archived again, and nothing else would page as far as it.
+        unread_owed = set() if self._read_to_the_end else self._owed - self._examined
+        self._owed = {str(n["id"]) for n in fresh} | unread_owed
         await self._save()
         if not fresh:
             return 0
