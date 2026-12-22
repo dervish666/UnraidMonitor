@@ -430,7 +430,24 @@ def test_a_named_secret_is_redacted_in_escaped_json_lists_and_brackets(line):
     assert "hunter2" not in redacted and "secret" not in redacted and "kept" in redacted
 
 
+@pytest.mark.parametrize("line", [
+    "[auth.token]: access_token: hunter2pass",
+    '[TokenService]: password="hunter2 pass"',
+    "credentials: [password: hunter2pass]",
+    '"credentials": ["password": "hunter2pass"]',
+    "token => password: hunter2pass",
+    "'credentials' => ['password' => 'hunter2pass']",
+    json.dumps({"m": '"credentials": ["password": "hunter2pass"]'}),
+    "API_KEY:\nPASSWORD: hunter2pass",
+    'password: "token=abc hunter2"', "password=token=hunter2pass",
+])
+def test_a_secret_named_right_after_another_is_redacted(line):
+    redacted = redact_secrets(f"{line}\nkept")
+    assert "hunter2" not in redacted and "pass\"" not in redacted and redacted.endswith("kept")
+
+
 @pytest.mark.parametrize("unit", [
+    "token: ", "token=[", "tokenA.", 'credentials\\": [\\"',
     'password\\\\"', 'token\\":[\\"', 'password"]', 'token=>', 'secret:[',
     'authorization"="\\', '"authorization:\\"', 'authorization","value":"', "Basic ",
     'authorization\\","\\value\\"', "authorization>",

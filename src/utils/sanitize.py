@@ -148,6 +148,13 @@ def _redact_basic(match: re.Match[str]) -> str:
     return f"{match.group(1)}***REDACTED***"
 
 
+# A key whose value is a secret.
+_SECRET_NAME = (
+    r"[\w.-]{0,64}?"
+    r"(?:api[_-]?key|access[_-]?key|token|secret|pass(?:word|wd|phrase)?|pwd|credentials?|dsn|webhook[_-]?url|auth[_-]?key)"
+    r"(?:(?:[_.-]|(?-i:[A-Z]))[\w.-]{0,63})?"
+)
+
 # Pre-compile patterns for sensitive data redaction
 _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # Chat/webhook URLs carry their secret in the path
@@ -177,11 +184,12 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     # secretKey), not into another word (passthrough, tokens_used). Both runs
     # are bounded: unbounded, a line of "password." repeated took 17s to scan.
     (re.compile(
-        r"(?i)\b([\w.-]{0,64}?"
-        r"(?:api[_-]?key|access[_-]?key|token|secret|pass(?:word|wd|phrase)?|pwd|credentials?|dsn|webhook[_-]?url|auth[_-]?key)"
-        r"(?:(?:[_.-]|(?-i:[A-Z]))[\w.-]{0,63})?)"
+        r"(?i)\b(" + _SECRET_NAME + r")"
         r"(\\{0,7}[\"']?)\]?\s*(?:=>|[=:])\s*\[?"
-        r"(?:(\\{1,7})([\"'])(?:[^\\\r\n]|(?!\3\4)\\++)+|\"(?:[^\"\\\n]|\\.)+\"?|'(?:[^'\\\n]|\\.)+'?|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"
+        # What follows may be another such name, not the value:
+        # credentials: [password: x], [auth.token]: password: x
+        r"(?:(\\{0,7}[\"']|)" + _SECRET_NAME + r"\3\]?\s*(?:=>|[=:])\s*\[?){0,3}"
+        r"(?:(\\{1,7})([\"'])(?:[^\\\r\n]|(?!\4\5)\\++)+|\"(?:[^\"\\\n]|\\.)+\"?|'(?:[^'\\\n]|\\.)+'?|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"
     ), _redact_key_value),
     # A key in URL userinfo with no password (Sentry DSN style: https://KEY@host)
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^/\s:@]{6,256}@"), r"\1***@"),
