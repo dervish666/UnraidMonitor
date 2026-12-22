@@ -15,6 +15,7 @@ from src.constants import (
     ALERT_KIND_DISK_STATUS,
     ALERT_KIND_DISK_TEMP,
     CAPACITY_RECOVERY_MARGIN_PERCENT,
+    PARITY_STATUS_GAP_POLLS,
 )
 from src.utils.formatting import escape_markdown
 
@@ -321,6 +322,7 @@ class ArrayMonitor:
         self._parity_active = False  # Whether a parity op was running last poll
         self._parity_start_sent = False  # Its "running" notice reached a chat
         self._parity_read_only = False  # The running op is a non-correcting check
+        self._parity_gap = 0  # Polls in a row without a status during a run
         # Finished runs whose result has not reached a chat yet, oldest first.
         self._parity_results: list[tuple[str, str, Loudness, Severity]] = []
 
@@ -428,9 +430,11 @@ class ArrayMonitor:
             False: it writes nothing, so it excuses no disk status.
         """
         state = str(parity_check.get("status") or "").upper()
-        if not state and self._parity_active:
+        self._parity_gap = self._parity_gap + 1 if self._parity_active and not state else 0
+        if 0 < self._parity_gap <= PARITY_STATUS_GAP_POLLS:
             # No status is no reading: the run stays open, and its result
-            # waits for a status that says how it ended.
+            # waits for a status that says how it ended. Not for ever, because
+            # an open run excuses a disk that Unraid reports as invalid.
             active, read_only = True, self._parity_read_only
         else:
             active = parity_operation_active({"parityCheckStatus": parity_check})

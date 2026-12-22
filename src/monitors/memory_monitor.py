@@ -51,6 +51,7 @@ class _OwedResult:
 
     title: str
     message: str
+    alert_type: str = "info"
     late: bool = False
 
 
@@ -75,7 +76,8 @@ class MemoryMonitor:
             config: Memory management configuration.
             on_alert: Callback for sending alerts
                 (title, message, alert_type, killable, restartable).
-                alert_type is "warning", "critical", or "info".
+                alert_type is "warning", "critical", "info" (a stop, done or
+                failed) or "notice" (nothing was done, sent silently).
                 killable and restartable are lists of (name, memory_bytes | None)
                 tuples for the containers relevant to kill/restart buttons.
                 Returns True once a chat accepted it.
@@ -273,14 +275,14 @@ class MemoryMonitor:
         self._failed_kills.add(name)
         return KillResult(False, name, freed)
 
-    def _report(self, title: str, message: str) -> None:
+    def _report(self, title: str, message: str, alert_type: str = "info") -> None:
         """Queue the outcome of a stop for the chat, without waiting for it.
 
         Protecting the priority services is the point, and neither an outage
         nor a Telegram that hangs is a reason to let the host run out of
         memory: the next stop must not wait for this one's message.
         """
-        self._owed_results.append(_OwedResult(title, message))
+        self._owed_results.append(_OwedResult(title, message, alert_type))
         del self._owed_results[:-MEMORY_MAX_OWED_RESULTS]
         self._send_owed_results()
 
@@ -297,7 +299,7 @@ class MemoryMonitor:
             if result.late:
                 message += "\n\nSent late: Telegram could not be reached at the time."
             try:
-                sent = await self._on_alert(result.title, message, "info", [], [])
+                sent = await self._on_alert(result.title, message, result.alert_type, [], [])
             except Exception as e:
                 logger.error(f"Could not send '{result.title}': {e}")
                 sent = False
@@ -357,7 +359,9 @@ class MemoryMonitor:
                 else:
                     self._state = MemoryState.WARNING
             elif (
-                (self._alert_owed or self._selection_failed or self._retarget_due())
+                # Not with a target lined up: a lost alert does not hold up the stop.
+                self._pending_kill is None
+                and (self._alert_owed or self._selection_failed or self._retarget_due())
                 and percent >= self._config.critical_threshold
             ):
                 await self._handle_critical(percent)
@@ -675,8 +679,10 @@ class MemoryMonitor:
                 self._retarget_later()
                 self._report(
                     "Container Not Stopped",
-                    f"Memory fell to {percent:.0f}% in time, so {escape_markdown(container_name)} "
-                    "was left running. If it turns critical again, you get a new countdown.",
+                    f"Memory is at {percent:.1f}%, back under the {self._config.critical_threshold}% limit, "
+                    f"so {escape_markdown(container_name)} was left running. "
+                    "If it turns critical again, you get a new countdown.",
+                    alert_type="notice",
                 )
 
             self._pending_kill = None

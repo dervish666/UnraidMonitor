@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiogram.types import Message
 
 import src.unraid.monitors.notification_monitor as relay
 from src.bot.alert_callbacks import (
@@ -16,9 +17,11 @@ from src.bot.alert_callbacks import (
 from src.bot.control_commands import (
     PromptClaims, create_ctrl_cancel_callback, create_ctrl_confirm_callback,
 )
-from src.constants import MEMORY_MAX_OWED_RESULTS
+from src.constants import MEMORY_MAX_OWED_RESULTS, PARITY_STATUS_GAP_POLLS
+from src.monitor_callbacks import make_memory_alert_handler
 from src.monitors.memory_monitor import MemoryState, _OwedResult
 from src.state import ContainerStateManager
+from src.utils.formatting import escape_markdown, keyed_callback
 from src.utils.sanitize import redact_secrets
 from tests.test_council_v025_gaps import _info, _run_events
 from tests.test_council_v025_memory import Host, results_sent
@@ -461,22 +464,48 @@ async def test_the_restart_question_follows_the_late_news_of_the_stop():
 
 async def test_a_countdown_that_ends_without_a_stop_says_so():
     host = Host("a")
+    host.monitor._on_alert = AsyncMock(return_value=True)
     await host.at(97)
     host.percent = 90
     assert not await host.stop_next()
-    title, message = host.alerts[-1]
-    assert title == "Container Not Stopped" and "90%" in message and "a was left running" in message
+    title, message, kind, *_ = host.monitor._on_alert.await_args.args
+    assert kind == "notice"
+    assert title == "Container Not Stopped"
+    assert "90.0%, back under the 95% limit" in message and "a was left running" in message
     assert host.running == {"a"}
 
 
+async def test_a_countdown_that_came_to_nothing_is_reported_silently():
+    bot, chats = MagicMock(send_message=AsyncMock()), MagicMock()
+    chats.get_all_chat_ids.return_value = [1]
+    send = make_memory_alert_handler(chats, bot, escape_markdown)
+    for kind, silent in (("notice", True), ("info", False)):
+        assert await send("Container Not Stopped", "x", kind, [], [])
+        assert bot.send_message.await_args.kwargs["disable_notification"] is silent
+    assert "ℹ️" in bot.send_message.await_args_list[0].kwargs["text"]
+
+
+async def test_a_lost_critical_alert_does_not_hold_up_the_stop():
+    host = Host("a", "b")
+    host.monitor._on_alert = AsyncMock(return_value=False)
+    await host.at(97, times=2)
+    assert host.monitor._on_alert.await_count == 1
+    assert await host.stop_next()
+
+
 @pytest.mark.parametrize("factory", [mem_restart_yes_callback, mem_restart_no_callback])
-async def test_a_closed_restart_question_claims_nothing(factory):
-    host = Host("a")
-    tap = SimpleNamespace(data="mem_restart_x:a", answer=AsyncMock(), message=MagicMock())
-    await factory(host.monitor)(tap)
+@pytest.mark.parametrize("name", ["a", "a" * 70])
+async def test_a_closed_restart_question_claims_nothing_and_loses_its_buttons(factory, name):
+    message = MagicMock(spec=Message, edit_text=AsyncMock(), edit_reply_markup=AsyncMock())
+    tap = SimpleNamespace(
+        data=keyed_callback("mem_restart_x:", name), answer=AsyncMock(), message=message,
+    )
+    await factory(Host("a").monitor)(tap)
     tap.answer.assert_awaited_once()
-    assert "question is closed" in tap.answer.await_args.args[0]
-    tap.message.edit_text.assert_not_called()
+    said = tap.answer.await_args.args[0]
+    assert "question is closed" in said and "#" not in said
+    message.edit_text.assert_not_called()
+    message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
 
 
 async def test_an_old_no_button_does_not_point_at_start():
@@ -676,6 +705,21 @@ async def test_a_missing_parity_status_does_not_end_the_run():
         await monitor.check_once()
         assert send.await_count == expected
     assert "Errors: 9" in send.await_args.kwargs["message"]
+
+
+async def test_a_status_that_never_comes_back_stops_excusing_a_fault():
+    send = AsyncMock(return_value=True)
+    disks = [{"name": "disk1", "status": "DISK_INVALID"}]
+    monitor = _array(
+        [{"parityCheckStatus": {"status": "RUNNING"}, "disks": disks}]
+        + [{"parityCheckStatus": None, "disks": disks}] * (PARITY_STATUS_GAP_POLLS + 1), send,
+    )
+    for _ in range(PARITY_STATUS_GAP_POLLS + 1):
+        await monitor.check_once()
+    assert send.await_count == 1
+    await monitor.check_once()
+    sent = [call.kwargs for call in send.await_args_list[1:]]
+    assert "Final status: unknown" in sent[0]["message"] and "disk1" in str(sent[1])
 
 
 async def test_a_new_parity_run_is_not_announced_before_the_last_result():

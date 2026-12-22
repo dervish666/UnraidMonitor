@@ -625,14 +625,20 @@ async def _restart_question(
     It is closed once answered in another chat, once the container was started
     some other way, and by a bot restart. Answers the tap itself then.
     """
-    container_name = await _parse_container_callback(
-        callback, candidates=lambda: memory_monitor.killed_containers,
-    )
-    if container_name is not None and container_name not in memory_monitor.killed_containers:
+    _, _, value = (callback.data or "").partition(":")
+    container_name = resolve_keyed_name(value, memory_monitor.killed_containers)
+    if container_name is None:
+        # A long name is only a key by now, so it cannot be shown.
+        shown = "the container" if value.startswith("#") else value[:60]
         await callback.answer(
-            f"This question is closed. Check {container_name[:60]} with /status, start it with /start",
+            f"This question is closed. Check {shown} with /status, start it with /start",
             show_alert=True,
         )
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest as e:
+                logger.debug(f"Could not remove the buttons of a closed question: {e}")
         return None
     return container_name
 

@@ -342,6 +342,10 @@ UNRAID_CACHE_USAGE_THRESHOLD = 85
 # the threshold. A ratio of the threshold (85 -> 76.5) would make the user
 # free several terabytes before hearing the problem is over.
 CAPACITY_RECOVERY_MARGIN_PERCENT = 5
+
+# Array polls in a row without a parity status before an open run is closed as
+# unknown (15 minutes at the default interval)
+PARITY_STATUS_GAP_POLLS = 3
 # What an Unraid alert is about, passed as on_alert(kind=...) so its threshold
 # buttons do not depend on the headline's wording. Each value is also the
 # metric key of the arr_thresh:/srv_thresh: picker it opens.

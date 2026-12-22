@@ -301,7 +301,7 @@ def create_ctrl_confirm_callback(
         earlier = claims.claim(callback, "confirm")
         if earlier is not None:
             await callback.answer(
-                "Already on it" if earlier == "confirm" else "This was cancelled. Send the command again"
+                "Already on it" if earlier == "confirm" else "This was cancelled. Nothing was done"
             )
             return
 

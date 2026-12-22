@@ -596,7 +596,8 @@ much memory they'd free.
 
 When system memory exceeds the critical threshold:
 1. The bot warns you and starts a countdown
-2. After the delay, it kills the lowest-priority killable container
+2. After the delay, it kills the lowest-priority killable container. If memory has
+   dropped back under the threshold by then, it leaves the container running and says so
 3. If memory is still critical, it waits and kills the next one
 4. When memory drops below the safe threshold, the bot offers to restart killed containers
 

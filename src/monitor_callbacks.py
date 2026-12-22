@@ -284,13 +284,17 @@ def make_memory_alert_handler(
         if not chat_ids:
             return False
 
-        emoji = "\U0001f534" if "Critical" in title else "⚠️"
+        emoji = (
+            "\U0001f534" if "Critical" in title else "ℹ️" if alert_type == "notice" else "⚠️"
+        )
         alert_text = f"{emoji} {bold_markdown(title, escape_markdown_fn)}\n\n{message}"
         keyboard = None
         # Critical starts a kill countdown the user may want to cancel, so it
         # rings through quiet hours; a warning and the kill result ring only
-        # outside them.
-        loudness = Loudness.URGENT if alert_type == "critical" else Loudness.NORMAL
+        # outside them. A countdown that came to nothing asks for nothing.
+        loudness = {
+            "critical": Loudness.URGENT, "notice": Loudness.SILENT,
+        }.get(alert_type, Loudness.NORMAL)
 
         # Memory usage per container is supplied by the MemoryMonitor, so this
         # is robust even when the resource monitor is disabled or Docker is
