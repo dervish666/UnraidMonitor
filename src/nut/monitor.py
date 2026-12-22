@@ -144,6 +144,9 @@ class UpsMonitor:
         self._fetched_at: float = 0.0
 
         self._known_flags: set[str] = set()
+        # The flags as last read. _known_flags leaves out any whose alert is
+        # still owed, and the battery check must not wait for that alert.
+        self._live_flags: set[str] = set()
         self._on_battery_since: float | None = None
         self._last_alert_times: dict[str, float] = {}
         # High load: one alert per episode, a reminder every
@@ -401,6 +404,10 @@ class UpsMonitor:
             else:
                 # Keep OB "known" so the next poll sees the transition again.
                 flags = flags | {"OB"}
+        if "OB" not in flags:
+            # Also ends a cut too short to be announced (inside the cooldown),
+            # or the next one would count its time on battery from here.
+            self._on_battery_since = None
 
         if "OB" in appeared and self._on_battery_since is None:
             self._on_battery_since = time.monotonic()
@@ -413,23 +420,27 @@ class UpsMonitor:
                 _REPLACE_BATTERY_COOLDOWN if flag == "RB" else _FLAG_COOLDOWN
             )
             urgent = flag in _URGENT_FLAGS
-            if await self._rate_limited(
+            sent = await self._rate_limited(
                 f"flag:{flag}",
                 cooldown,
                 self._flag_title(flag),
                 f"{STATUS_MEANINGS.get(flag, flag)}.\n{self._describe_now(variables)}",
                 Loudness.URGENT if urgent else Loudness.NORMAL,
                 Severity.URGENT if urgent else Severity.WARNING,
-            ) is False:
+            )
+            if not sent:
                 undelivered.add(flag)
 
-        # A flag whose alert did not go out stays "new" for the next poll.
+        # A flag whose alert did not go out stays "new" for the next poll,
+        # and so does one the cooldown held back: a second power cut within a
+        # minute of the first must still alert if it lasts.
+        self._live_flags = set(flags)
         self._known_flags = flags - undelivered
         return True
 
     async def _check_thresholds(self, variables: dict[str, str]) -> None:
         """Warn on a draining battery and on a UPS carrying too much load."""
-        flags = self._known_flags
+        flags = self._live_flags
 
         charge = _as_float(variables.get("battery.charge"))
         battery_threshold = self._config.battery_charge_threshold
@@ -505,7 +516,6 @@ class UpsMonitor:
         # alerts on their transitions. Changing them here made _handle_failure
         # skip a real outage alert and made the next good poll announce a
         # recovery nobody had been told about. This view reports its own read.
-        available = self._available is True
         fresh = (time.monotonic() - self._fetched_at) < _CACHE_TTL
         if force or not fresh or not self._variables:
             try:
@@ -518,6 +528,11 @@ class UpsMonitor:
             except NutError as e:
                 self._last_error = str(e)
                 available = False
+        else:
+            # A cached reading is good unless a poll has failed since. The
+            # poll loop's own flag can still say "down" from before this view
+            # fetched it, which made two /ups in a row disagree.
+            available = self._last_error is None
 
         return {
             "available": available,

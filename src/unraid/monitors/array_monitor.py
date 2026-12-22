@@ -318,6 +318,7 @@ class ArrayMonitor:
         # first poll after it (expiry or early unmute) re-arms.
         self._skipped_while_muted = False
         self._parity_active = False  # Whether a parity op was running last poll
+        self._parity_start_sent = False  # Its "running" notice reached a chat
         self._parity_read_only = False  # The running op is a non-correcting check
 
     @property
@@ -427,7 +428,11 @@ class ArrayMonitor:
         active = parity_operation_active({"parityCheckStatus": parity_check})
         read_only = active and not parity_writing({"parityCheckStatus": parity_check})
 
-        if active and not self._parity_active:
+        if active and not self._parity_start_sent:
+            # Recorded before the send: a finish with errors has to alert even
+            # when the "running" notice never got through.
+            self._parity_active = True
+            self._parity_read_only = read_only
             progress = parity_check.get("progress")
             speed = parity_check.get("speed")
             verb = "paused" if state == "PAUSED" else "running"
@@ -449,17 +454,14 @@ class ArrayMonitor:
                 lines.insert(1 if progress is not None else 0, f"Speed: {speed} MB/s")
             if state == "PAUSED":
                 lines.insert(0, "Currently PAUSED.")
-            if not await self._on_alert(
+            self._parity_start_sent = await self._on_alert(
                 title=title,
                 message="\n".join(lines),
                 alert_type="array",
                 # Progress, not a problem: a disk fault during it alerts on its own.
                 loudness=Loudness.SILENT,
                 severity=Severity.INFO,
-            ):
-                # Not delivered: stay "inactive" so the next poll retries it.
-                return active and not read_only
-            self._parity_read_only = read_only
+            )
 
         elif self._parity_active and not active:
             errors = parity_check.get("errors")
@@ -482,6 +484,8 @@ class ArrayMonitor:
             # Let a genuine fault on the rebuilt disk alert now it is no longer
             # excused by the sync.
             self._alerted_disks = {k for k in self._alerted_disks if not k.endswith(":status")}
+
+            self._parity_start_sent = False
 
         self._parity_active = active
         return active and not read_only

@@ -84,6 +84,9 @@ UNRAID_NOTIFICATION_MIN_IMPORTANCE = "WARNING"
 # How many notification ids to remember for dedup. Unraid ids embed a unix
 # timestamp so they never repeat; this only bounds the state file.
 NOTIFICATION_DEDUP_HISTORY = 500
+# Unread notifications are read in pages of this size, up to this many pages.
+NOTIFICATION_PAGE_SIZE = 25
+NOTIFICATION_MAX_PAGES = 8
 # Cap per poll so a backlog can't produce a hundred Telegram messages at once.
 NOTIFICATION_MAX_PER_POLL = 10
 UNRAID_CPU_TEMP_THRESHOLD = 80

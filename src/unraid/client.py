@@ -4,6 +4,7 @@ Implements direct GraphQL queries to bypass unraid-api library's broken
 header handling (library doesn't include apollo-require-preflight header).
 """
 
+import asyncio
 import json
 import logging
 import ssl
@@ -51,9 +52,9 @@ ARRAY_STATUS_QUERY = """
 """
 
 NOTIFICATIONS_QUERY = """
-    query($limit: Int!) {
+    query($limit: Int!, $offset: Int!) {
         notifications {
-            list(filter: {type: UNREAD, offset: 0, limit: $limit}) {
+            list(filter: {type: UNREAD, offset: $offset, limit: $limit}) {
                 id
                 title
                 subject
@@ -104,6 +105,9 @@ class UnraidClientWrapper:
         self._use_ssl = use_ssl
         self._session: aiohttp.ClientSession | None = None
         self._connected = False
+        # Pollers share this client. Two reconnecting at once closed each
+        # other's new session, and both polls failed.
+        self._reconnect_lock = asyncio.Lock()
         # The session can be open while every query fails (GraphQL errors, a
         # key that lost its permissions). Health follows the last query, not
         # the socket, or /health shows "Connected" over a dead API.
@@ -221,11 +225,14 @@ class UnraidClientWrapper:
         """Attempt to reconnect if the connection was lost."""
         if self._connected and self._session is not None:
             return
-        logger.info("Unraid connection lost, attempting reconnect...")
-        try:
-            await self.connect()
-        except Exception as e:
-            logger.error(f"Unraid reconnect failed: {e}")
+        async with self._reconnect_lock:
+            if self._connected and self._session is not None:
+                return  # another poller reconnected while this one waited
+            logger.info("Unraid connection lost, attempting reconnect...")
+            try:
+                await self.connect()
+            except Exception as e:
+                logger.error(f"Unraid reconnect failed: {e}")
 
     async def _execute_query(
         self, query: str, variables: dict[str, Any] | None = None
@@ -259,15 +266,21 @@ class UnraidClientWrapper:
             self.last_error = str(e)
             raise
 
+    def _mark_lost(self, session: aiohttp.ClientSession) -> None:
+        """Ask the next query to reconnect, unless one already replaced this session."""
+        if self._session is session:
+            self._connected = False
+
     async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
-        assert self._session is not None
+        session = self._session
+        assert session is not None
         try:
-            async with self._session.post(self._base_url, json=payload) as response:
+            async with session.post(self._base_url, json=payload) as response:
                 if response.status != 200:
                     text = self._safe_body(await response.text())
                     # A 401/403/5xx is the server refusing us, not one bad
                     # query: reconnect (and re-test) on the next call.
-                    self._connected = False
+                    self._mark_lost(session)
                     raise UnraidConnectionError(
                         f"GraphQL request failed: {response.status} - {text}"
                     )
@@ -292,7 +305,7 @@ class UnraidClientWrapper:
 
         except aiohttp.ClientError as e:
             # Mark disconnected so next call will try to reconnect
-            self._connected = False
+            self._mark_lost(session)
             raise UnraidConnectionError(f"Connection failed: {e}")
 
     async def get_system_metrics(self) -> dict[str, Any]:
@@ -355,17 +368,18 @@ class UnraidClientWrapper:
         result: dict[str, Any] = data.get("array", {})
         return result
 
-    async def get_notifications(self, limit: int = 25) -> list[dict[str, Any]]:
+    async def get_notifications(self, limit: int = 25, offset: int = 0) -> list[dict[str, Any]]:
         """Get unread notifications from Unraid's own notification feed.
 
         Args:
             limit: Maximum notifications to fetch, newest first.
+            offset: How many of the newest to skip (for paging).
 
         Returns:
             List of notification dicts (id, title, subject, description,
             importance, link, timestamp, formattedTimestamp).
         """
-        data = await self._execute_query(NOTIFICATIONS_QUERY, {"limit": limit})
+        data = await self._execute_query(NOTIFICATIONS_QUERY, {"limit": limit, "offset": offset})
         notifications = data.get("notifications") or {}
         result: list[dict[str, Any]] = notifications.get("list") or []
         return result

@@ -20,7 +20,9 @@ from src.alerts.severity import Severity
 from src.constants import (
     NOTIFICATION_DEDUP_HISTORY,
     NOTIFICATION_IMPORTANCE_LEVELS,
+    NOTIFICATION_MAX_PAGES,
     NOTIFICATION_MAX_PER_POLL,
+    NOTIFICATION_PAGE_SIZE,
 )
 from src.utils.json_store import atomic_write_json, load_json, log_rejected
 from src.utils.poll_health import PollHealth
@@ -121,6 +123,10 @@ class UnraidNotificationMonitor:
         self._state_path = state_path
         self._seen: list[str] = _load_seen(state_path) if state_path else []
         self._seen_set: set[str] = set(self._seen)
+        # Ids in the last fetch, and those of them still to be relayed (held
+        # by a mute, over the per-poll cap, or refused by Telegram).
+        self._examined: set[str] = set()
+        self._owed: set[str] = set()
         # Primed once a state file exists, even an empty one. Keying on a
         # non-empty list re-primed on every restart when the feed was empty,
         # silently marking anything that arrived meanwhile as seen.
@@ -159,6 +165,33 @@ class UnraidNotificationMonitor:
         self._running = False
         logger.info("Unraid notification relay stopped")
 
+    async def _fetch_unread(self) -> list[dict[str, Any]]:
+        """Unread notifications, newest first, as far back as anything may be owed.
+
+        One page is enough while it reaches something already examined and
+        holds everything still owed. A burst of more than a page used to lose
+        the oldest ones for good: relayed notifications stay unread, so the
+        first page never moved on to them.
+        """
+        unread: list[dict[str, Any]] = []
+        ids: set[str] = set()
+        for page in range(NOTIFICATION_MAX_PAGES):
+            batch = await self._client.get_notifications(
+                limit=NOTIFICATION_PAGE_SIZE, offset=page * NOTIFICATION_PAGE_SIZE,
+            )
+            # The feed can shift between pages, and a server that ignores the
+            # offset would send the same page for ever.
+            new = [n for n in batch if not n.get("id") or n["id"] not in ids]
+            batch_ids = {str(n["id"]) for n in new if n.get("id")}
+            unread.extend(new)
+            ids |= batch_ids
+            if len(batch) < NOTIFICATION_PAGE_SIZE or not batch_ids:
+                return unread
+            if batch_ids & (self._seen_set | self._examined) and self._owed <= ids:
+                return unread
+        logger.warning(f"More than {len(unread)} unread Unraid notifications; reading the newest only")
+        return unread
+
     async def check_once(self) -> int:
         """Poll once and relay anything new above the floor.
 
@@ -166,7 +199,7 @@ class UnraidNotificationMonitor:
             The number of notifications relayed.
         """
         try:
-            notifications = await self._client.get_notifications()
+            notifications = await self._fetch_unread()
         except Exception as e:
             logger.error(f"Failed to fetch Unraid notifications: {e}")
             self.poll_health.failed(e)
@@ -185,6 +218,8 @@ class UnraidNotificationMonitor:
                 await asyncio.to_thread(_save_seen, self._state_path, list(self._seen))
             return 0
 
+        self._examined = {str(n["id"]) for n in notifications if n.get("id")}
+        self._owed = set()
         floor = _importance_rank(self._config.notifications_min_importance)
         fresh = [
             n for n in notifications
@@ -194,6 +229,9 @@ class UnraidNotificationMonitor:
         ]
         if not fresh:
             return 0
+
+        # Whatever is not sent below stays owed; _remember() settles each one.
+        self._owed = {str(n["id"]) for n in fresh}
 
         # Oldest first, so a burst reads in chronological order.
         fresh.reverse()
@@ -262,6 +300,7 @@ class UnraidNotificationMonitor:
         for notification_id in ids:
             if notification_id in self._seen_set:
                 continue
+            self._owed.discard(notification_id)
             self._seen.append(notification_id)
             self._seen_set.add(notification_id)
         if len(self._seen) > NOTIFICATION_DEDUP_HISTORY:

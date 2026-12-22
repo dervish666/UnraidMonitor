@@ -202,6 +202,7 @@ def parse_container(container: Container) -> ContainerInfo:
         health=health,
         image=str(image),
         started_at=started_at,
+        container_id=container_id(container),
     )
 
 
@@ -280,6 +281,15 @@ class DockerEventMonitor:
         # the pending set, and the container may since have been replaced
         # under the same name.
         self._generation = 0
+        # Bumped on the events thread for every health event of a name. A
+        # queued unhealthy event whose number is no longer the latest has been
+        # overtaken (healthy again, or a newer unhealthy): announcing it would
+        # report a finished episode and mark the next real one as announced.
+        self._health_seq: dict[str, int] = {}
+        # Names ever seen. The state drops a removed container, so its absence
+        # there no longer means "never seen": a template update destroys and
+        # recreates the same name and must not ask about a new container.
+        self._known_names: set[str] = set()
         self._last_reconcile = time.monotonic()
         # Crash alerts a send failed to deliver: name -> (send kwargs, escalation).
         # Retried every reconcile pass; bounded, oldest dropped first.
@@ -491,6 +501,7 @@ class DockerEventMonitor:
         """Put a complete snapshot into the state and resync the unhealthy sets."""
         for info in infos:
             self.state_manager.update(info)
+            self._known_names.add(info.name)
         logger.info(f"Loaded {total} containers into state")
         self._resync_unhealthy(unhealthy)
 
@@ -613,12 +624,25 @@ class DockerEventMonitor:
             try:
                 self._pending_alerts.put_nowait(item)
             except asyncio.QueueFull:
-                logger.warning(f"Alert queue full, dropping {kind} event")
+                name = item.get("Actor", {}).get("Attributes", {}).get("name", "")
+                if item.get("_alert_type") == "health" and name:
+                    # Docker reports a health change once, never a standing
+                    # state, so a dropped one is owed to the reconcile pass.
+                    logger.warning(f"Alert queue full, holding unhealthy alert for {name}")
+                    if self._health_is_current(item, name):
+                        self._unhealthy_pending[name] = event_container_id(item)
+                    return
+                logger.warning(f"Alert queue full, dropping {kind} event for {name}")
 
         try:
             self._loop.call_soon_threadsafe(_put)
         except RuntimeError as e:
             logger.error(f"Failed to queue {kind} event: {e}")
+
+    def _health_is_current(self, event: dict[str, Any], name: str) -> bool:
+        """False once a later health event for the same name has arrived."""
+        seq = event.get("_seq")
+        return not isinstance(seq, int) or seq == self._health_seq.get(name, seq)
 
     def _reconnect(self) -> None:
         """Reconnect after the event stream broke: ``connect()``, all or nothing.
@@ -758,12 +782,18 @@ class DockerEventMonitor:
                     and self._on_new_container is not None
                     and self.alert_manager
                     and container_name
+                    and container_name not in self._known_names
                     and self.state_manager.get(container_name) is None
                 ):
                     self._queue_alert({
                         "Actor": {"Attributes": {"name": container_name}},
                         "_alert_type": "new_container",
                     }, "new container")
+
+                if action in ("create", "start") and container_name:
+                    self._known_names.add(container_name)
+                elif action == "destroy":
+                    self._forget_removed(container_name, event_container_id(event))
 
                 oom_killed = False
                 if action in ("start", "die", "health_status"):
@@ -775,9 +805,14 @@ class DockerEventMonitor:
 
                 # Queue health_status events for unhealthy alerts
                 if action == "health_status" and self.alert_manager:
+                    seq = self._health_seq.get(container_name, 0) + 1
+                    self._health_seq[container_name] = seq
                     if detail == "unhealthy":
                         self._queue_alert(
-                            {**event, "_alert_type": "health", "_gen": self._generation},
+                            {
+                                **event, "_alert_type": "health",
+                                "_gen": self._generation, "_seq": seq,
+                            },
                             "unhealthy",
                         )
                     elif detail == "healthy":
@@ -801,6 +836,10 @@ class DockerEventMonitor:
                             "_oom": oom_killed
                             or now - oom_at < self.INTENTIONAL_STOP_WINDOW,
                             "_intentional": now - stopped_at < self.INTENTIONAL_STOP_WINDOW,
+                            # Read now: a --rm container is gone from the
+                            # state by the time the queue is drained.
+                            "_image": self._get_container_image(container_name),
+                            "_uptime": self._get_container_uptime(container_name),
                         }, "crash")
 
         except docker.errors.APIError as e:
@@ -811,6 +850,15 @@ class DockerEventMonitor:
                 # Re-raise to trigger reconnection in start()
                 raise
             logger.debug(f"Suppressed exception during shutdown: {e}")
+
+    def _forget_removed(self, name: str, cid: str | None) -> None:
+        """Drop a destroyed container from the state, unless a replacement holds the name."""
+        info = self.state_manager.get(name)
+        if info is None:
+            return
+        if cid and info.container_id and info.container_id != cid:
+            return
+        self.state_manager.remove(name)
 
     def _handle_event(self, event: dict[str, Any]) -> bool:
         """Refresh the container's state. Returns State.OOMKilled for a die."""
@@ -876,6 +924,8 @@ class DockerEventMonitor:
             return
 
         # Check for restart loop — escalated alert uses a separate rate key
+        image = event.get("_image") or self._get_container_image(container_name)
+        uptime = event["_uptime"] if "_uptime" in event else self._get_container_uptime(container_name)
         should_escalate, crash_count = self._crash_tracker.check_restart_loop(container_name)
         if should_escalate:
             window_min = CrashTracker.LOOP_WINDOW_SECONDS // 60
@@ -885,8 +935,8 @@ class DockerEventMonitor:
             )
             await self._deliver_crash(container_name, {
                 "exit_code": exit_code,
-                "image": self._get_container_image(container_name),
-                "uptime_seconds": self._get_container_uptime(container_name),
+                "image": image,
+                "uptime_seconds": uptime,
                 "restart_loop_count": crash_count,
                 "oom_killed": oom_killed,
             }, escalation=True)
@@ -906,8 +956,8 @@ class DockerEventMonitor:
 
         await self._deliver_crash(container_name, {
             "exit_code": exit_code,
-            "image": self._get_container_image(container_name),
-            "uptime_seconds": self._get_container_uptime(container_name),
+            "image": image,
+            "uptime_seconds": uptime,
             "oom_killed": oom_killed,
         }, escalation=False)
 
@@ -1061,6 +1111,9 @@ class DockerEventMonitor:
             # pending set. Acting on it would treat a same-name replacement's
             # alert as a predecessor's and announce it again.
             logger.debug(f"Dropped a stale unhealthy event for {container_name}")
+            return True
+        if not self._health_is_current(event, container_name):
+            logger.debug(f"Dropped an overtaken unhealthy event for {container_name}")
             return True
         cid = event_container_id(event)
 

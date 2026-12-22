@@ -9,6 +9,7 @@ class ContainerInfo:
     health: str | None  # healthy, unhealthy, starting, None
     image: str
     started_at: datetime | None
+    container_id: str | None = None
 
     @property
     def uptime_seconds(self) -> int | None:
