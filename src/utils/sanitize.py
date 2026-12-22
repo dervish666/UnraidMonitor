@@ -92,6 +92,9 @@ def _redact_key_value(match: re.Match[str]) -> str:
     return f"{key}=***REDACTED***"
 
 
+# Scheme words kept in a redacted Authorization header, to show which was used.
+_AUTH_SCHEME = r"((?:Basic|Bearer|Digest|Token|ApiKey|Negotiate|NTLM)[ \t]+)?"
+
 # Pre-compile patterns for sensitive data redaction
 _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # Chat/webhook URLs carry their secret in the path
@@ -104,12 +107,28 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     (re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,})"), "***API_KEY_REDACTED***"),
     # AWS-style keys
     (re.compile(r"(?i)(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}"), "***AWS_KEY_REDACTED***"),
-    # Authorization headers of any other scheme (Basic, Digest, Token): the
-    # credential follows the scheme, so key=value below would not reach it.
+    # Authorization headers. The credential follows a scheme word the bot may
+    # not know (NTLM, AWS4-HMAC-SHA256, a vendor's own), so the whole field
+    # goes: to the closing quote when the header or its value is quoted, and
+    # to the end of the line when neither is.
     (re.compile(
-        r"(?i)\b((?:proxy-)?authorization)([\"']?\s*[=:]\s*[\"']?)"
-        r"(?!Bearer\s)((?:Basic|Digest|Token|ApiKey|Negotiate)\s+)?[^\s\"',]{4,}"
+        r"(?i)([\"'])((?:proxy-)?authorization[ \t]*[=:][ \t]*)" + _AUTH_SCHEME
+        + r"(?:\\.|(?!\1)[^\\\r\n])+"
     ), r"\1\2\3***REDACTED***"),
+    # "authorization": "...", and the ('authorization', '...') of a header list.
+    (re.compile(
+        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:,][ \t]*b?([\"']))" + _AUTH_SCHEME
+        + r"(?:\\.|(?!\2)[^\\\r\n])+"
+    ), r"\1\3***REDACTED***"),
+    # The same inside a JSON string, where every quote is escaped.
+    (re.compile(
+        r"(?i)\b((?:proxy-)?authorization\\+[\"'][ \t]*[=:,][ \t]*\\+([\"']))" + _AUTH_SCHEME
+        + r"(?:(?!\\+\2)[^\r\n])+"
+    ), r"\1\3***REDACTED***"),
+    (re.compile(
+        r"(?i)\b((?:proxy-)?authorization[\"']?[ \t]*[=:][ \t]*)"
+        r"(?![\\\"'\s]|(?:\w+[ \t]+)?\*\*\*REDACTED)" + _AUTH_SCHEME + r"[^\r\n]+"
+    ), r"\1\2***REDACTED***"),
     # Bearer tokens. Before key=value, which would take "Bearer" itself as the
     # value of "token: Bearer abc..." and leave the token after it.
     (re.compile(r"(?i)Bearer\s+[\w\-\.+/=]+"), "Bearer ***REDACTED***"),

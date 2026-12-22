@@ -148,6 +148,8 @@ class UpsMonitor:
         # still owed, and the battery check must not wait for that alert.
         self._live_flags: set[str] = set()
         self._on_battery_since: float | None = None
+        # The first line of a "back on mains" no chat has had yet.
+        self._mains_owed: str | None = None
         self._last_alert_times: dict[str, float] = {}
         # High load: one alert per episode, a reminder every
         # ALERT_REMINDER_SECONDS, then one "normal" message.
@@ -390,20 +392,20 @@ class UpsMonitor:
         if "OB" in previous and "OB" not in flags and "OL" not in flags:
             flags = flags | {"OB"}
         elif "OB" in previous and "OB" not in flags:
+            self._mains_owed = "Mains is back."
             if self._on_battery_since is not None:
                 elapsed = format_duration(time.monotonic() - self._on_battery_since)
-                body = f"Mains is back after {elapsed}."
-            else:
-                body = "Mains is back."
-            if await self._alert(
-                "UPS back on mains",
-                f"{body}\n{self._describe_now(variables)}",
-                loudness=Loudness.SILENT, severity=Severity.GOOD,
-            ):
-                self._on_battery_since = None
-            else:
-                # Keep OB "known" so the next poll sees the transition again.
-                flags = flags | {"OB"}
+                self._mains_owed = f"Mains is back after {elapsed}."
+        if "OB" in flags:
+            # A new cut overtakes the notice. Holding OB "known" until it was
+            # delivered made this cut look like the last one, still running.
+            self._mains_owed = None
+        elif self._mains_owed and "OL" in flags and await self._alert(
+            "UPS back on mains",
+            f"{self._mains_owed}\n{self._describe_now(variables)}",
+            loudness=Loudness.SILENT, severity=Severity.GOOD,
+        ):
+            self._mains_owed = None
         if "OB" not in flags:
             # Also ends a cut too short to be announced (inside the cooldown),
             # or the next one would count its time on battery from here.

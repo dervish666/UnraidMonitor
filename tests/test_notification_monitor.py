@@ -231,7 +231,7 @@ async def test_corrupt_state_file_does_not_crash(tmp_path):
     monitor, sent, _ = _monitor([_notification("a")], state_path=str(state))
 
     assert await monitor.check_once() == 1
-    assert json.loads(state.read_text()) == ["a"]
+    assert json.loads(state.read_text()) == {"seen": ["a"], "owed": []}
 
 
 def test_importance_ranking_orders_correctly():

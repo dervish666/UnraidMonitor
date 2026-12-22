@@ -447,6 +447,18 @@ async def _confirm_stale_memory_action(
         await safe_reply(callback.message, text, reply_markup=keyboard)
 
 
+async def _refuse_cut_name(callback: CallbackQuery, command: str) -> bool:
+    """Refuse a memory button whose name was cut to fit, and say what to use.
+
+    Alerts sent before keyed_callback() carry such names. The prefix can match
+    a different container by now, and these buttons act without asking.
+    """
+    if not (callback.data or "").endswith("…"):
+        return False
+    await callback.answer(f"This button is from an older version; use /{command} with the name")
+    return True
+
+
 def mem_kill_callback(
     memory_monitor: "MemoryMonitor",
     protected_containers: list[str] | None = None,
@@ -461,11 +473,8 @@ def mem_kill_callback(
     known = state.get_all_names if state else None
 
     async def handler(callback: CallbackQuery) -> None:
-        # Format: mem_kill:container_name, or its keyed_callback() key. A cut
-        # name (alerts sent before keys) can point at a different container by
-        # now, and this button stops it without asking.
-        if (callback.data or "").endswith("…"):
-            await callback.answer("This button is from an older version; use /stop with the name")
+        # Format: mem_kill:container_name, or its keyed_callback() key.
+        if await _refuse_cut_name(callback, "stop"):
             return
         container_name = await _parse_container_callback(callback, candidates=known)
         if container_name is None:
@@ -522,6 +531,8 @@ def mem_restart_callback(
     _protected = set(protected_containers or [])
 
     async def handler(callback: CallbackQuery) -> None:
+        if await _refuse_cut_name(callback, "restart"):
+            return
         container_name = await _parse_container_callback(
             callback, candidates=lambda: memory_config.restart_containers,
         )
@@ -598,6 +609,8 @@ def mem_restart_yes_callback(
     """Factory for memory restart Yes button callback handler."""
 
     async def handler(callback: CallbackQuery) -> None:
+        if await _refuse_cut_name(callback, "start"):
+            return
         container_name = await _parse_container_callback(
             callback, candidates=lambda: memory_monitor.killed_containers,
         )
@@ -633,6 +646,8 @@ def mem_restart_no_callback(
     """Factory for memory restart No button callback handler."""
 
     async def handler(callback: CallbackQuery) -> None:
+        if await _refuse_cut_name(callback, "start"):
+            return
         container_name = await _parse_container_callback(
             callback, candidates=lambda: memory_monitor.killed_containers,
         )

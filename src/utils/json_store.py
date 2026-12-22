@@ -87,8 +87,8 @@ def quarantined_files() -> list[str]:
         return list(_quarantined)
 
 
-def load_json(path: str | Path, expect: type, label: str = "") -> Any | None:
-    """Read a JSON file whose root must be *expect* (dict or list).
+def load_json(path: str | Path, expect: type | tuple[type, ...], label: str = "") -> Any | None:
+    """Read a JSON file whose root must be *expect* (dict, list, or either).
 
     Returns None when the file does not exist or is empty. A file that cannot be parsed,
     or whose root is the wrong type, is quarantined and None is returned.
@@ -112,7 +112,9 @@ def load_json(path: str | Path, expect: type, label: str = "") -> Any | None:
         quarantine(source, f"not valid JSON: {e}")
         return None
     if not isinstance(data, expect):
-        quarantine(source, f"expected a JSON {expect.__name__}, found {type(data).__name__}")
+        kinds = expect if isinstance(expect, tuple) else (expect,)
+        wanted = " or ".join(kind.__name__ for kind in kinds)
+        quarantine(source, f"expected a JSON {wanted}, found {type(data).__name__}")
         return None
     return data
 

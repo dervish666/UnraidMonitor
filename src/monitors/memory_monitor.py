@@ -292,8 +292,17 @@ class MemoryMonitor:
             self._owed_results.pop(0)
 
     async def _check_memory(self) -> None:
-        """Check memory and handle state transitions."""
-        await self._send_owed_results()
+        """Check memory and act on it, then send what an outage held back.
+
+        Last, and never ahead of a countdown: old news must not delay the
+        reading or the stop that protects the priority services.
+        """
+        await self._check_level()
+        if self._pending_kill is None:
+            await self._send_owed_results()
+
+    async def _check_level(self) -> None:
+        """Read memory and handle state transitions."""
         percent = self.get_memory_percent()
 
         if self._state == MemoryState.NORMAL:

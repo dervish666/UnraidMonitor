@@ -259,11 +259,15 @@ class UnraidClientWrapper:
         if variables:
             payload["variables"] = variables
 
+        session = self._session
         try:
             return await self._post(payload)
         except UnraidConnectionError as e:
-            self._last_query_ok = False
-            self.last_error = str(e)
+            # A late answer on a session since replaced says nothing about
+            # the connection in use now.
+            if self._session is session:
+                self._last_query_ok = False
+                self.last_error = str(e)
             raise
 
     def _mark_lost(self, session: aiohttp.ClientSession) -> None:
@@ -299,8 +303,9 @@ class UnraidClientWrapper:
                     raise UnraidConnectionError(f"GraphQL errors: {errors}")
 
                 data: dict[str, Any] = result.get("data", {})
-                self._last_query_ok = True
-                self.last_error = None
+                if self._session is session:
+                    self._last_query_ok = True
+                    self.last_error = None
                 return data
 
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:

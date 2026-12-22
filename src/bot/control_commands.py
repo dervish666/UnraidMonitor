@@ -214,6 +214,18 @@ def _confirmation_names(callback: CallbackQuery, name: str) -> bool:
     )
 
 
+async def _show_progress(message: Message, action: str, container_name: str) -> None:
+    """Turn the confirmation into a progress line while the action runs."""
+    if action == "pull":
+        progress = pull_progress_text(container_name)
+    else:
+        emoji = ACTION_EMOJI.get(action, "⚠️")
+        progress = f"{emoji} Executing {action} on {bold_markdown(container_name)}..."
+    await safe_edit(message, progress)
+    if message.bot:
+        await message.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+
+
 def create_ctrl_confirm_callback(
     state: ContainerStateManager,
     controller: ContainerController,
@@ -267,18 +279,15 @@ def create_ctrl_confirm_callback(
             while len(claimed) > _MAX_CLAIMED:
                 del claimed[next(iter(claimed))]
 
-        await callback.answer()
-
-        # Update the message to show we're executing
-        emoji = ACTION_EMOJI.get(action, "⚠️")
-        if isinstance(callback.message, Message):
-            if action == "pull":
-                progress = pull_progress_text(container_name)
-            else:
-                progress = f"{emoji} Executing {action} on {bold_markdown(container_name)}..."
-            await safe_edit(callback.message, progress)
-            if callback.message.bot:
-                await callback.message.bot.send_chat_action(chat_id=callback.message.chat.id, action=ChatAction.TYPING)
+        # The user has confirmed and the button is spent, so a Telegram failure
+        # here must not stop the action: it would leave "Already on it" as the
+        # answer to every later tap, with nothing done.
+        try:
+            await callback.answer()
+            if isinstance(callback.message, Message):
+                await _show_progress(callback.message, action, container_name)
+        except Exception as e:
+            logger.warning(f"Could not show progress of {action} on {container_name}: {e}")
 
         # Execute the action
         if action == "restart":

@@ -73,22 +73,34 @@ def notification_loudness(importance: str) -> Loudness:
     return Loudness.SILENT
 
 
-def _load_seen(path: str) -> list[str]:
-    """Load previously-relayed notification ids; a missing file yields [].
-
-    A file that is not a JSON list is set aside, not overwritten.
-    """
-    data = load_json(path, list, "relayed notifications")
-    if data is None:
+def _ids(path: str, data: Any) -> list[str]:
+    """The usable ids in one list of the state file; the rest are logged."""
+    if not isinstance(data, list):
+        log_rejected(path, [repr(data)[:20]])
         return []
     rejected = [repr(x)[:20] for x in data if not isinstance(x, (str, int)) or isinstance(x, bool)]
     log_rejected(path, rejected)
     return [str(x) for x in data if isinstance(x, (str, int)) and not isinstance(x, bool)]
 
-def _save_seen(path: str, seen: list[str]) -> None:
-    """Persist relayed ids atomically; failures are logged, never raised."""
+
+def _load_state(path: str) -> tuple[list[str], list[str]]:
+    """(relayed ids, ids still owed); a missing file yields two empty lists.
+
+    Before 0.25 the file was the bare list of relayed ids. Anything else is
+    set aside, not overwritten.
+    """
+    data = load_json(path, (dict, list), "relayed notifications")
+    if data is None:
+        return [], []
+    if isinstance(data, list):
+        return _ids(path, data), []
+    return _ids(path, data.get("seen", [])), _ids(path, data.get("owed", []))
+
+
+def _save_state(path: str, seen: list[str], owed: list[str]) -> None:
+    """Persist both lists atomically; failures are logged, never raised."""
     try:
-        atomic_write_json(path, seen)
+        atomic_write_json(path, {"seen": seen, "owed": owed})
     except (OSError, TypeError) as e:
         logger.error(f"Could not persist relayed notifications to {path}: {e}")
 
@@ -121,12 +133,16 @@ class UnraidNotificationMonitor:
         self._mute_manager = mute_manager
         self._running = False
         self._state_path = state_path
-        self._seen: list[str] = _load_seen(state_path) if state_path else []
-        self._seen_set: set[str] = set(self._seen)
+        seen, owed = _load_state(state_path) if state_path else ([], [])
+        self._seen: list[str] = seen
+        self._seen_set: set[str] = set(seen)
         # Ids in the last fetch, and those of them still to be relayed (held
-        # by a mute, over the per-poll cap, or refused by Telegram).
+        # by a mute, over the per-poll cap, or refused by Telegram). Owed ids
+        # are kept on disk: paging stops at the first page that is already
+        # known, so after a restart an older owed one would never be read.
         self._examined: set[str] = set()
-        self._owed: set[str] = set()
+        self._owed: set[str] = set(owed) - self._seen_set
+        self._saved_owed = set(self._owed)
         # Primed once a state file exists, even an empty one. Keying on a
         # non-empty list re-primed on every restart when the feed was empty,
         # silently marking anything that arrived meanwhile as seen.
@@ -214,12 +230,10 @@ class UnraidNotificationMonitor:
             self._primed = True
             self._remember([n.get("id", "") for n in notifications if n.get("id")])
             logger.info(f"Primed notification relay with {len(notifications)} existing notification(s)")
-            if self._state_path:
-                await asyncio.to_thread(_save_seen, self._state_path, list(self._seen))
+            await self._save()
             return 0
 
         self._examined = {str(n["id"]) for n in notifications if n.get("id")}
-        self._owed = set()
         floor = _importance_rank(self._config.notifications_min_importance)
         fresh = [
             n for n in notifications
@@ -227,11 +241,13 @@ class UnraidNotificationMonitor:
             and n["id"] not in self._seen_set
             and _importance_rank(str(n.get("importance") or "")) >= floor
         ]
+        # Whatever is not sent below stays owed; _remember() settles each one.
+        # Saved before the sends, so a stop between two of them loses nothing.
+        self._owed = {str(n["id"]) for n in fresh}
+        if self._owed != self._saved_owed:
+            await self._save()
         if not fresh:
             return 0
-
-        # Whatever is not sent below stays owed; _remember() settles each one.
-        self._owed = {str(n["id"]) for n in fresh}
 
         # Oldest first, so a burst reads in chronological order.
         fresh.reverse()
@@ -291,9 +307,16 @@ class UnraidNotificationMonitor:
             except Exception as e:
                 logger.error(f"Failed to send notification overflow notice: {e}")
 
-        if self._state_path:
-            await asyncio.to_thread(_save_seen, self._state_path, list(self._seen))
+        if relayed:
+            await self._save()
         return relayed
+
+    async def _save(self) -> None:
+        self._saved_owed = set(self._owed)
+        if self._state_path:
+            await asyncio.to_thread(
+                _save_state, self._state_path, list(self._seen), sorted(self._owed),
+            )
 
     def _remember(self, ids: list[str]) -> None:
         """Record ids as relayed, keeping the history bounded."""

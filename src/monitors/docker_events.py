@@ -288,6 +288,11 @@ class DockerEventMonitor:
         # overtaken (healthy again, or a newer unhealthy): announcing it would
         # report a finished episode and mark the next real one as announced.
         self._health_seq: dict[str, int] = {}
+        # Held over "is this event still the latest" plus the mark that
+        # follows, and over the events thread's bump plus the clear. Without
+        # it a "healthy" between the two left a mark nothing would clear, and
+        # the next failure was taken for one already announced.
+        self._health_lock = threading.Lock()
         # Names ever seen. The state drops a removed container, so its absence
         # there no longer means "never seen": a template update destroys and
         # recreates the same name and must not ask about a new container.
@@ -650,7 +655,7 @@ class DockerEventMonitor:
     def _health_is_current(self, event: dict[str, Any], name: str) -> bool:
         """False once a later health event for the same name has arrived."""
         seq = event.get("_seq")
-        return not isinstance(seq, int) or seq == self._health_seq.get(name, seq)
+        return not isinstance(seq, int) or seq == self._health_seq.get(name, 0)
 
     def _reconnect(self) -> None:
         """Reconnect after the event stream broke: ``connect()``, all or nothing.
@@ -813,8 +818,15 @@ class DockerEventMonitor:
 
                 # Queue health_status events for unhealthy alerts
                 if action == "health_status" and self.alert_manager:
-                    seq = self._health_seq.get(container_name, 0) + 1
-                    self._health_seq[container_name] = seq
+                    with self._health_lock:
+                        seq = self._health_seq.get(container_name, 0) + 1
+                        self._health_seq[container_name] = seq
+                        if detail == "healthy":
+                            # Clear the alerted flag so we re-alert if it goes
+                            # unhealthy again. An alert still in flight is then
+                            # not recorded once it lands.
+                            self._unhealthy_alerted.pop(container_name, None)
+                            self._unhealthy_pending.pop(container_name, None)
                     if detail == "unhealthy":
                         self._queue_alert(
                             {
@@ -824,12 +836,6 @@ class DockerEventMonitor:
                             "unhealthy",
                         )
                     elif detail == "healthy":
-                        # Clear the alerted flag so we re-alert if it goes unhealthy
-                        # again. Plain dict ops from the events thread; the GIL makes
-                        # each atomic and the loop only reads them per alert. An
-                        # alert still in flight is then not recorded once it lands.
-                        self._unhealthy_alerted.pop(container_name, None)
-                        self._unhealthy_pending.pop(container_name, None)
                         self._save_alerted()
 
                 # Queue die events for crash alert processing (thread-safe).
@@ -1127,27 +1133,28 @@ class DockerEventMonitor:
             # alert as a predecessor's and announce it again.
             logger.debug(f"Dropped a stale unhealthy event for {container_name}")
             return True
-        if not self._health_is_current(event, container_name):
-            logger.debug(f"Dropped an overtaken unhealthy event for {container_name}")
-            return True
         cid = event_container_id(event)
 
-        # Only alert once per unhealthy transition of this container. An
-        # entry for another ID is a predecessor's and is dropped.
-        if self._already_announced(container_name, cid):
-            return True
-        self._unhealthy_alerted.pop(container_name, None)
-
-        # Check mute. Remember it, so the reconcile pass announces it if the
-        # container is still unhealthy when the mute ends.
-        if self._is_muted(container_name):
-            self._unhealthy_pending[container_name] = cid
-            return True
-        self._unhealthy_pending.pop(container_name, None)
-        # Marked before the send so a repeat event dedups at once, and kept
-        # out of the file until the send has resolved.
-        self._unhealthy_inflight.add(container_name)
-        self._unhealthy_alerted[container_name] = cid
+        muted = self._is_muted(container_name)
+        with self._health_lock:
+            if not self._health_is_current(event, container_name):
+                logger.debug(f"Dropped an overtaken unhealthy event for {container_name}")
+                return True
+            # Only alert once per unhealthy transition of this container. An
+            # entry for another ID is a predecessor's and is dropped.
+            if self._already_announced(container_name, cid):
+                return True
+            self._unhealthy_alerted.pop(container_name, None)
+            if muted:
+                # Remember it, so the reconcile pass announces it if the
+                # container is still unhealthy when the mute ends.
+                self._unhealthy_pending[container_name] = cid
+                return True
+            self._unhealthy_pending.pop(container_name, None)
+            # Marked before the send so a repeat event dedups at once, and kept
+            # out of the file until the send has resolved.
+            self._unhealthy_inflight.add(container_name)
+            self._unhealthy_alerted[container_name] = cid
         resolved = False
         try:
             outcome = await self._announce_unhealthy(container_name, cid, notify)
@@ -1230,6 +1237,9 @@ class DockerEventMonitor:
         for name in list(self._unhealthy_pending):
             if self._is_muted(name):
                 continue
+            # Read before the state: a recovery after this makes the event
+            # below an overtaken one.
+            seq = self._health_seq.get(name, 0)
             info = self.state_manager.get(name)
             # A stopped container keeps its last health status. It is not
             # unhealthy, and auto-heal must never start what the user stopped.
@@ -1241,7 +1251,7 @@ class DockerEventMonitor:
                 continue  # its alert waits for the next pass
             event = {"Actor": {
                 "ID": self._unhealthy_pending.get(name), "Attributes": {"name": name},
-            }}
+            }, "_seq": seq}
             if not await self._handle_health_event(event, notify=delivered):
                 delivered = False
         return delivered

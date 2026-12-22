@@ -321,6 +321,8 @@ class ArrayMonitor:
         self._parity_active = False  # Whether a parity op was running last poll
         self._parity_start_sent = False  # Its "running" notice reached a chat
         self._parity_read_only = False  # The running op is a non-correcting check
+        # Finished runs whose result has not reached a chat yet, oldest first.
+        self._parity_results: list[tuple[str, str, Loudness, Severity]] = []
 
     @property
     def is_running(self) -> bool:
@@ -429,6 +431,18 @@ class ArrayMonitor:
         active = parity_operation_active({"parityCheckStatus": parity_check})
         read_only = active and not parity_writing({"parityCheckStatus": parity_check})
 
+        if self._parity_active and not active:
+            self._parity_finished(state, parity_check.get("errors"))
+        # Before any new run's notice, so the two read in order.
+        while self._parity_results:
+            title, message, loudness, severity = self._parity_results[0]
+            if not await self._on_alert(
+                title=title, message=message, alert_type="array",
+                loudness=loudness, severity=severity,
+            ):
+                break
+            self._parity_results.pop(0)
+
         if active and not self._parity_start_sent:
             # Recorded before the send: a finish with errors has to alert even
             # when the "running" notice never got through.
@@ -464,32 +478,31 @@ class ArrayMonitor:
                 severity=Severity.INFO,
             )
 
-        elif self._parity_active and not active:
-            errors = parity_check.get("errors")
-            # errors is frequently null on a live server -- "unknown" is honest,
-            # "0 errors" would be an invention.
-            error_line = (
-                f"Errors: {errors}" if errors is not None else "Error count: not reported"
-            )
-            noun = "Parity check" if self._parity_read_only else "Parity operation"
-            title, severity = parity_outcome(noun, state, errors)
-            clean = state == "COMPLETED" and _reported_zero(errors)
-            if not await self._on_alert(
-                title=title,
-                message=f"Final status: {state or 'unknown'}\n{error_line}",
-                alert_type="array",
-                loudness=Loudness.SILENT if clean else Loudness.NORMAL,
-                severity=severity,
-            ):
-                return False
-            # Let a genuine fault on the rebuilt disk alert now it is no longer
-            # excused by the sync.
-            self._alerted_disks.clear()
-
-            self._parity_start_sent = False
-
         self._parity_active = active
         return active and not read_only
+
+    def _parity_finished(self, state: str, errors: Any) -> None:
+        """Record a run's result as it is seen, to be sent until a chat has it.
+
+        Unraid's status describes the newest run only, so a result rebuilt on
+        a later poll would be the next run's.
+        """
+        # errors is frequently null on a live server -- "unknown" is honest,
+        # "0 errors" would be an invention.
+        error_line = f"Errors: {errors}" if errors is not None else "Error count: not reported"
+        noun = "Parity check" if self._parity_read_only else "Parity operation"
+        title, severity = parity_outcome(noun, state, errors)
+        clean = state == "COMPLETED" and _reported_zero(errors)
+        self._parity_results.append((
+            title,
+            f"Final status: {state or 'unknown'}\n{error_line}",
+            Loudness.SILENT if clean else Loudness.NORMAL,
+            severity,
+        ))
+        # Let a genuine fault on the rebuilt disk alert now it is no longer
+        # excused by the sync.
+        self._alerted_disks.clear()
+        self._parity_start_sent = False
 
     async def _check_capacity(self, status: dict[str, Any]) -> None:
         """Alert once per episode while the array is past its usage threshold."""
@@ -624,7 +637,10 @@ class ArrayMonitor:
                     await self._check_disk_temp(disk_type, disk_name, temp_value)
 
             # Check disk status
-            status = disk.get("status", "")
+            status = str(disk.get("status") or "")
+            if not status:
+                # Not reported is not "healthy": a known fault stays known.
+                continue
             status_key = f"{disk_key}:status"
 
             verdict = disk_status_verdict(status, rebuilding)
