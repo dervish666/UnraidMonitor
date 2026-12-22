@@ -47,6 +47,14 @@ async def test_a_rename_of_a_replacement_does_not_inherit_the_old_announcement(t
     assert len(bot.texts) == 1 and "new" in bot.texts[0]
 
 
+async def test_a_rename_leaves_a_replacement_under_the_old_name_alone(tmp_path, monkeypatch):
+    monitor, _, _ = _renamed(tmp_path, monkeypatch)
+    monitor.state_manager.update(_info("old", "two", "running"))
+    monitor._rename_state("old", "new", "one")
+    assert monitor.state_manager.get("old").container_id == "two"
+    assert monitor.state_manager.get("new") is None
+
+
 async def test_a_renamed_announcement_survives_a_bot_restart(tmp_path, monkeypatch):
     monitor, _, rename = _renamed(tmp_path, monkeypatch)
     monitor._alerted_path = str(tmp_path / "alerted.json")
@@ -407,7 +415,23 @@ def test_words_after_a_scheme_name_are_left_alone(prose):
     assert redact_secrets(prose) == prose
 
 
+@pytest.mark.parametrize("line", [
+    json.dumps({"headers": {"X-Plex-Token": ["hunter2secret"], "Accept": ["kept"]}}),
+    "map[X-Plex-Token:[hunter2secret] Accept:[kept]]",
+    json.dumps({"msg": json.dumps({"password": "hunter2 secret", "ok": "kept"})}),
+    json.dumps({"log": json.dumps({"msg": json.dumps({"api_key": 'a"b hunter2secret', "ok": "kept"})})}),
+    json.dumps({"msg": json.dumps({"X-Api-Key": ["hunter2secret"], "ok": "kept"})}),
+    '{"password"=>"hunter2secret", "ok"=>"kept"}',
+    "[ok] => kept [password] => hunter2secret",
+    'kept = 1; cfg["password"] = "hunter2secret"',
+])
+def test_a_named_secret_is_redacted_in_escaped_json_lists_and_brackets(line):
+    redacted = redact_secrets(line)
+    assert "hunter2" not in redacted and "secret" not in redacted and "kept" in redacted
+
+
 @pytest.mark.parametrize("unit", [
+    'password\\\\"', 'token\\":[\\"', 'password"]', 'token=>', 'secret:[',
     'authorization"="\\', '"authorization:\\"', 'authorization","value":"', "Basic ",
     'authorization\\","\\value\\"', "authorization>",
 ])
@@ -481,6 +505,14 @@ async def test_archiving_during_a_fetch_does_not_drop_another_owed_alert(tmp_pat
     assert await monitor.check_once() == 1
 
 
+async def test_a_complete_fetch_after_a_capped_one_counts_as_complete(tmp_path):
+    monitor, _, _ = _monitor([], primed=False)
+    monitor._client, _ = _paged_client([_notification("old", "INFO")])
+    monitor._read_to_the_end = False
+    await monitor._fetch_unread()
+    assert monitor._read_to_the_end
+
+
 async def test_two_misses_with_a_capped_fetch_between_do_not_drop_an_owed_alert(tmp_path, monkeypatch):
     monitor, _, _ = _monitor([], primed=False)
     monitor._primed, monitor._owed = True, {"target"}
@@ -544,6 +576,19 @@ async def test_an_error_count_that_comes_after_the_finish_is_reported(errors, fo
     sent = [call.kwargs["message"] for call in send.await_args_list[2:]]
     assert len(sent) == follow_ups
     assert all("Errors: 9" in message for message in sent)
+
+
+async def test_a_rebuild_after_a_finished_read_only_check_excuses_its_disk():
+    send = AsyncMock(return_value=True)
+    monitor = _array([
+        {"parityCheckStatus": {"status": "RUNNING", "correcting": False}},
+        {"parityCheckStatus": {"status": "COMPLETED", "errors": 0}},
+        {"parityCheckStatus": {"status": "RUNNING", "correcting": None},
+         "disks": [{"name": "disk1", "status": "DISK_INVALID"}]},
+    ], send)
+    for _ in range(3):
+        await monitor.check_once()
+    assert "disk1" not in str(send.await_args_list)
 
 
 async def test_a_new_run_ends_the_wait_for_the_last_count():

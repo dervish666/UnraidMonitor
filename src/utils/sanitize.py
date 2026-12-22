@@ -168,7 +168,8 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
     (re.compile(r"(?i)\b(Basic[ \t]+)([A-Za-z0-9+/]{4,}={0,2})"), _redact_basic),
     (re.compile(r"\b((?i:NTLM|Negotiate)[ \t]+)(?:TlRM|YI)[A-Za-z0-9+/=]{8,}"), r"\1***REDACTED***"),
     # key=value / key: value credentials, including base64 values. The key
-    # may be quoted ("password": "x" in JSON logs), and a quoted value is
+    # may be quoted ("password": "x" in JSON logs), escaped (JSON inside a log
+    # message) or in brackets, the value a list (Go's headers), and a quoted value is
     # taken whole through its closing quote, escaped quotes and spaces
     # included, or to the end of a clipped line. A separator is required, so
     # prose such as "password authentication failed" is left alone. The key
@@ -179,8 +180,8 @@ _SENSITIVE_DATA_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[s
         r"(?i)\b([\w.-]{0,64}?"
         r"(?:api[_-]?key|access[_-]?key|token|secret|pass(?:word|wd|phrase)?|pwd|credentials?|dsn|webhook[_-]?url|auth[_-]?key)"
         r"(?:(?:[_.-]|(?-i:[A-Z]))[\w.-]{0,63})?)"
-        r"([\"']?)\s*[=:]\s*"
-        r"(?:\"(?:[^\"\\\n]|\\.)+\"?|'(?:[^'\\\n]|\\.)+'?|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"
+        r"(\\{0,7}[\"']?)\]?\s*(?:=>|[=:])\s*\[?"
+        r"(?:(\\{1,7})([\"'])(?:[^\\\r\n]|(?!\3\4)\\++)+|\"(?:[^\"\\\n]|\\.)+\"?|'(?:[^'\\\n]|\\.)+'?|[\"']?[\w\-.+/=~:@]{6,}[\"']?)"
     ), _redact_key_value),
     # A key in URL userinfo with no password (Sentry DSN style: https://KEY@host)
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^/\s:@]{6,256}@"), r"\1***@"),
