@@ -39,7 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ai = [
-    "anthropic>=2.0.0,<3.0.0",
+    "anthropic>=2.25.0,<3.0.0",
     "openai>=3.76.1,<4.0.0",
     # anyio arrives under both SDKs via httpx2 -> httpcore2, which wraps TLS
     # with anyio's TLSStream. CVE-2026-63374 is an IDNA 2003 host encoding
@@ -71,7 +71,7 @@ dev = [
     "pytest-cov>=4.0",
     "mypy>=1.20",
     "pip-audit>=2.7",
-    "anthropic>=2.0.0,<3.0.0",
+    "anthropic>=2.25.0,<3.0.0",
     "openai>=3.76.1,<4.0.0",
 ]
 
