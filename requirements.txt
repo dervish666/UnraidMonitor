@@ -737,9 +737,9 @@ multidict==7.3.0 \
     #   aiohttp
     #   unraid-monitor-bot
     #   yarl
-openai==3.74.1 \
-    --hash=sha256:9ec74ea45877387c6eb84c18eeedf2b7ca1327cd164d1a3abe1cb0d36cd28c6a \
-    --hash=sha256:d929e767ec9f855e329778ec1d2b10e6620808d7abe2665a70612ce3c33f63ba
+openai==3.76.1 \
+    --hash=sha256:04d08c01d7ed55cee7adb92476b4832f17f153e361acd8c7beb7f719cde89201 \
+    --hash=sha256:7f19d5b371e35f9b95d78b1c2102ce50081dae78ff322d920bdc5b1a9de25eb8
     # via unraid-monitor-bot
 opentelemetry-api==1.46.2 \
     --hash=sha256:8d740299afccbd592fce4e3b37cb48f5f4719ed1ace5415b6e5db9654725ad16 \
